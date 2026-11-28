@@ -5824,3 +5824,198 @@ async fn a_follower_given_a_block_before_its_parent_recovers_once_the_parent_arr
     assert_eq!(node.provider.chain_info()?.best_hash, hash(history.blocks.len() - 1));
     Ok(())
 }
+
+/// One genesis-parented seal import carrying exactly `transactions`, with the transaction root
+/// recomputed and a companion bound to the resulting block hash. Everything after the transactions
+/// is left as built, so the refusal must come from the transaction rule under test.
+fn payload_with_transactions(
+    payload: &EthBuiltPayload,
+    parent: &SealedHeader,
+    root: &RootInputV2,
+    transactions: Vec<TransactionSigned>,
+) -> (ExecutionPayloadV3, SealCompanion, B256) {
+    use reth_primitives_traits::BlockBody as _;
+    let mut block = payload.block().clone().into_block();
+    block.body.transactions = transactions;
+    block.header.transactions_root = block.body.calculate_tx_root();
+    let block_hash = block.header.hash_slow();
+    let execution_payload = ExecutionPayloadV3::from_block_unchecked(block_hash, &block);
+    let beacon_root = block.header.parent_beacon_block_root.unwrap();
+    (execution_payload, import_companion(parent, root, block_hash), beacon_root)
+}
+
+/// RLP of a legacy transaction with an explicit, possibly invalid, `v`, as a fixture's raw bytes
+/// carry it. Only the shapes used here (unsigned integers, an address, empty input) are encoded.
+fn raw_legacy(nonce: u64, gas_price: u128, to: Address, v: u64, r: U256, s: U256) -> Vec<u8> {
+    fn bytes(out: &mut Vec<u8>, data: &[u8]) {
+        if data.len() == 1 && data[0] < 0x80 {
+            out.push(data[0]);
+        } else {
+            assert!(data.len() < 56);
+            out.push(0x80 + data.len() as u8);
+            out.extend_from_slice(data);
+        }
+    }
+    fn uint(out: &mut Vec<u8>, value: U256) {
+        let be = value.to_be_bytes::<32>();
+        let start = be.iter().position(|byte| *byte != 0).unwrap_or(32);
+        bytes(out, &be[start..]);
+    }
+    let mut fields = Vec::new();
+    uint(&mut fields, U256::from(nonce));
+    uint(&mut fields, U256::from(gas_price));
+    uint(&mut fields, U256::from(21_000));
+    bytes(&mut fields, to.as_slice());
+    uint(&mut fields, U256::ZERO);
+    bytes(&mut fields, &[]);
+    uint(&mut fields, U256::from(v));
+    uint(&mut fields, r);
+    uint(&mut fields, s);
+    assert!(fields.len() < 256);
+    let mut out = vec![0xf8, fields.len() as u8];
+    out.extend_from_slice(&fields);
+    out
+}
+
+/// The Cancun subset of Hive's Frontier `test_bad_v_r_s` and `test_tx_max_nonce` cases
+/// (ristik/bft-core#1376), through the route Unicity actually admits blocks on.
+///
+/// Every case must come back as an INVALID payload status with the refusal in `validationError`.
+/// That rules out both acceptance and the stock route's JSON-RPC error. The text must name the
+/// transaction rule, not a later header or state mismatch.
+#[tokio::test]
+async fn new_payload_with_seal_rejects_invalid_transaction_signatures_chain_ids_and_max_nonce() {
+    use alloy_consensus::TxEip1559;
+    use alloy_primitives::Signature;
+    use reth_primitives_traits::SignerRecoverable;
+
+    let secp256k1n: U256 =
+        "0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141".parse().unwrap();
+    let (client, parent, root, attrs, context, validator) = seal_fixture();
+    let payload = build_genesis_seal_payload(&client, &parent, &root, &attrs, &context, &validator);
+    let chain_id = client.chain_spec.chain.id();
+    let gas_price = u128::from(parent.base_fee_per_gas.unwrap()) + 100;
+    let to = Address::repeat_byte(0x42);
+    let key = B256::with_last_byte(1);
+    let legacy = |chain_id, nonce| {
+        Transaction::Legacy(TxLegacy {
+            chain_id: Some(chain_id),
+            nonce,
+            gas_price,
+            gas_limit: 21_000,
+            to: TxKind::Call(to),
+            value: U256::ZERO,
+            input: Default::default(),
+        })
+    };
+    let signed = |transaction: Transaction| {
+        let signature = sign_message(key, transaction.signature_hash()).unwrap();
+        TransactionSigned::new_unhashed(transaction, signature)
+    };
+    let with_signature = |r, s, parity| {
+        TransactionSigned::new_unhashed(legacy(chain_id, 0), Signature::new(r, s, parity))
+    };
+    let good = sign_message(key, legacy(chain_id, 0).signature_hash()).unwrap();
+    let sender = signed(legacy(chain_id, 0)).recover_signer().unwrap();
+
+    let import = |client: Client, (payload, companion, beacon_root)| {
+        let handler =
+            seal_import_handler(client, context.clone(), validator.clone(), closed_engine());
+        async move { handler.new_payload_with_seal(payload, vec![], beacon_root, &companion).await }
+    };
+    let expect_invalid =
+        |case: &str, status: Result<PayloadStatus, EngineApiError>, needle: &str| {
+            let status = status
+                .unwrap_or_else(|error| panic!("{case}: RPC error instead of INVALID: {error}"));
+            let PayloadStatusEnum::Invalid { validation_error } = &status.status else {
+                panic!("{case}: expected INVALID, got {status:?}");
+            };
+            println!("{case}: INVALID: {validation_error}");
+            assert!(
+                validation_error.to_lowercase().contains(needle),
+                "{case}: {validation_error:?} does not name {needle:?}"
+            );
+        };
+
+    // Signatures that do not recover. Each is refused while the payload is converted, before the
+    // parent is resolved or anything executes.
+    let high_s = secp256k1n - good.s();
+    let bad_signatures = [
+        ("r = 0", with_signature(U256::ZERO, good.s(), good.v())),
+        ("s = 0", with_signature(good.r(), U256::ZERO, good.v())),
+        ("r = n", with_signature(secp256k1n, good.s(), good.v())),
+        ("s = n", with_signature(good.r(), secp256k1n, good.v())),
+        ("s > n/2 (EIP-2)", with_signature(good.r(), high_s, !good.v())),
+    ];
+    for (case, transaction) in bad_signatures {
+        let status = import(
+            client.clone(),
+            payload_with_transactions(&payload, &parent, &root, vec![transaction]),
+        )
+        .await;
+        expect_invalid(case, status, "recover");
+    }
+
+    // Raw legacy bytes whose `v` names no valid parity for this or any pre-EIP-155 chain. The
+    // same encoding with the signature's real EIP-155 `v` decodes to the signed transaction, so
+    // the refusal below is the decoder's verdict on `v`, not an artifact of the fixture encoding.
+    let valid_v = 35 + 2 * chain_id + u64::from(good.v());
+    let control = raw_legacy(0, gas_price, to, valid_v, good.r(), good.s());
+    assert_eq!(
+        control,
+        alloy_eips::eip2718::Encodable2718::encoded_2718(&signed(legacy(chain_id, 0)))
+    );
+    for v in [0, 1, 26, 29] {
+        let raw = raw_legacy(0, gas_price, to, v, good.r(), good.s());
+        let (mut execution_payload, companion, beacon_root) =
+            payload_with_transactions(&payload, &parent, &root, vec![]);
+        execution_payload.payload_inner.payload_inner.transactions = vec![raw.into()];
+        let status = import(client.clone(), (execution_payload, companion, beacon_root)).await;
+        let case = format!("raw legacy v = {v}");
+        let status =
+            status.unwrap_or_else(|error| panic!("{case}: RPC error instead of INVALID: {error}"));
+        assert!(
+            matches!(status.status, PayloadStatusEnum::Invalid { .. }),
+            "{case}: expected INVALID, got {status:?}"
+        );
+        println!("{case}: {:?}", status.status);
+    }
+
+    // Correctly signed for another chain: recovery succeeds, and execution refuses the chain id.
+    let other_chain = [
+        ("legacy EIP-155 for another chain", signed(legacy(chain_id + 1, 0))),
+        (
+            "EIP-1559 for another chain",
+            signed(Transaction::Eip1559(TxEip1559 {
+                chain_id: chain_id + 1,
+                nonce: 0,
+                gas_limit: 21_000,
+                max_fee_per_gas: gas_price,
+                max_priority_fee_per_gas: 1,
+                to: TxKind::Call(to),
+                value: U256::ZERO,
+                access_list: Default::default(),
+                input: Default::default(),
+            })),
+        ),
+    ];
+    for (case, transaction) in other_chain {
+        assert_eq!(transaction.recover_signer().unwrap(), sender, "{case}");
+        let status = import(
+            client.clone(),
+            payload_with_transactions(&payload, &parent, &root, vec![transaction]),
+        )
+        .await;
+        expect_invalid(case, status, "chain");
+    }
+
+    // EIP-2681: a sender whose nonce is already 2^64 - 1 cannot send its next transaction.
+    let mut max_nonce = client.clone();
+    max_nonce.state.set_nonce(sender, u64::MAX);
+    let transaction = signed(legacy(chain_id, u64::MAX));
+    let status =
+        import(max_nonce, payload_with_transactions(&payload, &parent, &root, vec![transaction]))
+            .await;
+    expect_invalid("nonce 2^64 - 1", status, "nonce");
+    assert!(context.parent_accounting.is_empty(), "no refused block published accounting");
+}

@@ -116,6 +116,12 @@ impl FixtureProvider {
         self.storage.entry(address).or_default().insert(key, value);
     }
 
+    /// Sets the nonce of an existing account, for tests whose pre-state needs a specific nonce.
+    #[allow(dead_code)]
+    pub(crate) fn set_nonce(&mut self, address: Address, nonce: u64) {
+        self.accounts.get_mut(&address).expect("account exists").nonce = nonce;
+    }
+
     /// Reads served so far through the provider traits, over all clones.
     #[allow(dead_code)]
     pub(crate) fn reads(&self) -> usize {
