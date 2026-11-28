@@ -13355,6 +13355,7 @@ dependencies = [
  "alloy-primitives",
  "clap",
  "eyre",
+ "reth-cli",
  "reth-cli-util",
  "reth-config",
  "reth-ethereum-cli",

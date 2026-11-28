@@ -19,6 +19,7 @@ static MALLOC_CONF: &[u8] = b"prof:true,prof_active:true,lg_prof_sample:19\0";
 
 use alloy_primitives::{Address, B256};
 use clap::{Args, Parser};
+use reth_cli::chainspec::ChainSpecParser;
 use reth_config::Config as RethConfig;
 use reth_ethereum_cli::{chainspec::EthereumChainSpecParser, interface::Cli};
 use reth_unicity_execution::{block::BlockProfile, pairing::PairPins, update::B1Context};
@@ -26,7 +27,30 @@ use reth_unicity_payload::{
     recovery::ACCOUNTING_WINDOW, SealJobRegistry, UnicityNode, UnicityRetentionConfig,
     UnicitySealConfig,
 };
+use std::sync::Arc;
 use tracing::{info, warn};
+
+#[derive(Clone, Debug)]
+struct UnicityChainSpecParser;
+
+impl ChainSpecParser for UnicityChainSpecParser {
+    type ChainSpec = <EthereumChainSpecParser as ChainSpecParser>::ChainSpec;
+
+    const SUPPORTED_CHAINS: &'static [&'static str] = EthereumChainSpecParser::SUPPORTED_CHAINS;
+
+    fn parse(s: &str) -> eyre::Result<Arc<Self::ChainSpec>> {
+        let chain = EthereumChainSpecParser::parse(s)?;
+        // Genesis initialization can index explicitly allocated slots with zero values.
+        for (address, account) in &chain.genesis().alloc {
+            eyre::ensure!(
+                account.code.as_ref().is_some_and(|code| !code.is_empty()) ||
+                    account.storage.as_ref().is_none_or(|slots| slots.is_empty()),
+                "genesis account {address} allocates storage without code"
+            );
+        }
+        Ok(chain)
+    }
+}
 
 /// Operator configuration for the Unicity node.
 ///
@@ -254,7 +278,7 @@ fn main() {
         unsafe { std::env::set_var("RUST_BACKTRACE", "1") };
     }
 
-    if let Err(err) = Cli::<EthereumChainSpecParser, UnicityArgs>::parse().run(
+    if let Err(err) = Cli::<UnicityChainSpecParser, UnicityArgs>::parse().run(
         async move |mut builder, args: UnicityArgs| {
             let profile = args.profile()?;
             let b1 = args.b1(&profile)?;
@@ -338,7 +362,36 @@ mod tests {
             "--unicity.system-gas=43000000",
         ];
         args.extend_from_slice(extra);
-        Cli::<EthereumChainSpecParser, UnicityArgs>::try_parse_from(args).map(|_| ())
+        Cli::<UnicityChainSpecParser, UnicityArgs>::try_parse_from(args).map(|_| ())
+    }
+
+    #[test]
+    fn node_command_rejects_genesis_storage_without_code() {
+        const ACCOUNT: &str = "0x1000000000000000000000000000000000000001";
+        let genesis = |account: &str| {
+            format!(
+                r#"{{"config":{{"chainId":1337,"shanghaiTime":0,"cancunTime":0}},"gasLimit":"0x1c9c380","alloc":{{"{ACCOUNT}":{account}}}}}"#
+            )
+        };
+        let with_storage = |code: &str, word: u8| {
+            genesis(&format!(
+                r#"{{"balance":"0x1",{code}"storage":{{"0x{:064x}":"0x{word:064x}"}}}}"#,
+                1
+            ))
+        };
+        let parse = |json: &str| node_command(&["--unicity.network-id=3", "--chain", json]);
+        for (code, word) in [("", 2), (r#""code":"0x","#, 2), ("", 0)] {
+            let err = parse(&with_storage(code, word)).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
+            assert!(
+                err.to_string()
+                    .contains(&format!("genesis account {ACCOUNT} allocates storage without code")),
+                "{err}"
+            );
+        }
+        parse(&with_storage(r#""code":"0x00","#, 2)).unwrap();
+        parse(&genesis(r#"{"balance":"0x1","storage":{}}"#)).unwrap();
+        parse(&genesis(r#"{"balance":"0x1"}"#)).unwrap();
     }
 
     /// The whole node command, not `UnicityArgs` alone: the pins must be satisfiable next to reth's
