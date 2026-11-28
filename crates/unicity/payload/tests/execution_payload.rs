@@ -5740,3 +5740,87 @@ async fn scheduled_spec_reaches_pool_and_rpc_across_the_acknowledgement() -> eyr
     assert_eq!(gas, cancun_estimate);
     Ok(())
 }
+
+/// The Unicity form of Hive's "Sync after 128 blocks" case (ristik/bft-core#1359): a follower is
+/// handed a block before its parent, and the stock forkchoice names a head the node does not have.
+///
+/// A stock node buffers the disconnected block and expects its peers to deliver the ancestors.
+/// The Unicity node fetches nothing from peers (`TxGossipNetwork::fetch_client`), so an unknown
+/// parent has to be a stateless SYNCING that the shard node resolves by presenting the ancestor
+/// through the same authenticated route. This drives a real launched node over its JWT port and
+/// checks that no SYNCING verdict outlives the arrival of the missing ancestor.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follower_given_a_block_before_its_parent_recovers_once_the_parent_arrives(
+) -> eyre::Result<()> {
+    use alloy_rpc_types_engine::ForkchoiceUpdated;
+    use jsonrpsee::{core::client::ClientT, rpc_params};
+    use reth_node_builder::{NodeBuilder, NodeHandle};
+    use reth_node_core::{
+        args::{NetworkArgs, RpcServerArgs},
+        node_config::NodeConfig,
+    };
+    use reth_tasks::Runtime;
+
+    let history = capture_route_history(&[(1, 1, true), (2, 1, false), (3, 1, true)]).await;
+    let (_, _, _, _, context, _) = seal_fixture();
+    let unicity = UnicityNode::new(SealJobRegistry::new(), context.seal);
+    let mut network = NetworkArgs::default().with_unused_ports();
+    network.discovery.disable_discovery = true;
+    network.discovery.disable_dns_discovery = true;
+    let config = NodeConfig::test()
+        .with_chain(history.chain_spec.clone())
+        .with_network(network)
+        .with_unused_ports()
+        .with_rpc(RpcServerArgs::default().with_unused_ports().with_http());
+    let NodeHandle { node, node_exit_future: _ } =
+        NodeBuilder::new(config).testing_node(Runtime::test()).node(unicity).launch().await?;
+    assert_eq!(node.provider.chain_spec().genesis_hash(), genesis_hash());
+    let engine = node.auth_server_handle().http_client();
+
+    let import = |captured: &CapturedRouteBlock| {
+        let engine = engine.clone();
+        let params = rpc_params![
+            captured.execution_payload.clone(),
+            Vec::<B256>::new(),
+            captured.beacon_root,
+            captured.import_companion.clone()
+        ];
+        async move { engine.request::<PayloadStatus, _>("engine_newPayloadWithSealV1", params).await }
+    };
+    let commit = |hash: B256| {
+        let engine = engine.clone();
+        async move {
+            engine
+                .request::<ForkchoiceUpdated, _>(
+                    "engine_forkchoiceUpdatedV3",
+                    rpc_params![ForkchoiceState::same_hash(hash), Option::<()>::None],
+                )
+                .await
+        }
+    };
+    let hash = |index: usize| history.blocks[index].payload.block().hash();
+
+    // The child arrives first: its parent is unknown, so the node answers SYNCING without
+    // forwarding it, and a commit of it names a head the node cannot obtain on its own.
+    assert!(import(&history.blocks[1]).await?.is_syncing());
+    assert!(commit(hash(1)).await?.payload_status.is_syncing());
+    assert_eq!(node.provider.best_block_number()?, 0);
+
+    // The missing ancestor arrives through the authenticated route. An imported but uncommitted
+    // parent is not yet a local parent, so the child still waits for the commit.
+    assert!(import(&history.blocks[0]).await?.is_valid());
+    assert!(import(&history.blocks[1]).await?.is_syncing());
+    assert!(commit(hash(0)).await?.payload_status.is_valid());
+
+    // Nothing of the earlier SYNCING verdicts or the unanswerable download persists: the child and
+    // its successor import and commit normally.
+    for index in 1..history.blocks.len() {
+        let status = import(&history.blocks[index]).await?;
+        assert!(status.is_valid(), "block {}: {status:?}", index + 1);
+        let updated = commit(hash(index)).await?;
+        assert!(updated.payload_status.is_valid(), "block {}: {updated:?}", index + 1);
+    }
+    assert_eq!(node.provider.best_block_number()?, history.blocks.len() as u64);
+    assert_eq!(node.provider.chain_info()?.best_hash, hash(history.blocks.len() - 1));
+    Ok(())
+}
