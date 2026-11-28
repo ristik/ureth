@@ -56,6 +56,12 @@ jobs:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Verify B2 sealed protocol corpus
         run: python3 crates/unicity/b2/tools/verify_protocol.py --require-corpus
+      - name: Unicity Hive profile regressions
+        run: |
+          cargo nextest run --locked -p reth-unicity-execution --features test-utils \
+            --test block_adapter --no-tests=fail -E 'test(=hive_profile_excludes_pre_cancun_execution)'
+          cargo nextest run --locked -p reth-unicity-payload --test execution_payload --no-tests=fail \
+            -E 'test(=a_follower_given_a_block_before_its_parent_recovers_once_the_parent_arrives) or test(=new_payload_with_seal_rejects_invalid_transaction_signatures_chain_ids_and_max_nonce)'
       - name: Run tests
         run: |
           cargo nextest run \
