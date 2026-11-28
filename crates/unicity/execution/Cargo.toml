@@ -92,3 +92,7 @@ required-features = ["test-utils"]
 [[test]]
 name = "vr_hook"
 required-features = ["test-utils"]
+
+[[test]]
+name = "reentrant_selfdestruct"
+required-features = ["test-utils"]
