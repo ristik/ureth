@@ -23,7 +23,7 @@ use reth_config::Config as RethConfig;
 use reth_ethereum_cli::{chainspec::EthereumChainSpecParser, interface::Cli};
 use reth_unicity_execution::{
     block::BlockProfile,
-    bridge_receipts::{verify_chain_spec_genesis, BridgeReceiptPins},
+    bridge_receipts::{genesis_bears_rule, verify_chain_spec_genesis, BridgeReceiptPins},
     pairing::PairPins,
     rules::UnicityRules,
     update::B1Context,
@@ -300,6 +300,13 @@ fn main() {
             let b1 = args.b1(&profile)?;
             // The genesis tuple and emitter table are verified before any service starts, so the
             // node never builds or imports a payload under a divergent activation.
+            if b1.bridge_receipts.is_none() && genesis_bears_rule(&builder.config().chain) {
+                eyre::bail!(
+                    "the genesis carries the bridge-receipt rule (bft-core#1355) but this node pins \
+                     no bridge-receipt profile: pass --unicity.bridge-receipt-release, \
+                     --unicity.bridge-receipt-not-before and --unicity.bridge-emitter-digest"
+                );
+            }
             if let Some(pins) = b1.bridge_receipts {
                 let table =
                     verify_chain_spec_genesis(&builder.config().chain, &UnicityRules::global(), &pins)

@@ -24,23 +24,25 @@ use alloy_primitives::{keccak256, Address, B256};
 use alloy_rpc_types_engine::PayloadId;
 use reth_ethereum_payload_builder::{CandidateOutcome, CandidatePolicy};
 use reth_transaction_pool::{
-    error::InvalidPoolTransactionError, BestTransactions, PoolTransaction, ValidPoolTransaction,
+    error::InvalidPoolTransactionError, BestTransactions, PoolTransaction, TransactionPool,
+    ValidPoolTransaction,
 };
 use reth_unicity_execution::bridge_receipts::BridgeReceiptLimitExceeded;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    fmt,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
-/// Jobs whose budgets are kept.
+/// Live jobs tracked before expired ones are evicted.
 pub const MAX_TRACKED_JOBS: usize = 64;
+/// The hard bound on tracked live jobs.
+pub const MAX_LIVE_JOBS: usize = 1024;
 /// Remembered receipt-limit refusals.
 pub const MAX_REMEMBERED_REFUSALS: usize = 4096;
 /// Senders in the rotation queue.
 pub const MAX_ROTATION_SENDERS: usize = 4096;
-/// Candidates scanned ahead to find the rotating sender's first probe.
-pub const ROTATION_SCAN: usize = 256;
 /// The job budget in multiples of its ordinary capacity.
 pub const BUDGET_CAPACITY_MULTIPLE: u64 = 2;
 
@@ -50,9 +52,11 @@ pub struct CandidateBook {
     inner: Arc<Mutex<Book>>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Book {
     jobs: HashMap<PayloadId, JobBudget>,
+    /// Each live job's finished fallback payload (type-erased: the book is payload-agnostic).
+    fallbacks: HashMap<PayloadId, Box<dyn std::any::Any + Send>>,
     refusals: VecDeque<RefusalKey>,
     refused: HashSet<RefusalKey>,
     rotation: VecDeque<Address>,
@@ -61,8 +65,11 @@ struct Book {
 #[derive(Clone, Copy, Debug)]
 struct JobBudget {
     remaining: u64,
+    #[allow(dead_code)]
     started: Instant,
     cutoff: Instant,
+    /// The job's deadline: until then a retry finds this budget.
+    expires: Instant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -72,33 +79,51 @@ struct RefusalKey {
     prefix: B256,
 }
 
+impl fmt::Debug for Book {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Book")
+            .field("jobs", &self.jobs.len())
+            .field("fallbacks", &self.fallbacks.len())
+            .field("refusals", &self.refusals.len())
+            .field("rotation", &self.rotation.len())
+            .finish()
+    }
+}
+
 impl CandidateBook {
     fn lock(&self) -> MutexGuard<'_, Book> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// The policy of one attempt of job `job`, bound to environment `env` (parent hash and
-    /// commitment). The job's budget and cutoff are created by its first attempt.
+    /// commitment). The job's budget and cutoff are created by its first attempt and live as long
+    /// as the job (`lifetime`, its deadline): a retry of a live job always finds its own budget.
+    /// Only expired jobs are evicted; past [`MAX_TRACKED_JOBS`] live jobs a new job is still
+    /// tracked, up to [`MAX_LIVE_JOBS`], and beyond that it gets no budget (it builds its
+    /// fallback and nothing speculative).
     pub fn attempt(
         &self,
         job: PayloadId,
         env: B256,
         ordinary_capacity: u64,
         cutoff: Duration,
+        lifetime: Duration,
     ) -> JobPolicy {
         let mut book = self.lock();
-        if !book.jobs.contains_key(&job) &&
-            book.jobs.len() >= MAX_TRACKED_JOBS &&
-            let Some(oldest) = book.jobs.iter().min_by_key(|(_, b)| b.started).map(|(id, _)| *id)
-        {
-            book.jobs.remove(&oldest);
-        }
         let now = Instant::now();
-        book.jobs.entry(job).or_insert_with(|| JobBudget {
-            remaining: ordinary_capacity.saturating_mul(BUDGET_CAPACITY_MULTIPLE),
-            started: now,
-            cutoff: now + cutoff,
-        });
+        if !book.jobs.contains_key(&job) && book.jobs.len() >= MAX_TRACKED_JOBS {
+            book.jobs.retain(|_, b| b.expires > now);
+            let live: Vec<PayloadId> = book.jobs.keys().copied().collect();
+            book.fallbacks.retain(|id, _| live.contains(id));
+        }
+        if book.jobs.contains_key(&job) || book.jobs.len() < MAX_LIVE_JOBS {
+            book.jobs.entry(job).or_insert_with(|| JobBudget {
+                remaining: ordinary_capacity.saturating_mul(BUDGET_CAPACITY_MULTIPLE),
+                started: now,
+                cutoff: now + cutoff,
+                expires: now + lifetime.max(cutoff),
+            });
+        }
         JobPolicy { book: self.clone(), job, env, prefix: Mutex::new(env) }
     }
 
@@ -112,51 +137,57 @@ impl CandidateBook {
         self.lock().rotation.iter().copied().collect()
     }
 
+    /// Keeps `payload`, a finished payload of `job` with its system prefix, as the job's fallback.
+    pub fn keep_fallback<P: Clone + Send + 'static>(&self, job: PayloadId, payload: P) {
+        self.lock().fallbacks.insert(job, Box::new(payload));
+    }
+
+    /// The finished fallback of `job`, if one was kept.
+    pub fn fallback<P: Clone + 'static>(&self, job: PayloadId) -> Option<P> {
+        self.lock().fallbacks.get(&job).and_then(|p| p.downcast_ref::<P>()).cloned()
+    }
+
     /// Wraps the pool's fee order so the first affordable probe goes to the rotating sender.
-    pub fn rotate<I, T>(&self, inner: I, budget: u64) -> RotatingBest<I>
+    ///
+    /// Discovery reads every sender of the pool (`pool.unique_senders`), not a window of the fee
+    /// order, so a sender below any number of better-paying transactions still joins the queue
+    /// (behind the waiting senders) and reaches its head. The head sender's lowest pending
+    /// transaction is the probe; the fee order then follows, and that transaction is not offered
+    /// twice. Senders that left the pool leave the queue.
+    pub fn rotate<P, I>(&self, pool: &P, inner: I, budget: u64) -> RotatingBest<I>
     where
-        I: BestTransactions<Item = Arc<ValidPoolTransaction<T>>>,
-        T: PoolTransaction,
+        P: TransactionPool,
+        I: BestTransactions<Item = Arc<ValidPoolTransaction<P::Transaction>>>,
     {
-        let mut inner = inner;
-        let mut ahead: VecDeque<Arc<ValidPoolTransaction<T>>> = VecDeque::new();
-        while ahead.len() < ROTATION_SCAN {
-            match inner.next() {
-                Some(tx) => ahead.push_back(tx),
-                None => break,
-            }
-        }
-        let complete = ahead.len() < ROTATION_SCAN;
+        let senders = pool.unique_senders();
         let mut book = self.lock();
-        let mut seen: Vec<Address> = Vec::new();
-        for tx in &ahead {
-            if !seen.contains(&tx.sender()) {
-                seen.push(tx.sender());
+        book.rotation.retain(|s| senders.contains(s));
+        let mut fresh: Vec<Address> =
+            senders.iter().filter(|s| !book.rotation.contains(s)).copied().collect();
+        fresh.sort();
+        for sender in fresh {
+            if book.rotation.len() >= MAX_ROTATION_SENDERS {
+                break;
             }
+            book.rotation.push_back(sender);
         }
-        if complete {
-            // senders no longer eligible leave the queue
-            book.rotation.retain(|s| seen.contains(s));
-        }
-        for sender in &seen {
-            if !book.rotation.contains(sender) && book.rotation.len() < MAX_ROTATION_SENDERS {
-                book.rotation.push_back(*sender);
-            }
-        }
-        // the first queued sender whose first ready candidate is affordable gets the probe
         let mut first = None;
         for position in 0..book.rotation.len() {
             let sender = book.rotation[position];
-            if let Some(i) = ahead.iter().position(|tx| tx.sender() == sender) &&
-                ahead[i].gas_limit() <= budget
-            {
-                first = ahead.remove(i);
+            let probe = pool
+                .get_pending_transactions_by_sender(sender)
+                .into_iter()
+                .min_by_key(|tx| tx.nonce())
+                .filter(|tx| tx.gas_limit() <= budget);
+            if let Some(tx) = probe {
+                first = Some(tx);
                 book.rotation.remove(position);
                 book.rotation.push_back(sender);
                 break;
             }
         }
-        RotatingBest { inner, first, ahead }
+        let first_hash = first.as_ref().map(|tx| *tx.hash());
+        RotatingBest { inner, first, first_hash }
     }
 }
 
@@ -240,7 +271,8 @@ impl CandidatePolicy for JobPolicy {
 pub struct RotatingBest<I: Iterator> {
     inner: I,
     first: Option<I::Item>,
-    ahead: VecDeque<I::Item>,
+    /// The probe's hash: the fee order's copy of it is skipped.
+    first_hash: Option<B256>,
 }
 
 impl<I, T> Iterator for RotatingBest<I>
@@ -251,7 +283,15 @@ where
     type Item = Arc<ValidPoolTransaction<T>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.first.take().or_else(|| self.ahead.pop_front()).or_else(|| self.inner.next())
+        if let Some(first) = self.first.take() {
+            return Some(first);
+        }
+        loop {
+            let tx = self.inner.next()?;
+            if Some(*tx.hash()) != self.first_hash {
+                return Some(tx);
+            }
+        }
     }
 }
 
@@ -261,9 +301,6 @@ where
     T: PoolTransaction,
 {
     fn mark_invalid(&mut self, transaction: &Self::Item, kind: InvalidPoolTransactionError) {
-        // the sender's later nonces already pulled ahead go with it
-        let (sender, nonce) = (transaction.sender(), transaction.nonce());
-        self.ahead.retain(|tx| tx.sender() != sender || tx.nonce() <= nonce);
         self.inner.mark_invalid(transaction, kind);
     }
 

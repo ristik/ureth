@@ -506,6 +506,14 @@ pub fn verify_genesis<DB: Database>(
     rules: &rules::UnicityRules,
     pins: &BridgeReceiptPins,
 ) -> Result<EmitterTable, BridgeProfileError> {
+    // the generated profile activates at genesis with no UC-time gate: the bound is checked here,
+    // independently of the CLI pin it must also equal
+    if pins.not_before_uc_time != 0 {
+        return Err(BridgeProfileError::Activation(format!(
+            "notBeforeUcTime {} is not the genesis activation's 0",
+            pins.not_before_uc_time
+        )));
+    }
     let entries = rules::read_schedule(db, crate::VALIDATOR_REGISTRY).map_err(rule_err)?;
     if entries.len() != 1 {
         return Err(BridgeProfileError::Activation(format!(
@@ -577,6 +585,11 @@ pub fn verify_chain_spec_genesis(
         .alloc
         .get(&BRIDGE_EMITTER_TABLE)
         .ok_or(BridgeProfileError::Table("no genesis table account"))?;
+    if !account.balance.is_zero() || account.nonce.unwrap_or_default() != 0 {
+        return Err(BridgeProfileError::Table(
+            "the genesis table account holds a balance or a nonce",
+        ));
+    }
     let words =
         account.storage.as_ref().map(|s| s.values().filter(|v| !v.is_zero()).count()).unwrap_or(0);
     if words != table.entries().len() + 1 {
@@ -589,27 +602,27 @@ pub fn verify_chain_spec_genesis(
 pub const RPC_RECEIPT_LIMIT_CODE: i32 = -32_055;
 
 /// The prospective check of a simulated successful result (`eth_call`, `eth_estimateGas`) on the
-/// snapshot it ran on: the rule set resolved under the snapshot's root-epoch assignment, the
-/// table read from the same state, the index unknown (0) and the cumulative gas projected at
-/// `block_gas_limit`, the widest an ordinary prefix can make it. Conservative near the limit; the
-/// builder and the importer use the exact prefix.
+/// snapshot it ran on: the rule set resolved under the snapshot's root-epoch assignment and held to
+/// the node's pins and table digest as the executor holds a parent ([`resolve_for_block`]), the
+/// index unknown (0) and the cumulative gas projected at `max_cumulative_gas`, the profile's
+/// ordinary capacity: the widest an ordinary prefix can make it (system gas is outside receipts).
+/// Conservative near the limit; the builder and the importer use the exact prefix.
 pub fn rpc_projection<DB: Database>(
     db: &mut DB,
-    block_gas_limit: u64,
+    max_cumulative_gas: u64,
+    pins: Option<BridgeReceiptPins>,
     tx_type: u8,
     logs: &[Log],
 ) -> Result<Option<reth_evm::RpcResultRefusal>, Box<dyn Error + Send + Sync>> {
     let epoch = rules::assigned_root_epoch(db)?;
     let (_, active) =
         rules::UnicityRules::global().resolve(db, crate::VALIDATOR_REGISTRY, epoch)?;
-    if !active.contains(&bridge_receipt_rule_id()) {
-        return Ok(None);
-    }
-    let rule = BridgeReceiptRule::new(EmitterTable::read(db)?);
-    Ok(rule.check(tx_type, 0, block_gas_limit, logs).err().map(|violation| {
+    // the executor's own resolution: the expected latched tuple and the pinned table, or an error
+    let Some(rule) = resolve_for_block(db, &active, pins)? else { return Ok(None) };
+    Ok(rule.check(tx_type, 0, max_cumulative_gas, logs).err().map(|violation| {
         let mut data = vec![
             ("limit", MAX_BRIDGE_RECEIPT_BYTES as u64),
-            ("projectedCumulativeGas", block_gas_limit),
+            ("projectedCumulativeGas", max_cumulative_gas),
         ];
         match violation {
             BridgeReceiptViolation::Oversize { length, .. } => data.push(("length", length as u64)),
@@ -622,6 +635,29 @@ pub fn rpc_projection<DB: Database>(
             data,
         }
     }))
+}
+
+/// Whether a chain spec's genesis carries the rule (a schedule entry of it in VR, or the table
+/// account): a node started without pins on such a genesis refuses to start.
+pub fn genesis_bears_rule(chain: &reth_chainspec::ChainSpec) -> bool {
+    use revm::database::{CacheDB, EmptyDB};
+    let alloc = &chain.genesis().alloc;
+    if alloc.contains_key(&BRIDGE_EMITTER_TABLE) {
+        return true;
+    }
+    let Some(vr) = alloc.get(&crate::VALIDATOR_REGISTRY) else { return false };
+    let mut db = CacheDB::new(EmptyDB::default());
+    for (slot, value) in vr.storage.iter().flatten() {
+        let _ = db.insert_account_storage(
+            crate::VALIDATOR_REGISTRY,
+            U256::from_be_bytes(slot.0),
+            U256::from_be_bytes(value.0),
+        );
+    }
+    // a malformed schedule is the block executor's refusal; here it counts as rule-bearing
+    rules::read_schedule(&mut db, crate::VALIDATOR_REGISTRY)
+        .map(|entries| entries.iter().any(|e| e.rule_id == bridge_receipt_rule_id()))
+        .unwrap_or(true)
 }
 
 const fn be_len(x: u64) -> usize {
@@ -966,14 +1002,13 @@ mod tests {
             database::{CacheDB, EmptyDB},
             state::{AccountInfo, Bytecode},
         };
-        let mut db = CacheDB::new(EmptyDB::default());
-        let entry = BridgeReceiptPins {
+        let pins = BridgeReceiptPins {
             release_digest: B256::repeat_byte(1),
             not_before_uc_time: 0,
             table_digest: table().digest(),
-        }
-        .expected_entry();
-        rules::seed_schedule(&mut db, crate::VALIDATOR_REGISTRY, &[entry]);
+        };
+        let mut db = CacheDB::new(EmptyDB::default());
+        rules::seed_schedule(&mut db, crate::VALIDATOR_REGISTRY, &[pins.expected_entry()]);
         db.insert_account_info(
             BRIDGE_EMITTER_TABLE,
             AccountInfo::default()
@@ -982,27 +1017,50 @@ mod tests {
         for (slot, value) in table().storage() {
             db.insert_account_storage(BRIDGE_EMITTER_TABLE, slot, value).unwrap();
         }
-        // before the assignment reaches epoch 1 the rule is not in force
+        let p = Some(pins);
+        // before the assignment reaches epoch 1 the rule is not in force (and the pins then
+        // fail closed, as the executor does)
         let big = [log(VAULT, vec![PAID], vec![1; 4_000])];
-        assert!(rpc_projection(&mut db, 30_000_000, 2, &big).unwrap().is_none());
+        assert!(rpc_projection(&mut db, 30_000_000, None, 2, &big).unwrap().is_none());
+        assert!(rpc_projection(&mut db, 30_000_000, p, 2, &big).is_err());
         db.insert_account_storage(
             crate::SEAL_REGISTRY,
             U256::from_be_bytes(crate::ASSIGNMENT_ROOT_EPOCH_SLOT.0),
             U256::from(1),
         )
         .unwrap();
-        let refusal = rpc_projection(&mut db, 30_000_000, 2, &big).unwrap().unwrap();
+        let refusal = rpc_projection(&mut db, 30_000_000, p, 2, &big).unwrap().unwrap();
         assert_eq!(refusal.code, RPC_RECEIPT_LIMIT_CODE);
         assert!(refusal.message.contains("bridge receipt limit exceeded"));
         assert!(refusal.data.contains(&("limit", 4083)));
         assert!(refusal.data.iter().any(|(k, v)| *k == "length" && *v > 4083));
-        assert!(rpc_projection(&mut db, 30_000_000, 2, &[log(VAULT, vec![PAID], vec![1; 100])])
+        assert!(rpc_projection(&mut db, 30_000_000, p, 2, &[log(VAULT, vec![PAID], vec![1; 100])])
             .unwrap()
             .is_none());
         // a type-4 receipt with a bridge event is named too
-        assert!(rpc_projection(&mut db, 30_000_000, 4, &[log(VAULT, vec![PAID], vec![])])
+        assert!(rpc_projection(&mut db, 30_000_000, p, 4, &[log(VAULT, vec![PAID], vec![])])
             .unwrap()
             .is_some());
+        // the projection holds the snapshot to the node's expected profile: no pins, a wrong
+        // release or a wrong table digest is an error, not a pass
+        assert!(rpc_projection(&mut db, 30_000_000, None, 2, &big).is_err());
+        let wrong = BridgeReceiptPins { release_digest: B256::repeat_byte(2), ..pins };
+        assert!(rpc_projection(&mut db, 30_000_000, Some(wrong), 2, &big).is_err());
+        let wrong = BridgeReceiptPins { table_digest: B256::repeat_byte(2), ..pins };
+        assert!(rpc_projection(&mut db, 30_000_000, Some(wrong), 2, &big).is_err());
+        // each one-byte width boundary of the projected ordinary cumulative gas decides the same
+        // receipt as the executor would at that cumulative gas
+        for boundary in [0x80u64, 0x100, 0x1_0000, 0x100_0000, 0x1_0000_0000] {
+            let logs = sized(4083, 2, boundary - 1);
+            assert!(
+                rpc_projection(&mut db, boundary - 1, p, 2, &logs).unwrap().is_none(),
+                "{boundary}"
+            );
+            assert!(
+                rpc_projection(&mut db, boundary, p, 2, &logs).unwrap().is_some(),
+                "{boundary}"
+            );
+        }
     }
 
     /// The startup check holds the genesis state to the pins: the latched entry alone, nextChangeId
@@ -1066,12 +1124,88 @@ mod tests {
             verify_genesis(&mut genesis(&[entry], 2, false), &resolver, &wrong).is_err(),
             "digest"
         );
+        // a pinned future notBeforeUcTime is refused even when the genesis entry agrees with it
+        let late = BridgeReceiptPins { not_before_uc_time: 5, ..pins };
+        let late_entry = late.expected_entry();
+        let err =
+            verify_genesis(&mut genesis(&[late_entry], 2, false), &resolver, &late).unwrap_err();
+        assert!(err.to_string().contains("notBeforeUcTime"), "{err}");
         // a binary that does not know the rule refuses at startup
         let unaware = rules::UnicityRules::with_known(vec![]);
         assert!(
             verify_genesis(&mut genesis(&[entry], 2, false), &unaware, &pins).is_err(),
             "unknown rule"
         );
+    }
+
+    /// The chain-spec startup check: the table account holds no balance or nonce (as Go's
+    /// verifier requires), and a genesis that carries the rule is recognised without pins.
+    #[test]
+    fn chain_spec_genesis_shape() {
+        use alloy_genesis::{Genesis, GenesisAccount};
+        let pins = BridgeReceiptPins {
+            release_digest: B256::repeat_byte(1),
+            not_before_uc_time: 0,
+            table_digest: table().digest(),
+        };
+        let spec = |nonce: Option<u64>, balance: U256, with_table: bool, with_entry: bool| {
+            let mut g = Genesis::default();
+            let mut vr: std::collections::BTreeMap<B256, B256> = Default::default();
+            if with_entry {
+                for (slot, value) in rules::schedule_storage(&[pins.expected_entry()]) {
+                    vr.insert(
+                        B256::from(slot.to_be_bytes::<32>()),
+                        B256::from(value.to_be_bytes::<32>()),
+                    );
+                }
+                let (slot, value) = rules::next_change_id_storage(2);
+                vr.insert(
+                    B256::from(slot.to_be_bytes::<32>()),
+                    B256::from(value.to_be_bytes::<32>()),
+                );
+                g.alloc.insert(
+                    crate::VALIDATOR_REGISTRY,
+                    GenesisAccount::default()
+                        .with_code(Some(vec![0u8].into()))
+                        .with_storage(Some(vr)),
+                );
+            }
+            if with_table {
+                let storage = table()
+                    .storage()
+                    .into_iter()
+                    .map(|(k, v)| {
+                        (B256::from(k.to_be_bytes::<32>()), B256::from(v.to_be_bytes::<32>()))
+                    })
+                    .collect();
+                let mut account = GenesisAccount::default()
+                    .with_code(Some(BRIDGE_EMITTER_TABLE_CODE.to_vec().into()))
+                    .with_storage(Some(storage))
+                    .with_balance(balance);
+                account.nonce = nonce;
+                g.alloc.insert(BRIDGE_EMITTER_TABLE, account);
+            }
+            reth_chainspec::ChainSpec::from_genesis(g)
+        };
+        let rules = rules::UnicityRules::with_known(rules::builtin_rules());
+        assert!(
+            verify_chain_spec_genesis(&spec(None, U256::ZERO, true, true), &rules, &pins).is_ok()
+        );
+        assert!(
+            verify_chain_spec_genesis(&spec(Some(1), U256::ZERO, true, true), &rules, &pins)
+                .is_err(),
+            "nonce"
+        );
+        assert!(
+            verify_chain_spec_genesis(&spec(None, U256::from(1), true, true), &rules, &pins)
+                .is_err(),
+            "balance"
+        );
+        // an unpinned node recognises a rule-bearing genesis by the entry or by the table
+        assert!(genesis_bears_rule(&spec(None, U256::ZERO, true, true)));
+        assert!(genesis_bears_rule(&spec(None, U256::ZERO, false, true)));
+        assert!(genesis_bears_rule(&spec(None, U256::ZERO, true, false)));
+        assert!(!genesis_bears_rule(&spec(None, U256::ZERO, false, false)));
     }
 
     /// The vector bft-core's `bridgereceipts` package checks too.

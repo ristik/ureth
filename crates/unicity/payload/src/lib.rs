@@ -414,7 +414,12 @@ pub struct UnicityExecutionPayloadBuilder<Pool, Client, Resolver> {
     candidates: candidates::CandidateBook,
     /// How long after a job's first attempt its candidate selection stops.
     selection_cutoff: std::time::Duration,
+    /// How long a job lives (the payload builder deadline): its budget lives as long.
+    job_lifetime: std::time::Duration,
 }
+
+/// Default lifetime of a payload job (reth's default builder deadline).
+pub const DEFAULT_JOB_LIFETIME: std::time::Duration = std::time::Duration::from_secs(12);
 
 /// Default selection cutoff of a payload job, measured from its first attempt.
 pub const DEFAULT_SELECTION_CUTOFF: std::time::Duration = std::time::Duration::from_millis(1500);
@@ -435,7 +440,14 @@ impl<Pool, Client, Resolver> UnicityExecutionPayloadBuilder<Pool, Client, Resolv
             parent_accounting: Default::default(),
             candidates: Default::default(),
             selection_cutoff: DEFAULT_SELECTION_CUTOFF,
+            job_lifetime: DEFAULT_JOB_LIFETIME,
         }
+    }
+
+    /// Sets how long a payload job lives (the builder deadline); its budget is kept that long.
+    pub const fn with_job_lifetime(mut self, lifetime: std::time::Duration) -> Self {
+        self.job_lifetime = lifetime;
+        self
     }
 
     /// Sets the time after a job's first attempt at which its candidate selection stops, leaving
@@ -564,16 +576,37 @@ where
             args.config.parent_header.hash(),
             args.config.attributes.commitment,
         );
+        let first_attempt = args.best_payload.is_none();
+        let config = args.config.clone();
         let (_, args) = split_args(args);
         let outcome = if acknowledgement {
             builder.try_build_without_transactions(args)?
         } else {
             let capacity = evm_config.ordinary_capacity().unwrap_or_default();
-            let policy = self.candidates.attempt(job, env, capacity, self.selection_cutoff);
+            // the job's clock and budget start here, at its first attempt
+            let policy = self.candidates.attempt(
+                job,
+                env,
+                capacity,
+                self.selection_cutoff,
+                self.job_lifetime,
+            );
+            if first_attempt && self.candidates.fallback::<EthBuiltPayload>(job).is_none() {
+                // a finished payload with the system prefix exists before any speculative work:
+                // a resolve that finds no best payload takes it at once (`on_missing_payload`)
+                let (_, empty) = split_config(config);
+                let fallback = builder.build_empty_payload(empty)?;
+                self.remember_parent(&evm_config, &fallback)?;
+                self.candidates.keep_fallback(job, fallback);
+            }
             let budget = self.candidates.remaining(job);
             let book = self.candidates.clone();
             builder.try_build_with_policy(args, &policy, move |pool, attributes| {
-                Box::new(book.rotate(pool.best_transactions_with_attributes(attributes), budget))
+                Box::new(book.rotate(
+                    pool,
+                    pool.best_transactions_with_attributes(attributes),
+                    budget,
+                ))
             })?
         };
         if let BuildOutcome::Better { payload, .. } | BuildOutcome::Freeze(payload) = &outcome {
@@ -590,9 +623,15 @@ where
             Ok(config) => config,
             Err(error) => return MissingPayloadBehaviour::RacePayload(Box::new(|| Err(error))),
         };
-        let builder = self.for_resolved_job(&args.config, evm_config);
-        let (_, args) = split_args(args);
-        builder.on_missing_payload(args)
+        // never wait for a speculative build at the handoff: the job's finished fallback, or an
+        // empty payload raced now when the first attempt has not finished it yet
+        if let Some(fallback) =
+            self.candidates.fallback::<EthBuiltPayload>(args.config.payload_id())
+        {
+            return MissingPayloadBehaviour::RacePayload(Box::new(move || Ok(fallback)));
+        }
+        let _ = (evm_config, args);
+        MissingPayloadBehaviour::RaceEmptyPayload
     }
 
     fn build_empty_payload(

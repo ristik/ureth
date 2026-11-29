@@ -287,6 +287,9 @@ pub trait EthCall: EstimateCall + Call + LoadPendingBlock + LoadBlock + FullEthA
     ) -> impl Future<Output = Result<Bytes, Self::Error>> + Send {
         async move {
             let _permit = self.acquire_owned_blocking_io().await;
+            // the type the caller intends to sign: the converted environment infers it from the
+            // fee fields and may size a type-2 receipt as legacy
+            let declared_type = request.as_ref().transaction_type;
             let guard = CancelOnDrop::default();
             let cancel = guard.clone();
             let this = self.clone();
@@ -299,7 +302,7 @@ pub trait EthCall: EstimateCall + Call + LoadPendingBlock + LoadBlock + FullEthA
                         if cancel.is_cancelled() {
                             return Err(EthApiError::InternalEthError.into())
                         }
-                        let tx_type = tx_env.tx_type();
+                        let tx_type = declared_type.unwrap_or_else(|| tx_env.tx_type());
                         let block_gas_limit = evm_env.block_env.gas_limit();
                         let res = this.transact(&mut *db, evm_env, tx_env)?;
                         // the result the call returns is checked on the snapshot it ran on

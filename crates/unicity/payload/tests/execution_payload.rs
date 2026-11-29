@@ -741,10 +741,13 @@ async fn real_pool_payload_resolves_prefix_skips_oversized_and_replays() {
         Default::default(),
         None,
     );
-    assert!(matches!(
-        builder.on_missing_payload(valid_missing_args),
-        MissingPayloadBehaviour::RaceEmptyPayload
-    ));
+    // the job's first attempt kept a finished fallback: a resolve without a best payload takes it
+    match builder.on_missing_payload(valid_missing_args) {
+        MissingPayloadBehaviour::RacePayload(fallback) => {
+            assert!(fallback().unwrap().block().body().transactions.is_empty())
+        }
+        other => panic!("the kept fallback is not offered: {other:?}"),
+    }
 
     let mut bad_attrs = attrs.clone();
     bad_attrs.commitment = B256::repeat_byte(0x99);
@@ -5008,10 +5011,15 @@ async fn a_pool_batch_call_that_hits_a_corrupt_epoch_entry_fails_the_whole_build
     add(&rig.pool, signed_batch_call(2, price(&rig), request)).await;
     let pooled = rig.pool.pool_size().total;
     assert_eq!(pooled, 3);
-    let (first, first_reads) = rig.failed_attempt();
+    // The job's first attempt also builds its finished fallback (bft-core#1355), so its reads
+    // exceed a later attempt's; from the second attempt on every attempt is identical.
+    let (first, warm_reads) = rig.failed_attempt();
     // The error names the fatal registry failure and the transaction; the offending slot is not
     // carried yet.
     assert!(first.contains("fatal: impossible admitted B1 registry"), "{first}");
+    let (second, first_reads) = rig.failed_attempt();
+    assert_eq!(second, first);
+    assert!(warm_reads >= first_reads);
     for _ in 0..3 {
         assert_eq!(rig.failed_attempt(), (first.clone(), first_reads), "deterministic and bounded");
     }
@@ -5979,6 +5987,127 @@ mod bridge_receipt_builder {
         );
     }
 
+    fn wide_key(i: u16) -> B256 {
+        B256::left_padding_from(&(0x1000u32 + u32::from(i)).to_be_bytes())
+    }
+
+    fn wide_tx(i: u16, gas_price: u128) -> TransactionSigned {
+        let t = Transaction::Legacy(TxLegacy {
+            chain_id: Some(1337),
+            nonce: 0,
+            gas_price,
+            gas_limit: 21_000,
+            to: TxKind::Call(Address::repeat_byte(0x42)),
+            value: U256::ZERO,
+            input: Default::default(),
+        });
+        let signature = sign_message(wide_key(i), t.signature_hash()).unwrap();
+        TransactionSigned::new_unhashed(t, signature)
+    }
+
+    /// Discovery is not a window of the fee order: a sender ranked below 300 better-paying
+    /// transactions joins the rotation and gets its probe, every sender exactly once per round.
+    #[tokio::test]
+    async fn a_sender_beyond_any_fee_window_reaches_the_probe() {
+        use reth_transaction_pool::TransactionPool;
+        let pool = test_pool();
+        let senders = 301u16;
+        let mut addresses = Vec::new();
+        for i in 0..senders {
+            // the last sender pays least: it ranks below every other one
+            let tx = wide_tx(i, 2_000_000_000 - u128::from(i) * 1_000);
+            addresses.push(tx.clone().try_into_recovered().unwrap().signer());
+            add(&pool, tx).await;
+        }
+        let honest = *addresses.last().unwrap();
+        let rank = pool.best_transactions().position(|tx| tx.sender() == honest).unwrap();
+        assert!(rank >= 300, "the honest sender ranks {rank}");
+        let book = reth_unicity_payload::candidates::CandidateBook::default();
+        let mut probed = Vec::new();
+        for _ in 0..senders {
+            let mut it = book.rotate(&pool, pool.best_transactions(), u64::MAX);
+            let first = it.next().unwrap();
+            probed.push(first.sender());
+            // the probe is not offered twice in the same pass
+            assert!(it.all(|tx| tx.hash() != first.hash()));
+        }
+        assert!(probed.contains(&honest));
+        let mut unique = probed.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), usize::from(senders), "one probe per sender per round");
+        // a probe above the remaining budget is not reserved for its sender
+        let mut it = book.rotate(&pool, pool.best_transactions(), 20_000);
+        assert!(it.next().is_some_and(|tx| tx.gas_limit() == 21_000), "fee order continues");
+    }
+
+    /// A job's budget lives as long as the job: past the tracking bound a retry of a live job
+    /// finds its own budget, never a fresh allowance.
+    #[test]
+    fn a_live_jobs_budget_survives_other_jobs() {
+        use reth_unicity_payload::candidates::{CandidateBook, MAX_TRACKED_JOBS};
+        use std::time::Duration;
+        let book = CandidateBook::default();
+        let first = PayloadId::new([1; 8]);
+        let long = Duration::from_secs(60);
+        drop(book.attempt(first, B256::ZERO, 1_000, long, long));
+        {
+            use reth_ethereum_payload_builder::CandidatePolicy;
+            let policy = book.attempt(first, B256::ZERO, 1_000, long, long);
+            policy.admit(B256::repeat_byte(1), Address::ZERO, 700).unwrap();
+        }
+        assert_eq!(book.remaining(first), 1_300);
+        for i in 0..(MAX_TRACKED_JOBS as u64 + 10) {
+            let mut id = [0u8; 8];
+            id.copy_from_slice(&(i + 100).to_be_bytes());
+            drop(book.attempt(PayloadId::new(id), B256::ZERO, 1_000, long, long));
+        }
+        drop(book.attempt(first, B256::ZERO, 1_000, long, long));
+        assert_eq!(book.remaining(first), 1_300, "the retry kept its charged budget");
+        // an expired job is the one evicted
+        let short = PayloadId::new([2; 8]);
+        drop(book.attempt(short, B256::ZERO, 1_000, Duration::ZERO, Duration::ZERO));
+        drop(book.attempt(PayloadId::new([3; 8]), B256::ZERO, 1_000, long, long));
+        assert_eq!(book.remaining(first), 1_300);
+    }
+
+    /// The first attempt of a job keeps a finished, system-prefix payload before any speculative
+    /// work; a resolve that finds no best payload takes it at once, never waiting for a build.
+    #[tokio::test]
+    async fn the_first_attempt_keeps_a_finished_fallback() {
+        let (w, pool) = world(&[8], Duration::from_secs(60)).await;
+        add(&pool, tx(8, w.price, Address::repeat_byte(0x42), vec![], 21_000)).await;
+        let args = || {
+            BuildArguments::new(
+                Default::default(),
+                None,
+                None,
+                w.config.clone(),
+                Default::default(),
+                None,
+            )
+        };
+        // before any attempt: race an empty payload, never await a speculative build
+        assert!(matches!(
+            w.builder.on_missing_payload(args()),
+            MissingPayloadBehaviour::RaceEmptyPayload
+        ));
+        let built = attempt(&w);
+        assert_eq!(built.block().body().transactions.len(), 1, "the attempt still speculates");
+        let fallback = match w.builder.on_missing_payload(args()) {
+            MissingPayloadBehaviour::RacePayload(job) => job().unwrap(),
+            _ => panic!("the kept fallback is not offered"),
+        };
+        assert!(fallback.block().body().transactions.is_empty());
+        let recovered = RecoveredBlock::try_new(
+            fallback.block().clone().into_block(),
+            vec![],
+            fallback.block().hash(),
+        )
+        .unwrap();
+        replay_complete(&w.evm, w.state.clone(), &w.state, &recovered).unwrap();
+    }
+
     /// At the cutoff selection stops and the valid prefix (here: just the system prefix) is
     /// finished and replays.
     #[tokio::test]
@@ -5995,4 +6124,28 @@ mod bridge_receipt_builder {
         .unwrap();
         replay_complete(&w.evm, w.state.clone(), &w.state, &recovered).unwrap();
     }
+}
+
+/// `unicity_rulesV1` publishes the bridge-receipt profile the node verified at startup, so the
+/// paired shard node can compare it with its generation profile; a generation without the rule
+/// publishes none.
+#[tokio::test]
+async fn rules_v1_publishes_the_verified_bridge_receipt_profile() {
+    use reth_unicity_execution::bridge_receipts::{bridge_receipt_rule_id, BridgeReceiptPins};
+    let (client, ..) = seal_fixture();
+    let (_dir, store) = temp_store();
+    let plain = UnicityRpcModuleImpl::new(client.clone(), store.clone());
+    assert!(plain.rules_v1().await.unwrap().bridge_receipts.is_none());
+    let pins = BridgeReceiptPins {
+        release_digest: B256::repeat_byte(1),
+        not_before_uc_time: 0,
+        table_digest: B256::repeat_byte(2),
+    };
+    let pinned = UnicityRpcModuleImpl::new(client, store).with_bridge_receipts(Some(pins));
+    let view = pinned.rules_v1().await.unwrap().bridge_receipts.unwrap();
+    assert_eq!(view.rule_id, bridge_receipt_rule_id());
+    assert_eq!(
+        (view.release_digest, view.table_digest, view.limit),
+        (pins.release_digest, pins.table_digest, 4083)
+    );
 }

@@ -10894,6 +10894,7 @@ dependencies = [
  "eyre",
  "futures-util",
  "jsonrpsee",
+ "metrics",
  "reth-basic-payload-builder",
  "reth-chain-state",
  "reth-chainspec",
