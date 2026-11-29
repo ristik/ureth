@@ -43,6 +43,18 @@ pub const SUPPORTED_SPECS: [SpecId; 2] = [SpecId::CANCUN, SpecId::PRAGUE];
 /// be scheduled, observed and refused end to end (see `briefs/vt07-test-rule.md`).
 pub const NOOP_TEST_RULE_NAME: &str = "noop-test-v1";
 
+/// Name of the root-consensus Freeze/Commit expiry rule (bft-core#1398): from its root epoch the
+/// old root set must end an endorsed handoff attempt whose Commit was not ordered within 24 root
+/// rounds of its Freeze. It is enforced by the root chain alone and changes nothing in EVM
+/// execution; a node knows it so that the registry may schedule it without every EVM block refusing
+/// with [`UpgradeRequired`].
+pub const FREEZE_COMMIT_EXPIRY_RULE_NAME: &str = "freeze-commit-expiry-v1-n24";
+
+/// The Freeze/Commit expiry rule's id.
+pub fn freeze_commit_expiry_rule_id() -> B256 {
+    rule_id(FREEZE_COMMIT_EXPIRY_RULE_NAME)
+}
+
 /// `ruleId = keccak256("unicity.rule/" + name)`.
 pub fn rule_id(name: &str) -> B256 {
     let mut preimage = Vec::with_capacity(RULE_PREFIX.len() + name.len());
@@ -142,6 +154,12 @@ pub fn builtin_rules() -> Vec<KnownRule> {
     rules.push(KnownRule {
         name: crate::bridge_receipts::BRIDGE_RECEIPT_RULE_NAME,
         id: crate::bridge_receipts::bridge_receipt_rule_id(),
+        spec: GENESIS_SPEC,
+    });
+    // the root's Freeze/Commit expiry (bft-core#1398): root consensus only, no spec change
+    rules.push(KnownRule {
+        name: FREEZE_COMMIT_EXPIRY_RULE_NAME,
+        id: freeze_commit_expiry_rule_id(),
         spec: GENESIS_SPEC,
     });
     #[cfg(feature = "test-prague-rule")]
@@ -952,6 +970,38 @@ mod tests {
     #[test]
     fn the_binary_knows_the_test_rule() {
         assert!(RuleSet::builtin().contains(&noop_test_rule_id()));
+    }
+
+    /// Every build, the release (`no-test-rule`) one included, knows the root's Freeze/Commit
+    /// expiry rule: an Active or Latched entry of it in force resolves to the genesis spec, never
+    /// to `UpgradeRequired`. The id is bft-core's `vrschema.RuleID("freeze-commit-expiry-v1-n24")`
+    /// (bft-core `rootchain/consensus/storage/testdata/handoff-expiry-vectors.json`, `rule_id`).
+    #[test]
+    fn every_build_knows_the_freeze_commit_expiry_rule_without_a_spec_change() {
+        let id = freeze_commit_expiry_rule_id();
+        assert_eq!(id, b256!("726ffb72b6465f5aa6c6dbeb5af063558a7ad4fc796241b1ad7175ed66442d49"));
+        assert!(RuleSet::builtin().contains(&id));
+        let rules = UnicityRules::with_known(builtin_rules());
+        for (state, change_id) in [(EntryState::Latched, 1), (EntryState::Active, 2)] {
+            let mut db = seed(&[ScheduleEntry {
+                rule_id: id,
+                ..entry(FREEZE_COMMIT_EXPIRY_RULE_NAME, 1, state, change_id)
+            }]);
+            for epoch in [1, 2, 1000] {
+                let (spec, set) = rules.resolve(&mut db, VR, epoch).unwrap();
+                assert_eq!(spec, GENESIS_SPEC, "no EVM execution change");
+                assert!(set.contains(&id));
+            }
+        }
+        // a binary without it would refuse every block from E on: what this entry prevents
+        let mut db = seed(&[ScheduleEntry {
+            rule_id: id,
+            ..entry(FREEZE_COMMIT_EXPIRY_RULE_NAME, 1, EntryState::Latched, 1)
+        }]);
+        assert!(matches!(
+            UnicityRules::with_known(known_noop()).resolve(&mut db, VR, 1),
+            Err(RuleError::UpgradeRequired(_))
+        ));
     }
 
     #[cfg(feature = "test-prague-rule")]
