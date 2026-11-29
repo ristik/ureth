@@ -741,10 +741,11 @@ async fn real_pool_payload_resolves_prefix_skips_oversized_and_replays() {
         Default::default(),
         None,
     );
-    // the job's first attempt kept a finished fallback: a resolve without a best payload races it
+    // the job's first attempt kept a finished fallback: a resolve without a best payload gets it,
+    // held until its release
     match builder.on_missing_payload(valid_missing_args) {
-        MissingPayloadBehaviour::RacePayload(fallback) => {
-            assert!(fallback().unwrap().block().body().transactions.is_empty())
+        MissingPayloadBehaviour::Fallback { payload, .. } => {
+            assert!(payload.block().body().transactions.is_empty())
         }
         other => panic!("the kept fallback is not offered: {other:?}"),
     }
@@ -6065,6 +6066,102 @@ mod bridge_receipt_builder {
         assert_eq!(unique.len(), usize::from(senders), "every sender was probed within one pass");
     }
 
+    /// A full window of queued-only senders (no pending head, so no probe and no slot freed)
+    /// does not hold discovery: the cursor advances past it and every eligible sender outside the
+    /// window reaches the probe.
+    #[tokio::test]
+    async fn a_full_window_of_queued_only_senders_does_not_stall_discovery() {
+        use reth_transaction_pool::{
+            TransactionPool, TransactionValidationOutcome, TransactionValidator,
+        };
+        /// Every sender's on-chain nonce is 0: a nonce-1 transaction alone is queued.
+        #[derive(Debug, Default)]
+        struct NonceZero(OkValidator<EthPooledTransaction>);
+        impl TransactionValidator for NonceZero {
+            type Transaction = EthPooledTransaction;
+            type Block = reth_ethereum_primitives::Block;
+            async fn validate_transaction(
+                &self,
+                origin: TransactionOrigin,
+                transaction: Self::Transaction,
+            ) -> TransactionValidationOutcome<Self::Transaction> {
+                match self.0.validate_transaction(origin, transaction).await {
+                    TransactionValidationOutcome::Valid {
+                        balance,
+                        bytecode_hash,
+                        transaction,
+                        propagate,
+                        authorities,
+                        ..
+                    } => TransactionValidationOutcome::Valid {
+                        balance,
+                        state_nonce: 0,
+                        bytecode_hash,
+                        transaction,
+                        propagate,
+                        authorities,
+                    },
+                    other => other,
+                }
+            }
+        }
+        let pool = Pool::new(
+            NonceZero::default(),
+            CoinbaseTipOrdering::default(),
+            InMemoryBlobStore::default(),
+            Default::default(),
+        );
+        let add = |tx: TransactionSigned| {
+            let pool = pool.clone();
+            async move {
+                let recovered = tx.try_into_recovered().unwrap();
+                pool.add_transaction(
+                    TransactionOrigin::External,
+                    EthPooledTransaction::new(recovered, 200),
+                )
+                .await
+                .unwrap();
+            }
+        };
+        let senders = 20u16;
+        let signer = |i: u16| wide_tx(i, 1).try_into_recovered().unwrap().signer();
+        let mut order: Vec<u16> = (0..senders).collect();
+        order.sort_by_key(|i| signer(*i));
+        // the four lowest addresses fill the window first; each has only a nonce-1 transaction
+        let (queued, eligible) = order.split_at(4);
+        for i in queued {
+            let t = Transaction::Legacy(TxLegacy {
+                chain_id: Some(1337),
+                nonce: 1,
+                gas_price: 2_000_000_000,
+                gas_limit: 21_000,
+                to: TxKind::Call(Address::repeat_byte(0x42)),
+                value: U256::ZERO,
+                input: Default::default(),
+            });
+            let signature = sign_message(wide_key(*i), t.signature_hash()).unwrap();
+            add(TransactionSigned::new_unhashed(t, signature)).await;
+        }
+        for i in eligible {
+            add(wide_tx(*i, 1_000_000_000)).await;
+        }
+        for i in queued {
+            assert!(pool.get_pending_transactions_by_sender(signer(*i)).is_empty(), "queued only");
+        }
+        let book = reth_unicity_payload::candidates::CandidateBook::with_rotation_bound(4);
+        let mut probed = Vec::new();
+        for _ in 0..eligible.len() {
+            let mut it = book.rotate(&pool, pool.best_transactions(), u64::MAX);
+            probed.push(it.next().unwrap().sender());
+        }
+        let mut want: Vec<Address> = eligible.iter().map(|i| signer(*i)).collect();
+        want.sort();
+        probed.sort();
+        assert_eq!(probed, want, "every eligible sender outside the window got the probe");
+        let window = book.rotation();
+        assert!(window.iter().all(|a| queued.iter().any(|i| signer(*i) == *a)));
+    }
+
     /// A job's budget lives as long as the job: past the tracking bound a retry of a live job
     /// finds its own budget, never a fresh allowance.
     #[test]
@@ -6112,7 +6209,8 @@ mod bridge_receipt_builder {
     }
 
     /// The first attempt of a job keeps a finished, system-prefix payload before any speculative
-    /// work; a resolve that finds no best payload takes it at once, never waiting for a build.
+    /// work; a resolve that finds no best payload hands that payload itself to the resolver, held
+    /// until the job's fallback instant (cutoff plus one selection window), not a task to wait on.
     #[tokio::test]
     async fn the_first_attempt_keeps_a_finished_fallback() {
         let cutoff = Duration::from_millis(250);
@@ -6128,25 +6226,25 @@ mod bridge_receipt_builder {
                 None,
             )
         };
-        // before any attempt: an empty payload is raced, held back one selection window past the
-        // cutoff so an in-flight attempt that finishes in time wins the handoff
+        // before any attempt: an empty payload is built at the handoff and held to the window
         let start = std::time::Instant::now();
         let early = match w.builder.on_missing_payload(args()) {
-            MissingPayloadBehaviour::RacePayload(job) => job().unwrap(),
-            _ => panic!("no fallback is raced before the first attempt"),
+            MissingPayloadBehaviour::RacePayloadUntil { job, release } => {
+                assert!(release >= start + cutoff * 2 - Duration::from_millis(20));
+                job().unwrap()
+            }
+            other => panic!("no held fallback before the first attempt: {other:?}"),
         };
         assert!(early.block().body().transactions.is_empty());
-        assert!(start.elapsed() >= cutoff * 2, "the fallback is not released before the window");
         let started = std::time::Instant::now();
         let built = attempt(&w);
         assert_eq!(built.block().body().transactions.len(), 1, "the attempt still speculates");
-        let fallback = match w.builder.on_missing_payload(args()) {
-            MissingPayloadBehaviour::RacePayload(job) => job().unwrap(),
-            _ => panic!("the kept fallback is not offered"),
+        let (fallback, release) = match w.builder.on_missing_payload(args()) {
+            MissingPayloadBehaviour::Fallback { payload, release } => (payload, release),
+            other => panic!("the kept fallback is not offered: {other:?}"),
         };
-        // the kept fallback is released at the job's instant (cutoff plus one window), not at once
-        assert!(started.elapsed() >= cutoff * 2 - Duration::from_millis(20));
-        assert!(started.elapsed() < cutoff * 2 + Duration::from_secs(5));
+        assert!(release >= started + cutoff * 2 - Duration::from_millis(20));
+        assert!(release < started + cutoff * 2 + Duration::from_secs(5));
         assert!(fallback.block().body().transactions.is_empty());
         let recovered = RecoveredBlock::try_new(
             fallback.block().clone().into_block(),
@@ -6158,60 +6256,35 @@ mod bridge_receipt_builder {
     }
 
     /// The fallback is released no later than the job's actual deadline (fixed by the job
-    /// generator at creation, before the worker ran), however long the selection window: a resolve
-    /// that arrives before any attempt still gets a finished payload by then.
+    /// generator at creation, before the worker ran), however long the selection window, both
+    /// before and after a first attempt.
     #[tokio::test]
     async fn the_fallback_release_is_clamped_to_the_job_deadline() {
         let cutoff = Duration::from_secs(5);
         let (w, _pool) = world(&[8], cutoff).await;
         let deadline = std::time::Instant::now() + Duration::from_millis(300);
+        let config = w.config.clone().with_deadline(Some(deadline));
         let args = || {
             BuildArguments::new(
                 Default::default(),
                 None,
                 None,
-                w.config.clone().with_deadline(Some(deadline)),
+                config.clone(),
                 Default::default(),
                 None,
             )
         };
-        let started = std::time::Instant::now();
-        let early = match w.builder.on_missing_payload(args()) {
-            MissingPayloadBehaviour::RacePayload(job) => job().unwrap(),
-            _ => panic!("no fallback is raced"),
-        };
-        assert!(early.block().body().transactions.is_empty());
-        assert!(std::time::Instant::now() >= deadline - Duration::from_millis(20));
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "released at the deadline, not 2 x cutoff"
-        );
-        // after a first attempt (whose clock starts late, at the worker) the kept fallback is
-        // released at the same deadline too
-        let deadline = std::time::Instant::now() + Duration::from_millis(300);
-        let config = w.config.clone().with_deadline(Some(deadline));
-        let first = BuildArguments::new(
-            Default::default(),
-            None,
-            None,
-            config.clone(),
-            Default::default(),
-            None,
-        );
-        let _ = w.builder.try_build(first).unwrap();
-        let started = std::time::Instant::now();
-        match w.builder.on_missing_payload(BuildArguments::new(
-            Default::default(),
-            None,
-            None,
-            config,
-            Default::default(),
-            None,
-        )) {
-            MissingPayloadBehaviour::RacePayload(job) => drop(job().unwrap()),
-            _ => panic!("the kept fallback is not offered"),
+        match w.builder.on_missing_payload(args()) {
+            MissingPayloadBehaviour::RacePayloadUntil { release, .. } => {
+                assert_eq!(release, deadline)
+            }
+            other => panic!("no held fallback: {other:?}"),
         }
-        assert!(started.elapsed() < Duration::from_secs(2));
+        let _ = w.builder.try_build(args()).unwrap();
+        match w.builder.on_missing_payload(args()) {
+            MissingPayloadBehaviour::Fallback { release, .. } => assert_eq!(release, deadline),
+            other => panic!("the kept fallback is not offered: {other:?}"),
+        }
     }
 
     /// At the cutoff selection stops and the valid prefix (here: just the system prefix) is

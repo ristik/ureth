@@ -624,40 +624,33 @@ where
             Ok(config) => config,
             Err(error) => return MissingPayloadBehaviour::RacePayload(Box::new(|| Err(error))),
         };
-        // The handoff never starts a build it has to wait for, and never gives up the in-flight
-        // attempt before the selection window has closed: the job's finished fallback (or, while
-        // the first attempt has not finished it yet, an empty payload built now) races the
-        // in-flight attempt and is released at the job's fallback instant, one selection window
-        // after the cutoff and never past its deadline.
+        // The handoff never waits for a speculative build past the job's fallback instant (one
+        // selection window after the cutoff, never past the job's deadline, which the generator
+        // fixed at creation, before any worker ran). The resolver holds the job's finished
+        // fallback and delivers it at that instant unless a build finished first; while the
+        // first attempt has not finished the fallback yet, an empty payload is built now and held
+        // the same way.
         let job = args.config.payload_id();
-        // never past the job's actual deadline (fixed at its creation, before any worker ran)
         let deadline = job_deadline(&args.config.deadline, self.job_lifetime);
         let release = self
             .candidates
             .fallback_release(job)
             .unwrap_or_else(|| std::time::Instant::now() + self.selection_cutoff * 2)
             .min(deadline);
-        let wait = move || {
-            let now = std::time::Instant::now();
-            if release > now {
-                std::thread::sleep(release - now);
-            }
-        };
-        if let Some(fallback) = self.candidates.fallback::<EthBuiltPayload>(job) {
-            return MissingPayloadBehaviour::RacePayload(Box::new(move || {
-                wait();
-                Ok(fallback)
-            }));
+        if let Some(payload) = self.candidates.fallback::<EthBuiltPayload>(job) {
+            return MissingPayloadBehaviour::Fallback { payload, release };
         }
         let builder = self.for_resolved_job(&args.config, evm_config.clone());
         let parent_accounting = self.clone();
         let (_, config) = split_config(args.config);
-        MissingPayloadBehaviour::RacePayload(Box::new(move || {
-            let payload = builder.build_empty_payload(config)?;
-            parent_accounting.remember_parent(&evm_config, &payload)?;
-            wait();
-            Ok(payload)
-        }))
+        MissingPayloadBehaviour::RacePayloadUntil {
+            job: Box::new(move || {
+                let payload = builder.build_empty_payload(config)?;
+                parent_accounting.remember_parent(&evm_config, &payload)?;
+                Ok(payload)
+            }),
+            release,
+        }
     }
 
     fn build_empty_payload(

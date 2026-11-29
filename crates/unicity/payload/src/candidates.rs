@@ -195,24 +195,24 @@ impl CandidateBook {
             let split = fresh.partition_point(|s| *s <= cursor);
             fresh.rotate_left(split);
         }
-        let mut waiting = fresh.len();
-        for sender in fresh {
-            if book.rotation.len() >= bound {
-                break;
-            }
+        let mut outside = fresh.into_iter();
+        let mut waiting = outside.len();
+        while book.rotation.len() < bound {
+            let Some(sender) = outside.next() else { break };
             book.rotation.push_back(sender);
             book.cursor = Some(sender);
             waiting -= 1;
         }
+        let probe_of = |sender: Address| {
+            pool.get_pending_transactions_by_sender(sender)
+                .into_iter()
+                .min_by_key(|tx| tx.nonce())
+                .filter(|tx| tx.gas_limit() <= budget)
+        };
         let mut first = None;
         for position in 0..book.rotation.len() {
             let sender = book.rotation[position];
-            let probe = pool
-                .get_pending_transactions_by_sender(sender)
-                .into_iter()
-                .min_by_key(|tx| tx.nonce())
-                .filter(|tx| tx.gas_limit() <= budget);
-            if let Some(tx) = probe {
+            if let Some(tx) = probe_of(sender) {
                 first = Some(tx);
                 book.rotation.remove(position);
                 // with senders waiting outside the full window the served sender leaves it (it
@@ -221,6 +221,19 @@ impl CandidateBook {
                     book.rotation.push_back(sender);
                 }
                 break;
+            }
+        }
+        // A full window with no affordable pending head (queued-only senders, say) frees no slot:
+        // discovery then advances past it along the cursor, at most one window's worth of senders
+        // per pass, and the first waiting sender with an affordable pending head gets the probe.
+        // The window keeps its members; the served sender is not enrolled while others wait.
+        if first.is_none() {
+            for sender in outside.take(bound) {
+                book.cursor = Some(sender);
+                if let Some(tx) = probe_of(sender) {
+                    first = Some(tx);
+                    break;
+                }
             }
         }
         let first_hash = first.as_ref().map(|tx| *tx.hash());

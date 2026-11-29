@@ -567,6 +567,8 @@ where
 
         let maybe_better = self.pending_block.take();
         let mut empty_payload = None;
+        let mut fallback = None;
+        let mut release = None;
 
         if best_payload.is_none() {
             debug!(target: "payload_builder", id=%self.config.payload_id(), "no best payload yet to resolve, building empty payload");
@@ -615,13 +617,35 @@ where
                     );
                     empty_payload = Some(rx);
                 }
+                MissingPayloadBehaviour::Fallback { payload, release: at } => {
+                    debug!(target: "payload_builder", id=%self.config.payload_id(), "holding the finished fallback payload until its release");
+                    fallback = Some(Ok(payload));
+                    release = Some(at);
+                }
+                MissingPayloadBehaviour::RacePayloadUntil { job, release: at } => {
+                    debug!(target: "payload_builder", id=%self.config.payload_id(), "building the fallback payload, held until its release");
+                    let (tx, rx) = oneshot::channel();
+                    self.executor.spawn_blocking_named_or_tokio(
+                        PAYLOAD_BUILDER_THREAD_NAME,
+                        move || {
+                            let _ = tx.send(job());
+                        },
+                    );
+                    empty_payload = Some(rx);
+                    release = Some(at);
+                }
             };
         }
 
+        let waits = kind == PayloadKind::WaitForPending;
         let fut = ResolveBestPayload {
             best_payload,
             maybe_better,
-            empty_payload: empty_payload.filter(|_| kind != PayloadKind::WaitForPending),
+            empty_payload: empty_payload.filter(|_| !waits),
+            fallback: fallback.filter(|_| !waits),
+            release: release
+                .filter(|_| !waits)
+                .map(|at| Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(at)))),
             deadline: self.config.deadline,
         };
 
@@ -674,14 +698,24 @@ pub struct ResolveBestPayload<Payload> {
     pub maybe_better: Option<PendingPayload<Payload>>,
     /// The empty payload building job in progress, if any.
     pub empty_payload: Option<oneshot::Receiver<Result<Payload, PayloadBuilderError>>>,
-    /// The job's deadline. Once it has passed, a ready fallback (`empty_payload`) is taken before
-    /// an in-flight build that finished late.
+    /// A finished fallback held until `release` (or the result of `empty_payload`, once it
+    /// finished, while a release is set).
+    pub fallback: Option<Result<Payload, PayloadBuilderError>>,
+    /// When the fallback is delivered. Before it, a finished build wins and the fallback is held;
+    /// from it on, a build still in flight (or one that finishes only now) is not taken: the
+    /// payload already finished, else the fallback, resolves.
+    pub release: Option<Pin<Box<Sleep>>>,
+    /// The job's deadline: once it has passed, a best payload already built is returned without
+    /// waiting on, or taking, an in-flight build.
     pub deadline: Option<std::time::Instant>,
 }
 
 impl<Payload> ResolveBestPayload<Payload> {
     const fn is_empty(&self) -> bool {
-        self.best_payload.is_none() && self.maybe_better.is_none() && self.empty_payload.is_none()
+        self.best_payload.is_none() &&
+            self.maybe_better.is_none() &&
+            self.empty_payload.is_none() &&
+            self.fallback.is_none()
     }
 }
 
@@ -694,18 +728,54 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
 
-        // past the deadline a finished fallback wins over an in-flight build that finished late
-        if this.best_payload.is_none() &&
-            this.deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) &&
-            let Some(fut) = Pin::new(&mut this.empty_payload).as_pin_mut() &&
-            let Poll::Ready(res) = fut.poll(cx)
-        {
-            this.empty_payload = None;
-            debug!(target: "payload_builder", "resolving the fallback payload at the deadline");
-            return match res {
-                Ok(res) => Poll::Ready(res),
-                Err(err) => Poll::Ready(Err(err.into())),
+        if this.release.is_some() {
+            // a fallback being built is kept once it finished, for the release
+            if this.fallback.is_none() &&
+                let Some(fut) = Pin::new(&mut this.empty_payload).as_pin_mut() &&
+                let Poll::Ready(res) = fut.poll(cx)
+            {
+                this.empty_payload = None;
+                this.fallback = Some(res.map_err(Into::into).and_then(|res| res));
             }
+            let released = this.release.as_mut().is_some_and(|at| at.as_mut().poll(cx).is_ready());
+            if released {
+                // deterministic at the release: what finished before it, else the fallback
+                if let Some(best) = this.best_payload.take() {
+                    return Poll::Ready(Ok(best))
+                }
+                if let Some(fallback) = this.fallback.take() {
+                    debug!(target: "payload_builder", "resolving the fallback payload at its release");
+                    return Poll::Ready(fallback)
+                }
+                if this.empty_payload.is_some() {
+                    // still being built: it alone is awaited (its receiver is registered above)
+                    return Poll::Pending
+                }
+                this.release = None;
+            } else {
+                // before the release a finished build wins; the fallback is held
+                if let Some(fut) = Pin::new(&mut this.maybe_better).as_pin_mut() &&
+                    let Poll::Ready(res) = fut.poll(cx)
+                {
+                    this.maybe_better = None;
+                    if let Ok(Some(payload)) = res.map(|out| out.into_payload()) {
+                        debug!(target: "payload_builder", "resolving better payload before the fallback's release");
+                        return Poll::Ready(Ok(payload))
+                    }
+                }
+                if let Some(best) = this.best_payload.take() {
+                    return Poll::Ready(Ok(best))
+                }
+                return Poll::Pending
+            }
+        }
+
+        // past the job's deadline the payload built in time is the answer, not a late build
+        if this.deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) &&
+            let Some(best) = this.best_payload.take()
+        {
+            debug!(target: "payload_builder", "resolving the best payload at the deadline");
+            return Poll::Ready(Ok(best))
         }
 
         // check if there is a better payload before returning the best payload
@@ -1043,6 +1113,21 @@ pub enum MissingPayloadBehaviour<Payload> {
     RaceEmptyPayload,
     /// Race the in progress payload process with this job.
     RacePayload(Box<dyn FnOnce() -> Result<Payload, PayloadBuilderError> + Send>),
+    /// A finished fallback payload, held by the resolver until `release` and delivered then
+    /// unless a build finished first.
+    Fallback {
+        /// The finished payload.
+        payload: Payload,
+        /// When the resolver delivers it.
+        release: std::time::Instant,
+    },
+    /// Build a fallback payload with `job` now; the resolver holds its result until `release`.
+    RacePayloadUntil {
+        /// Builds the fallback.
+        job: Box<dyn FnOnce() -> Result<Payload, PayloadBuilderError> + Send>,
+        /// When the resolver delivers it.
+        release: std::time::Instant,
+    },
 }
 
 impl<Payload> fmt::Debug for MissingPayloadBehaviour<Payload> {
@@ -1053,6 +1138,10 @@ impl<Payload> fmt::Debug for MissingPayloadBehaviour<Payload> {
                 write!(f, "RaceEmptyPayload")
             }
             Self::RacePayload(_) => write!(f, "RacePayload"),
+            Self::Fallback { release, .. } => write!(f, "Fallback {{ release: {release:?} }}"),
+            Self::RacePayloadUntil { release, .. } => {
+                write!(f, "RacePayloadUntil {{ release: {release:?} }}")
+            }
         }
     }
 }
@@ -1081,7 +1170,6 @@ fn duration_until(unix_timestamp_secs: u64) -> Duration {
 #[cfg(test)]
 mod resolve_tests {
     use super::*;
-    use futures_util::FutureExt;
 
     type Outcome = Result<BuildOutcome<u32>, PayloadBuilderError>;
 
@@ -1090,49 +1178,85 @@ mod resolve_tests {
         (tx, PendingPayload::new(CancelOnDrop::default(), rx))
     }
 
-    fn fallback(value: u32) -> oneshot::Receiver<Result<u32, PayloadBuilderError>> {
-        let (tx, rx) = oneshot::channel();
-        tx.send(Ok(value)).unwrap();
-        rx
-    }
-
-    fn resolve(
+    fn held(
         maybe_better: PendingPayload<u32>,
-        deadline: std::time::Instant,
-    ) -> ResolveBestPayload<u32> {
-        ResolveBestPayload {
+        after: Duration,
+        fallback: Option<u32>,
+    ) -> (ResolveBestPayload<u32>, Option<oneshot::Sender<Result<u32, PayloadBuilderError>>>) {
+        let (empty_tx, empty_rx) = oneshot::channel();
+        let building = fallback.is_none();
+        let fut = ResolveBestPayload {
             best_payload: None,
             maybe_better: Some(maybe_better),
-            empty_payload: Some(fallback(2)),
-            deadline: Some(deadline),
-        }
+            empty_payload: building.then_some(empty_rx),
+            fallback: fallback.map(Ok),
+            release: Some(Box::pin(tokio::time::sleep(after))),
+            deadline: None,
+        };
+        (fut, building.then_some(empty_tx))
     }
 
-    /// A worker still waiting for its permit (or still finalizing) at the deadline does not hold
-    /// the handoff: the finished fallback resolves.
-    #[test]
-    fn a_delayed_worker_yields_the_fallback_at_the_deadline() {
+    /// A worker still waiting for its permit (or still finalizing) does not hold the handoff:
+    /// the retained fallback resolves at its release, deterministically.
+    #[tokio::test]
+    async fn a_delayed_worker_yields_the_fallback_at_its_release() {
         let (_worker, pending) = in_flight();
-        let past = std::time::Instant::now() - Duration::from_millis(1);
-        assert_eq!(resolve(pending, past).now_or_never().unwrap().unwrap(), 2);
+        let started = std::time::Instant::now();
+        let (fut, _) = held(pending, Duration::from_millis(100), Some(2));
+        assert_eq!(fut.await.unwrap(), 2);
+        assert!(started.elapsed() >= Duration::from_millis(100));
     }
 
-    /// An in-flight build that finished only after the deadline loses to the finished fallback.
-    #[test]
-    fn a_build_finished_late_loses_to_the_fallback() {
+    /// A build that finishes only after the release loses to the fallback, even when the
+    /// resolver is first polled after both are ready.
+    #[tokio::test]
+    async fn a_build_finished_late_loses_to_the_fallback() {
         let (worker, pending) = in_flight();
+        let (fut, _) = held(pending, Duration::from_millis(20), Some(2));
+        tokio::time::sleep(Duration::from_millis(60)).await;
         worker.send(Ok(BuildOutcome::Freeze(1))).unwrap();
-        let past = std::time::Instant::now() - Duration::from_millis(1);
-        assert_eq!(resolve(pending, past).now_or_never().unwrap().unwrap(), 2);
+        assert_eq!(fut.await.unwrap(), 2, "first polled after expiry: the fallback wins");
     }
 
-    /// Before the deadline a finished in-flight build wins, and an unfinished one is waited for
-    /// only as long as the fallback is held back.
-    #[test]
-    fn before_the_deadline_the_finished_build_wins() {
+    /// Before the release a finished build wins.
+    #[tokio::test]
+    async fn before_the_release_the_finished_build_wins() {
+        let (worker, pending) = in_flight();
+        let (fut, _) = held(pending, Duration::from_secs(60), Some(2));
+        worker.send(Ok(BuildOutcome::Freeze(1))).unwrap();
+        assert_eq!(fut.await.unwrap(), 1);
+    }
+
+    /// A fallback still being built at the release is awaited alone; a speculative result that
+    /// finishes meanwhile is not taken.
+    #[tokio::test]
+    async fn a_fallback_still_pending_at_the_release_is_awaited() {
+        let (worker, pending) = in_flight();
+        let (fut, empty) = held(pending, Duration::from_millis(20), None);
+        let empty = empty.unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            worker.send(Ok(BuildOutcome::Freeze(1))).unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = empty.send(Ok(2));
+        });
+        assert_eq!(fut.await.unwrap(), 2);
+    }
+
+    /// First polled after the deadline with a best payload already built: the best payload
+    /// resolves, not a build that finished late.
+    #[tokio::test]
+    async fn after_the_deadline_the_best_payload_beats_a_late_build() {
         let (worker, pending) = in_flight();
         worker.send(Ok(BuildOutcome::Freeze(1))).unwrap();
-        let future = std::time::Instant::now() + Duration::from_secs(60);
-        assert_eq!(resolve(pending, future).now_or_never().unwrap().unwrap(), 1);
+        let fut = ResolveBestPayload {
+            best_payload: Some(3),
+            maybe_better: Some(pending),
+            empty_payload: None,
+            fallback: None,
+            release: None,
+            deadline: Some(std::time::Instant::now() - Duration::from_millis(1)),
+        };
+        assert_eq!(fut.await.unwrap(), 3);
     }
 }
