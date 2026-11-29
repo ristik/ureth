@@ -1048,6 +1048,23 @@ mod tests {
         assert!(rpc_projection(&mut db, 30_000_000, Some(wrong), 2, &big).is_err());
         let wrong = BridgeReceiptPins { table_digest: B256::repeat_byte(2), ..pins };
         assert!(rpc_projection(&mut db, 30_000_000, Some(wrong), 2, &big).is_err());
+        // a snapshot without the expected activation (empty schedule) is an error, not a pass
+        let mut bare = CacheDB::new(EmptyDB::default());
+        bare.insert_account_info(
+            BRIDGE_EMITTER_TABLE,
+            AccountInfo::default()
+                .with_code(Bytecode::new_raw(BRIDGE_EMITTER_TABLE_CODE.to_vec().into())),
+        );
+        for (slot, value) in table().storage() {
+            bare.insert_account_storage(BRIDGE_EMITTER_TABLE, slot, value).unwrap();
+        }
+        bare.insert_account_storage(
+            crate::SEAL_REGISTRY,
+            U256::from_be_bytes(crate::ASSIGNMENT_ROOT_EPOCH_SLOT.0),
+            U256::from(1),
+        )
+        .unwrap();
+        assert!(rpc_projection(&mut bare, 30_000_000, p, 2, &big).is_err());
         // each one-byte width boundary of the projected ordinary cumulative gas decides the same
         // receipt as the executor would at that cumulative gas
         for boundary in [0x80u64, 0x100, 0x1_0000, 0x100_0000, 0x1_0000_0000] {
