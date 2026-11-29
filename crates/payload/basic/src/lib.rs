@@ -569,6 +569,7 @@ where
         let mut empty_payload = None;
         let mut fallback = None;
         let mut release = None;
+        let mut published = None;
 
         if best_payload.is_none() {
             debug!(target: "payload_builder", id=%self.config.payload_id(), "no best payload yet to resolve, building empty payload");
@@ -622,7 +623,8 @@ where
                     fallback = Some(Ok(payload));
                     release = Some(at);
                 }
-                MissingPayloadBehaviour::RacePayloadUntil { job, release: at } => {
+                MissingPayloadBehaviour::RacePayloadUntil { job, release: at, published: slot } => {
+                    published = slot;
                     debug!(target: "payload_builder", id=%self.config.payload_id(), "building the fallback payload, held until its release");
                     let (tx, rx) = oneshot::channel();
                     self.executor.spawn_blocking_named_or_tokio(
@@ -643,6 +645,7 @@ where
             maybe_better,
             empty_payload: empty_payload.filter(|_| !waits),
             fallback: fallback.filter(|_| !waits),
+            published: published.filter(|_| !waits),
             release: release
                 .filter(|_| !waits)
                 .map(|at| Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(at)))),
@@ -701,6 +704,9 @@ pub struct ResolveBestPayload<Payload> {
     /// A finished fallback held until `release` (or the result of `empty_payload`, once it
     /// finished, while a release is set).
     pub fallback: Option<Result<Payload, PayloadBuilderError>>,
+    /// A slot the job's worker may publish its fallback to after the handoff: at the release its
+    /// newest payload is preferred over `fallback` and over a separate `empty_payload` build.
+    pub published: Option<tokio::sync::watch::Receiver<Option<Payload>>>,
     /// When the fallback is delivered. Before it, a finished build wins and the fallback is held;
     /// from it on, a build still in flight (or one that finishes only now) is not taken: the
     /// payload already finished, else the fallback, resolves.
@@ -721,7 +727,7 @@ impl<Payload> ResolveBestPayload<Payload> {
 
 impl<Payload> Future for ResolveBestPayload<Payload>
 where
-    Payload: Unpin,
+    Payload: Unpin + Clone,
 {
     type Output = Result<Payload, PayloadBuilderError>;
 
@@ -742,6 +748,11 @@ where
                 // deterministic at the release: what finished before it, else the fallback
                 if let Some(best) = this.best_payload.take() {
                     return Poll::Ready(Ok(best))
+                }
+                if let Some(newest) = this.published.as_ref().and_then(|slot| slot.borrow().clone())
+                {
+                    debug!(target: "payload_builder", "resolving the fallback the worker published, at its release");
+                    return Poll::Ready(Ok(newest))
                 }
                 if let Some(fallback) = this.fallback.take() {
                     debug!(target: "payload_builder", "resolving the fallback payload at its release");
@@ -1127,6 +1138,9 @@ pub enum MissingPayloadBehaviour<Payload> {
         job: Box<dyn FnOnce() -> Result<Payload, PayloadBuilderError> + Send>,
         /// When the resolver delivers it.
         release: std::time::Instant,
+        /// A slot the job's own worker may publish its fallback to after this handoff: at the
+        /// release the resolver prefers the newest payload published there over `job`'s.
+        published: Option<tokio::sync::watch::Receiver<Option<Payload>>>,
     },
 }
 
@@ -1190,6 +1204,7 @@ mod resolve_tests {
             maybe_better: Some(maybe_better),
             empty_payload: building.then_some(empty_rx),
             fallback: fallback.map(Ok),
+            published: None,
             release: Some(Box::pin(tokio::time::sleep(after))),
             deadline: None,
         };
@@ -1243,6 +1258,24 @@ mod resolve_tests {
         assert_eq!(fut.await.unwrap(), 2);
     }
 
+    /// A fallback the worker publishes after the handoff wins at the release over a separate
+    /// empty build still being built.
+    #[tokio::test]
+    async fn a_fallback_published_after_the_handoff_wins_at_the_release() {
+        let (_worker, pending) = in_flight();
+        let (fut, empty) = held(pending, Duration::from_millis(80), None);
+        let slot = tokio::sync::watch::Sender::new(None);
+        let mut fut = fut;
+        fut.published = Some(slot.subscribe());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            slot.send_replace(Some(7));
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop((slot, empty));
+        });
+        assert_eq!(fut.await.unwrap(), 7);
+    }
+
     /// First polled after the deadline with a best payload already built: the best payload
     /// resolves, not a build that finished late.
     #[tokio::test]
@@ -1254,6 +1287,7 @@ mod resolve_tests {
             maybe_better: Some(pending),
             empty_payload: None,
             fallback: None,
+            published: None,
             release: None,
             deadline: Some(std::time::Instant::now() - Duration::from_millis(1)),
         };

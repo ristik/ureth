@@ -58,7 +58,9 @@ pub struct CandidateBook {
 #[derive(Default)]
 struct Book {
     jobs: HashMap<PayloadId, JobBudget>,
-    /// Each live job's finished fallback payload (type-erased: the book is payload-agnostic).
+    /// Each live job's fallback slot: a `watch::Sender<Option<P>>`, type-erased (the book is
+    /// payload-agnostic). A resolver that handed off before the first attempt finished its
+    /// fallback watches the slot, so a fallback published after the handoff is still delivered.
     fallbacks: HashMap<PayloadId, Box<dyn std::any::Any + Send>>,
     refusals: VecDeque<RefusalKey>,
     refused: HashSet<RefusalKey>,
@@ -153,9 +155,32 @@ impl CandidateBook {
         self.lock().rotation.iter().copied().collect()
     }
 
+    /// The fallback slot of `job`, created empty on first use.
+    fn slot<P: Clone + Send + Sync + 'static>(
+        book: &mut Book,
+        job: PayloadId,
+    ) -> &tokio::sync::watch::Sender<Option<P>> {
+        let entry = book
+            .fallbacks
+            .entry(job)
+            .or_insert_with(|| Box::new(tokio::sync::watch::Sender::<Option<P>>::new(None)));
+        if entry.downcast_ref::<tokio::sync::watch::Sender<Option<P>>>().is_none() {
+            *entry = Box::new(tokio::sync::watch::Sender::<Option<P>>::new(None));
+        }
+        entry.downcast_ref::<tokio::sync::watch::Sender<Option<P>>>().expect("just inserted")
+    }
+
+    /// A watch on `job`'s fallback slot: it sees a fallback the first attempt publishes later.
+    pub fn watch_fallback<P: Clone + Send + Sync + 'static>(
+        &self,
+        job: PayloadId,
+    ) -> tokio::sync::watch::Receiver<Option<P>> {
+        Self::slot::<P>(&mut self.lock(), job).subscribe()
+    }
+
     /// Keeps `payload`, a finished payload of `job` with its system prefix, as the job's fallback.
-    pub fn keep_fallback<P: Clone + Send + 'static>(&self, job: PayloadId, payload: P) {
-        self.lock().fallbacks.insert(job, Box::new(payload));
+    pub fn keep_fallback<P: Clone + Send + Sync + 'static>(&self, job: PayloadId, payload: P) {
+        Self::slot::<P>(&mut self.lock(), job).send_replace(Some(payload));
     }
 
     /// When the handoff may take `job`'s finished fallback instead of its in-flight build: one
@@ -166,8 +191,8 @@ impl CandidateBook {
     }
 
     /// The finished fallback of `job`, if one was kept.
-    pub fn fallback<P: Clone + 'static>(&self, job: PayloadId) -> Option<P> {
-        self.lock().fallbacks.get(&job).and_then(|p| p.downcast_ref::<P>()).cloned()
+    pub fn fallback<P: Clone + Send + Sync + 'static>(&self, job: PayloadId) -> Option<P> {
+        Self::slot::<P>(&mut self.lock(), job).borrow().clone()
     }
 
     /// Wraps the pool's fee order so the first affordable probe goes to the rotating sender.

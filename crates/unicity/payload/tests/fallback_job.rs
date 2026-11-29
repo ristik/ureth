@@ -176,3 +176,94 @@ async fn a_build_finished_in_time_wins() {
     assert_eq!(number, SPECULATIVE);
     assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
 }
+
+const EMPTY: u64 = 3;
+
+/// The first worker publishes its fallback only after the handoff: the resolver, which started a
+/// separate empty build, watches the job's fallback slot.
+#[derive(Clone, Debug)]
+struct Publishing {
+    slot: Arc<tokio::sync::watch::Sender<Option<EthBuiltPayload>>>,
+}
+
+impl PayloadBuilder for Publishing {
+    type Attributes = PayloadAttributes;
+    type BuiltPayload = EthBuiltPayload;
+
+    fn try_build(
+        &self,
+        args: BuildArguments<Self::Attributes, Self::BuiltPayload>,
+    ) -> Result<BuildOutcome<Self::BuiltPayload>, PayloadBuilderError> {
+        // the fallback is finished and published 100 ms into the attempt; speculation and its
+        // finalization are then held far past the deadline
+        std::thread::sleep(Duration::from_millis(100));
+        self.slot.send_replace(Some(payload(FALLBACK)));
+        std::thread::sleep(Duration::from_secs(2));
+        Ok(BuildOutcome::Better { payload: payload(SPECULATIVE), cached_reads: args.cached_reads })
+    }
+
+    fn on_missing_payload(
+        &self,
+        args: BuildArguments<Self::Attributes, Self::BuiltPayload>,
+    ) -> MissingPayloadBehaviour<Self::BuiltPayload> {
+        let release = args.config.deadline.expect("the generator fixes the job deadline");
+        if let Some(payload) = self.slot.borrow().clone() {
+            return MissingPayloadBehaviour::Fallback { payload, release };
+        }
+        // no fallback yet: a separate empty build, itself held past the deadline
+        MissingPayloadBehaviour::RacePayloadUntil {
+            job: Box::new(|| {
+                std::thread::sleep(Duration::from_secs(2));
+                Ok(payload(EMPTY))
+            }),
+            release,
+            published: Some(self.slot.subscribe()),
+        }
+    }
+
+    fn build_empty_payload(
+        &self,
+        _config: PayloadConfig<Self::Attributes>,
+    ) -> Result<Self::BuiltPayload, PayloadBuilderError> {
+        Ok(payload(EMPTY))
+    }
+}
+
+/// The handoff comes before the first worker has published its fallback, so the resolver starts
+/// a separate empty build. The worker publishes a valid fallback before the deadline while both
+/// the empty build and the speculative finalization are still held: the handoff returns the
+/// published fallback at the deadline.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fallback_published_after_the_handoff_wins_at_the_deadline() {
+    let provider = MockEthProvider::default();
+    let parent = B256::repeat_byte(0x22);
+    provider.add_header(parent, Header::default());
+    let config = BasicPayloadJobGeneratorConfig::default()
+        .deadline(Duration::from_millis(400))
+        .interval(Duration::from_secs(60))
+        .max_payload_tasks(1);
+    let slot = Arc::new(tokio::sync::watch::Sender::new(None));
+    let generator = BasicPayloadJobGenerator::with_builder(
+        provider,
+        Runtime::test(),
+        config,
+        Publishing { slot: slot.clone() },
+    );
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let attributes = PayloadAttributes { timestamp: now, ..Default::default() };
+    let mut job = generator
+        .new_payload_job(
+            BuildNewPayload { attributes, parent_hash: parent, resources: Default::default() },
+            PayloadId::new([9; 8]),
+        )
+        .unwrap();
+    let started = Instant::now();
+    // the handoff, before the worker publishes
+    let (fut, _) = job.resolve_kind(PayloadKind::Earliest);
+    assert!(slot.borrow().is_none(), "the handoff came before the fallback was published");
+    let p = fut.await.unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(p.block().header().number, FALLBACK, "the published fallback, not the empty build");
+    assert!(elapsed >= Duration::from_millis(350), "at the deadline: {elapsed:?}");
+    assert!(elapsed < Duration::from_millis(1500), "while both builds are still held: {elapsed:?}");
+}

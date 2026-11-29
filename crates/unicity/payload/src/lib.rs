@@ -650,6 +650,9 @@ where
                 Ok(payload)
             }),
             release,
+            // the first attempt may still publish its fallback after this handoff: the resolver
+            // watches the slot and prefers that fallback at the release
+            published: Some(self.candidates.watch_fallback::<EthBuiltPayload>(job)),
         }
     }
 

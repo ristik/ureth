@@ -6228,9 +6228,12 @@ mod bridge_receipt_builder {
         };
         // before any attempt: an empty payload is built at the handoff and held to the window
         let start = std::time::Instant::now();
+        let mut watched = None;
         let early = match w.builder.on_missing_payload(args()) {
-            MissingPayloadBehaviour::RacePayloadUntil { job, release } => {
+            MissingPayloadBehaviour::RacePayloadUntil { job, release, published } => {
                 assert!(release >= start + cutoff * 2 - Duration::from_millis(20));
+                // the resolver watches the job's fallback slot: the first attempt publishes there
+                watched = published;
                 job().unwrap()
             }
             other => panic!("no held fallback before the first attempt: {other:?}"),
@@ -6239,6 +6242,12 @@ mod bridge_receipt_builder {
         let started = std::time::Instant::now();
         let built = attempt(&w);
         assert_eq!(built.block().body().transactions.len(), 1, "the attempt still speculates");
+        let seen =
+            watched.expect("a watched slot").borrow().clone().expect("published after the handoff");
+        assert!(
+            seen.block().body().transactions.is_empty(),
+            "the published fallback is the system prefix"
+        );
         let (fallback, release) = match w.builder.on_missing_payload(args()) {
             MissingPayloadBehaviour::Fallback { payload, release } => (payload, release),
             other => panic!("the kept fallback is not offered: {other:?}"),
