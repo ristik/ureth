@@ -1457,6 +1457,25 @@ pub struct RulesV1 {
     pub scheduled: Vec<ScheduledRuleV1>,
     /// Scheduled rules this binary lacks, in force or not yet.
     pub lacking: Vec<LackingRuleV1>,
+    /// The bridge-receipt profile (bft-core#1355) this node verified against its genesis at
+    /// startup and enforces at every parent: `null` for a generation without the rule.
+    pub bridge_receipts: Option<BridgeReceiptsV1>,
+}
+
+/// The verified bridge-receipt profile in [`RulesV1`].
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeReceiptsV1 {
+    /// `unicity.rule/bridge-receipt-limit-v1`.
+    pub rule_id: B256,
+    /// The latched genesis activation's release digest.
+    pub release_digest: B256,
+    /// Its `notBeforeUcTime`.
+    pub not_before_uc_time: u64,
+    /// The genesis emitter table digest.
+    pub table_digest: B256,
+    /// The receipt limit in bytes.
+    pub limit: u64,
 }
 
 /// A known rule in [`RulesV1`].
@@ -1501,12 +1520,24 @@ pub struct LackingRuleV1 {
 pub struct UnicityRpcModuleImpl<Provider> {
     provider: Provider,
     store: Arc<CompanionStore>,
+    /// The generation's bridge-receipt pins this node verified at startup (bft-core#1355).
+    bridge_receipts: Option<reth_unicity_execution::bridge_receipts::BridgeReceiptPins>,
 }
 
 impl<Provider> UnicityRpcModuleImpl<Provider> {
     /// Creates the handler over the node's provider and the shared companion store.
     pub const fn new(provider: Provider, store: Arc<CompanionStore>) -> Self {
-        Self { provider, store }
+        Self { provider, store, bridge_receipts: None }
+    }
+
+    /// The bridge-receipt pins the node verified against its genesis at startup, published in
+    /// `unicity_rulesV1` for the paired shard node to compare with its generation profile.
+    pub const fn with_bridge_receipts(
+        mut self,
+        pins: Option<reth_unicity_execution::bridge_receipts::BridgeReceiptPins>,
+    ) -> Self {
+        self.bridge_receipts = pins;
+        self
     }
 }
 
@@ -1592,6 +1623,13 @@ where
                     root_epoch: l.root_epoch,
                 })
                 .collect(),
+            bridge_receipts: self.bridge_receipts.map(|p| BridgeReceiptsV1 {
+                rule_id: reth_unicity_execution::bridge_receipts::bridge_receipt_rule_id(),
+                release_digest: p.release_digest,
+                not_before_uc_time: p.not_before_uc_time,
+                table_digest: p.table_digest,
+                limit: reth_unicity_execution::bridge_receipts::MAX_BRIDGE_RECEIPT_BYTES as u64,
+            }),
         })
     }
 }
@@ -1601,11 +1639,18 @@ where
 /// The caller merges the returned module into the standard transports. This is the module half of
 /// the `extend_rpc_modules` hook; the context half stays in the node wiring, where the concrete
 /// eth-api type is known.
-pub fn unicity_rpc_module<Provider>(provider: Provider, store: Arc<CompanionStore>) -> RpcModule<()>
+pub fn unicity_rpc_module<Provider>(
+    provider: Provider,
+    store: Arc<CompanionStore>,
+    bridge_receipts: Option<reth_unicity_execution::bridge_receipts::BridgeReceiptPins>,
+) -> RpcModule<()>
 where
     Provider: BlockNumReader + Send + Sync + 'static,
 {
-    UnicityRpcModuleImpl::new(provider, store).into_rpc().remove_context()
+    UnicityRpcModuleImpl::new(provider, store)
+        .with_bridge_receipts(bridge_receipts)
+        .into_rpc()
+        .remove_context()
 }
 
 #[cfg(test)]
@@ -1695,6 +1740,7 @@ mod tests {
             fee_collector: Address::repeat_byte(0x12),
             pins: PairPins { network_id: 9, root_genesis_id: B256::repeat_byte(0x44) },
             b1: B1Context {
+                bridge_receipts: None,
                 network: 9,
                 root_genesis_id: B256::repeat_byte(0x44),
                 execution_chain_id: 1337,

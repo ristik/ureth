@@ -73,6 +73,9 @@ pub trait EstimateCall: Call {
         // set nonce to None so that the correct nonce is chosen by the EVM
         request.as_mut().take_nonce();
 
+        // the type the caller intends to sign (the receipt check sizes its type byte)
+        let declared_type = request.as_ref().transaction_type;
+
         // Keep a copy of gas related request values
         let tx_request_gas_limit = request.as_ref().gas_limit();
         let tx_request_gas_price = request.as_ref().gas_price();
@@ -298,6 +301,16 @@ pub trait EstimateCall: Call {
 
             // New midpoint
             mid_gas_limit = ((highest_gas_limit as u128 + lowest_gas_limit as u128) / 2) as u64;
+        }
+
+        // Re-execute the proposed limit on the same snapshot and overrides: callback logs can
+        // depend on the gas, so the result a sender would get at this limit is the one checked.
+        let mut final_tx_env = tx_env;
+        final_tx_env.set_gas_limit(highest_gas_limit);
+        let tx_type = declared_type.unwrap_or_else(|| final_tx_env.tx_type());
+        let res = evm.transact(final_tx_env).map_err(Self::Error::from_evm_err)?;
+        if let ExecutionResult::Success { logs, .. } = &res.result {
+            self.check_simulated_success(evm.db_mut(), block_gas_limit, tx_type, logs)?;
         }
 
         Ok(U256::from(highest_gas_limit))

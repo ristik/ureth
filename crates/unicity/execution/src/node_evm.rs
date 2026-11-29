@@ -333,6 +333,8 @@ impl fmt::Debug for RpcInputReader {
 #[derive(Clone, Debug)]
 pub struct UnicityNodeEvmConfig {
     inner: UnicityInnerEvmConfig,
+    /// The profile's ordinary capacity and the generation's pins, for the RPC receipt projection.
+    bridge_projection: (Option<u64>, Option<crate::bridge_receipts::BridgeReceiptPins>),
     rpc_input_reader: Arc<OnceLock<RpcInputReader>>,
     registry: UnicityBlockExecutionRegistry,
     executor_factory:
@@ -344,7 +346,25 @@ impl UnicityNodeEvmConfig {
     pub fn new(inner: UnicityInnerEvmConfig, registry: UnicityBlockExecutionRegistry) -> Self {
         let executor_factory =
             UnicityNodeBlockExecutorFactory::new(inner.executor_factory.clone(), registry.clone());
-        Self { inner, registry, executor_factory, rpc_input_reader: Arc::default() }
+        Self {
+            inner,
+            registry,
+            executor_factory,
+            rpc_input_reader: Arc::default(),
+            bridge_projection: (None, None),
+        }
+    }
+
+    /// The RPC bridge-receipt projection's inputs: the widest ordinary cumulative gas a receipt
+    /// can carry (the profile's ordinary capacity) and the generation's pins, which the projection
+    /// holds the snapshot's activation and table to as the executor does.
+    pub const fn with_bridge_projection(
+        mut self,
+        ordinary_capacity: Option<u64>,
+        pins: Option<crate::bridge_receipts::BridgeReceiptPins>,
+    ) -> Self {
+        self.bridge_projection = (ordinary_capacity, pins);
+        self
     }
 
     /// Returns the execution-input registry shared with the import path.
@@ -446,6 +466,23 @@ impl ConfigureEvm for UnicityNodeEvmConfig {
         let spec =
             crate::rules::assigned_spec(&mut post_state()?, &crate::rules::UnicityRules::global())?;
         Ok(self.rpc_env_with_spec(header, attributes, spec)?)
+    }
+
+    fn rpc_check_success<DB: alloy_evm::Database>(
+        &self,
+        db: &mut DB,
+        block_gas_limit: u64,
+        tx_type: u8,
+        logs: &[alloy_primitives::Log],
+    ) -> Result<Option<reth_evm::RpcResultRefusal>, Box<dyn Error + Send + Sync>> {
+        let (capacity, pins) = self.bridge_projection;
+        crate::bridge_receipts::rpc_projection(
+            db,
+            capacity.unwrap_or(block_gas_limit),
+            pins,
+            tx_type,
+            logs,
+        )
     }
 
     fn tx_pool_prague(

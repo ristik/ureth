@@ -33,6 +33,7 @@
 //! `sealBuildInput` supplies none; bft-core holds the authenticated certificate and must populate
 //! them before dissemination. See the crate README.
 
+pub mod candidates;
 pub mod consensus;
 pub mod engine;
 mod fees;
@@ -221,7 +222,8 @@ fn split_args(
 fn split_config(
     config: PayloadConfig<UnicityPayloadAttributes>,
 ) -> (B256, PayloadConfig<EthPayloadAttributes>) {
-    let PayloadConfig { parent_header, parent_block_info, attributes, payload_id } = config;
+    let PayloadConfig { parent_header, parent_block_info, attributes, payload_id, deadline } =
+        config;
     (
         attributes.commitment,
         PayloadConfig {
@@ -229,6 +231,7 @@ fn split_config(
             parent_block_info,
             attributes: attributes.inner,
             payload_id,
+            deadline,
         },
     )
 }
@@ -409,7 +412,19 @@ pub struct UnicityExecutionPayloadBuilder<Pool, Client, Resolver> {
     resolver: Resolver,
     base_config: EthereumBuilderConfig,
     parent_accounting: UnicityParentAccountings,
+    /// Local candidate budgets, refusal memory and sender rotation (bft-core#1355).
+    candidates: candidates::CandidateBook,
+    /// How long after a job's first attempt its candidate selection stops.
+    selection_cutoff: std::time::Duration,
+    /// How long a job lives (the payload builder deadline): its budget lives as long.
+    job_lifetime: std::time::Duration,
 }
+
+/// Default lifetime of a payload job (reth's default builder deadline).
+pub const DEFAULT_JOB_LIFETIME: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// Default selection cutoff of a payload job, measured from its first attempt.
+pub const DEFAULT_SELECTION_CUTOFF: std::time::Duration = std::time::Duration::from_millis(1500);
 
 impl<Pool, Client, Resolver> UnicityExecutionPayloadBuilder<Pool, Client, Resolver> {
     /// Creates an execution-aware payload builder. No stock EVM fallback is retained.
@@ -419,7 +434,34 @@ impl<Pool, Client, Resolver> UnicityExecutionPayloadBuilder<Pool, Client, Resolv
         resolver: Resolver,
         base_config: EthereumBuilderConfig,
     ) -> Self {
-        Self { client, pool, resolver, base_config, parent_accounting: Default::default() }
+        Self {
+            client,
+            pool,
+            resolver,
+            base_config,
+            parent_accounting: Default::default(),
+            candidates: Default::default(),
+            selection_cutoff: DEFAULT_SELECTION_CUTOFF,
+            job_lifetime: DEFAULT_JOB_LIFETIME,
+        }
+    }
+
+    /// Sets how long a payload job lives (the builder deadline); its budget is kept that long.
+    pub const fn with_job_lifetime(mut self, lifetime: std::time::Duration) -> Self {
+        self.job_lifetime = lifetime;
+        self
+    }
+
+    /// Sets the time after a job's first attempt at which its candidate selection stops, leaving
+    /// the rest of the job's deadline to finish and publish the valid prefix.
+    pub const fn with_selection_cutoff(mut self, cutoff: std::time::Duration) -> Self {
+        self.selection_cutoff = cutoff;
+        self
+    }
+
+    /// The shared candidate book (diagnostics and tests).
+    pub const fn candidates(&self) -> &candidates::CandidateBook {
+        &self.candidates
     }
 
     /// Shares the store where completed builds publish their parent-accounting tokens.
@@ -512,9 +554,12 @@ where
 impl<Pool, Client, Resolver> PayloadBuilder
     for UnicityExecutionPayloadBuilder<Pool, Client, Resolver>
 where
-    Client: StateProviderFactory + ChainSpecProvider<ChainSpec = reth_chainspec::ChainSpec> + Clone,
-    Pool: TransactionPool<Transaction: PoolTransaction<Consensus = TransactionSigned>>,
-    Resolver: ExecutionPayloadJobResolver,
+    Client: StateProviderFactory
+        + ChainSpecProvider<ChainSpec = reth_chainspec::ChainSpec>
+        + Clone
+        + 'static,
+    Pool: TransactionPool<Transaction: PoolTransaction<Consensus = TransactionSigned>> + 'static,
+    Resolver: ExecutionPayloadJobResolver + 'static,
 {
     type Attributes = UnicityPayloadAttributes;
     type BuiltPayload = EthBuiltPayload;
@@ -531,11 +576,39 @@ where
                 .map_err(PayloadBuilderError::other)?;
         }
         let builder = self.for_resolved_job(&args.config, evm_config.clone());
+        let job = args.config.payload_id();
+        let env = candidates::environment_key(
+            args.config.parent_header.hash(),
+            args.config.attributes.commitment,
+        );
+        let first_attempt = args.best_payload.is_none();
+        let config = args.config.clone();
         let (_, args) = split_args(args);
         let outcome = if acknowledgement {
             builder.try_build_without_transactions(args)?
         } else {
-            builder.try_build(args)?
+            let capacity = evm_config.ordinary_capacity().unwrap_or_default();
+            // the job's clock and budget start here, at its first attempt
+            let deadline = job_deadline(&config.deadline, self.job_lifetime);
+            let policy =
+                self.candidates.attempt(job, env, capacity, self.selection_cutoff, deadline);
+            if first_attempt && self.candidates.fallback::<EthBuiltPayload>(job).is_none() {
+                // a finished payload with the system prefix exists before any speculative work:
+                // a resolve that finds no best payload races it (`on_missing_payload`)
+                let (_, empty) = split_config(config);
+                let fallback = builder.build_empty_payload(empty)?;
+                self.remember_parent(&evm_config, &fallback)?;
+                self.candidates.keep_fallback(job, fallback);
+            }
+            let budget = self.candidates.remaining(job);
+            let book = self.candidates.clone();
+            builder.try_build_with_policy(args, &policy, move |pool, attributes| {
+                Box::new(book.rotate(
+                    pool,
+                    pool.best_transactions_with_attributes(attributes),
+                    budget,
+                ))
+            })?
         };
         if let BuildOutcome::Better { payload, .. } | BuildOutcome::Freeze(payload) = &outcome {
             self.remember_parent(&evm_config, payload)?;
@@ -551,9 +624,36 @@ where
             Ok(config) => config,
             Err(error) => return MissingPayloadBehaviour::RacePayload(Box::new(|| Err(error))),
         };
-        let builder = self.for_resolved_job(&args.config, evm_config);
-        let (_, args) = split_args(args);
-        builder.on_missing_payload(args)
+        // The handoff never waits for a speculative build past the job's fallback instant (one
+        // selection window after the cutoff, never past the job's deadline, which the generator
+        // fixed at creation, before any worker ran). The resolver holds the job's finished
+        // fallback and delivers it at that instant unless a build finished first; while the
+        // first attempt has not finished the fallback yet, an empty payload is built now and held
+        // the same way.
+        let job = args.config.payload_id();
+        let deadline = job_deadline(&args.config.deadline, self.job_lifetime);
+        let release = self
+            .candidates
+            .fallback_release(job)
+            .unwrap_or_else(|| std::time::Instant::now() + self.selection_cutoff * 2)
+            .min(deadline);
+        if let Some(payload) = self.candidates.fallback::<EthBuiltPayload>(job) {
+            return MissingPayloadBehaviour::Fallback { payload, release };
+        }
+        let builder = self.for_resolved_job(&args.config, evm_config.clone());
+        let parent_accounting = self.clone();
+        let (_, config) = split_config(args.config);
+        MissingPayloadBehaviour::RacePayloadUntil {
+            job: Box::new(move || {
+                let payload = builder.build_empty_payload(config)?;
+                parent_accounting.remember_parent(&evm_config, &payload)?;
+                Ok(payload)
+            }),
+            release,
+            // the first attempt may still publish its fallback after this handoff: the resolver
+            // watches the slot and prefers that fallback at the release
+            published: Some(self.candidates.watch_fallback::<EthBuiltPayload>(job)),
+        }
     }
 
     fn build_empty_payload(
@@ -567,6 +667,15 @@ where
         self.remember_parent(&evm_config, &payload)?;
         Ok(payload)
     }
+}
+
+/// The job's absolute deadline: the one its generator fixed at creation, or (a job without one)
+/// `lifetime` from now.
+fn job_deadline(
+    deadline: &Option<std::time::Instant>,
+    lifetime: std::time::Duration,
+) -> std::time::Instant {
+    deadline.unwrap_or_else(|| std::time::Instant::now() + lifetime)
 }
 
 fn next_block_attributes(
@@ -670,6 +779,7 @@ mod tests {
             parent_block_info: None,
             attributes: a,
             payload_id,
+            deadline: None,
         }
     }
 
@@ -804,6 +914,7 @@ mod tests {
             parent_block_info: None,
             attributes: a,
             payload_id,
+            deadline: None,
         };
         let p = stock.build_empty_payload(cfg).expect("stock empty");
         assert_eq!(extra_data_of(&p).as_ref(), b"stock-extra");

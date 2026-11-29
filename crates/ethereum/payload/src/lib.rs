@@ -45,10 +45,14 @@ use tracing::{debug, trace, warn};
 mod config;
 pub use config::*;
 
+mod policy;
+pub use policy::*;
+
 pub mod validator;
 pub use validator::EthereumExecutionPayloadValidator;
 
-type BestTransactionsIter<Pool> = Box<
+/// The candidate iterator a payload attempt draws from.
+pub type BestTransactionsIter<Pool> = Box<
     dyn BestTransactions<Item = Arc<ValidPoolTransaction<<Pool as TransactionPool>::Transaction>>>,
 >;
 
@@ -95,6 +99,36 @@ where
             self.builder_config.clone(),
             args,
             |_| -> BestTransactionsIter<Pool> { Box::new(std::iter::empty()) },
+        )
+    }
+}
+
+impl<Pool, Client, EvmConfig> EthereumPayloadBuilder<Pool, Client, EvmConfig>
+where
+    EvmConfig: ConfigureEvm<Primitives = EthPrimitives, NextBlockEnvCtx = NextBlockEnvAttributes>,
+    Client: StateProviderFactory + ChainSpecProvider<ChainSpec: EthereumHardforks> + Clone,
+    Pool: TransactionPool<Transaction: PoolTransaction<Consensus = TransactionSigned>>,
+{
+    /// [`PayloadBuilder::try_build`] with a local candidate policy and candidate order: the
+    /// policy budgets and stops selection, `best_txs` wraps the pool's fee order. Neither changes
+    /// what a valid block is.
+    pub fn try_build_with_policy<F>(
+        &self,
+        args: BuildArguments<EthPayloadAttributes, EthBuiltPayload>,
+        policy: &dyn CandidatePolicy,
+        best_txs: F,
+    ) -> Result<BuildOutcome<EthBuiltPayload>, PayloadBuilderError>
+    where
+        F: FnOnce(&Pool, BestTransactionsAttributes) -> BestTransactionsIter<Pool>,
+    {
+        default_ethereum_payload_with_policy(
+            self.evm_config.clone(),
+            self.client.clone(),
+            self.pool.clone(),
+            self.builder_config.clone(),
+            args,
+            |attributes| best_txs(&self.pool, attributes),
+            policy,
         )
     }
 }
@@ -173,6 +207,34 @@ pub fn default_ethereum_payload<EvmConfig, Client, Pool, F>(
     builder_config: EthereumBuilderConfig,
     args: BuildArguments<EthPayloadAttributes, EthBuiltPayload>,
     best_txs: F,
+) -> Result<BuildOutcome<EthBuiltPayload>, PayloadBuilderError>
+where
+    EvmConfig: ConfigureEvm<Primitives = EthPrimitives, NextBlockEnvCtx = NextBlockEnvAttributes>,
+    Client: StateProviderFactory + ChainSpecProvider<ChainSpec: EthereumHardforks>,
+    Pool: TransactionPool<Transaction: PoolTransaction<Consensus = TransactionSigned>>,
+    F: FnOnce(BestTransactionsAttributes) -> BestTransactionsIter<Pool>,
+{
+    default_ethereum_payload_with_policy(
+        evm_config,
+        client,
+        pool,
+        builder_config,
+        args,
+        best_txs,
+        &NoCandidatePolicy,
+    )
+}
+
+/// [`default_ethereum_payload`] under a local [`CandidatePolicy`].
+#[inline]
+pub fn default_ethereum_payload_with_policy<EvmConfig, Client, Pool, F>(
+    evm_config: EvmConfig,
+    client: Client,
+    pool: Pool,
+    builder_config: EthereumBuilderConfig,
+    args: BuildArguments<EthPayloadAttributes, EthBuiltPayload>,
+    best_txs: F,
+    policy: &dyn CandidatePolicy,
 ) -> Result<BuildOutcome<EthBuiltPayload>, PayloadBuilderError>
 where
     EvmConfig: ConfigureEvm<Primitives = EthPrimitives, NextBlockEnvCtx = NextBlockEnvAttributes>,
@@ -315,6 +377,12 @@ where
             return Ok(BuildOutcome::Cancelled)
         }
 
+        // a local cutoff or exhausted budget ends selection; the valid prefix is finished
+        if policy.should_stop() {
+            trace!(target: "payload_builder", "candidate policy stopped selection");
+            break
+        }
+
         // convert tx to a signed transaction
         let tx = pool_tx.to_consensus();
 
@@ -387,6 +455,17 @@ where
             };
         }
 
+        let candidate_hash = *pool_tx.hash();
+        let candidate_gas_limit = pool_tx.gas_limit();
+        if let Err(remaining) = policy.admit(candidate_hash, pool_tx.sender(), candidate_gas_limit)
+        {
+            best_txs.mark_invalid(
+                &pool_tx,
+                InvalidPoolTransactionError::ExceedsGasLimit(candidate_gas_limit, remaining),
+            );
+            continue
+        }
+
         let miner_fee = tx.effective_tip_per_gas(base_fee);
         let tx_hash = *tx.tx_hash();
 
@@ -394,10 +473,18 @@ where
         let gas_output = match builder.execute_transaction_with_result_closure(tx, |result| {
             tx_regular_gas_used = result.result().result.gas().block_regular_gas_used();
         }) {
-            Ok(gas_output) => gas_output,
+            Ok(gas_output) => {
+                policy.settle(candidate_hash, candidate_gas_limit, CandidateOutcome::Committed);
+                gas_output
+            }
             Err(BlockExecutionError::Validation(BlockValidationError::InvalidTx {
                 error, ..
             })) => {
+                policy.settle(
+                    candidate_hash,
+                    candidate_gas_limit,
+                    CandidateOutcome::Refused(error.as_ref()),
+                );
                 if error.is_nonce_too_low() {
                     // if the nonce is too low, we can skip this transaction
                     trace!(target: "payload_builder", %error, ?tx_hash, "skipping nonce too low transaction");
@@ -422,6 +509,11 @@ where
                     block_available_gas,
                 },
             )) => {
+                policy.settle(
+                    candidate_hash,
+                    candidate_gas_limit,
+                    CandidateOutcome::RefusedBeforeExecution,
+                );
                 trace!(target: "payload_builder", %transaction_gas_limit, %block_available_gas, ?tx_hash, "skipping transaction exceeding block gas limit");
                 best_txs.mark_invalid(
                     &pool_tx,

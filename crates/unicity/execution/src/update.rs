@@ -81,6 +81,9 @@ pub struct B1Context {
     pub max_epochs: u64,
     /// The mandatory records hook the profile pins (no custody: no hook).
     pub hook: crate::hook::RecordsHook,
+    /// The bridge-receipt rule's genesis activation and emitter-table digest (bft-core#1355);
+    /// `None` for a generation without the rule.
+    pub bridge_receipts: Option<crate::bridge_receipts::BridgeReceiptPins>,
 }
 
 impl B1Context {

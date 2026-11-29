@@ -1136,6 +1136,10 @@ struct HookWorld {
     update: Bytes,
     /// System gas reserved beyond the records hook's, for a world whose profile pins an election.
     extra_gas: u64,
+    /// Ordinary gas capacity beyond the vector profile's.
+    extra_ordinary: u64,
+    /// The bridge-receipt pins the jobs carry.
+    bridge: Option<reth_unicity_execution::bridge_receipts::BridgeReceiptPins>,
     /// A private rule resolver for the world, so no process-wide state leaks between tests.
     rules: reth_unicity_execution::rules::UnicityRules,
 }
@@ -1169,6 +1173,8 @@ fn hook_world_with(import: &[u8], install: impl FnOnce(&mut FixtureProvider)) ->
         import: import.to_vec(),
         update,
         extra_gas: 0,
+        extra_ordinary: 0,
+        bridge: None,
         rules: private_rules(),
     }
 }
@@ -1185,7 +1191,11 @@ impl HookWorld {
             ..Default::default()
         };
         let system_gas = base.system_gas + hook.envelope_gas().unwrap() + self.extra_gas;
-        BlockProfile { system_gas, max_gas: base.max_gas + (system_gas - base.system_gas), ..base }
+        BlockProfile {
+            system_gas,
+            max_gas: base.max_gas + (system_gas - base.system_gas) + self.extra_ordinary,
+            ..base
+        }
     }
 
     fn attributes(&self) -> NextBlockEnvAttributes {
@@ -1208,6 +1218,7 @@ impl HookWorld {
             records: self.import.clone().into(),
         };
         job.context.hook = hook;
+        job.context.bridge_receipts = self.bridge;
         let bound = Arc::new(
             BoundExecutionInput::from_validated_genesis(
                 Arc::new(self.root.clone()),
@@ -1849,5 +1860,448 @@ mod rules_sites {
                 assert!(err.contains("resolves spec PRAGUE"), "{err}");
             }
         }
+    }
+}
+
+// ---- bft-core#1355: the bridge-receipt limit at the executor sites (builder, importer, replay)
+// ----
+
+mod bridge_receipt_limit {
+    use super::*;
+    use alloy_consensus::TxEip1559;
+    use alloy_eips::eip2718::Encodable2718;
+    use reth_unicity_execution::{
+        bridge_receipts::{
+            bridge_receipt_rule_id, BridgeReceiptLimitExceeded, BridgeReceiptPins,
+            BridgeReceiptViolation, EmitterRole, EmitterTable, BRIDGE_EMITTER_TABLE,
+            BRIDGE_EMITTER_TABLE_CODE, MAX_BRIDGE_RECEIPT_BYTES, PAID, SEGMENT_SEALED,
+        },
+        rules::{next_change_id_storage, schedule_storage, EntryState, ScheduleEntry},
+        VALIDATOR_REGISTRY,
+    };
+
+    const CUSTODY: Address = Address::new([0xc5; 20]);
+    /// The pinned vault: emits `Paid` with its calldata as data.
+    const VAULT: Address = Address::new([0xa1; 20]);
+    /// The same code at an unpinned address.
+    const LOOKALIKE: Address = Address::new([0xa2; 20]);
+    /// Burns `40 n + c` gas for calldata `n`.
+    const BURNER: Address = Address::new([0xb0; 20]);
+    /// Reverts.
+    const REVERTER: Address = Address::new([0xbe; 20]);
+    const RELEASE: B256 = B256::repeat_byte(0x55);
+    const NOT_BEFORE: u64 = 1_000;
+    /// Room for the 2^24 cumulative-gas boundary.
+    const EXTRA_ORDINARY: u64 = 20_000_000;
+
+    /// `LOG1(0, calldatasize, topic)` of the calldata.
+    fn emitter_code(topics: &[B256]) -> Bytes {
+        let mut c = vec![0x36, 0x60, 0x00, 0x60, 0x00, 0x37]; // calldatacopy(0, 0, size)
+        for topic in topics {
+            c.push(0x7f);
+            c.extend_from_slice(topic.as_slice());
+            c.extend([0x36, 0x60, 0x00, 0xa1]); // log1(0, size, topic)
+        }
+        c.push(0x00);
+        c.into()
+    }
+
+    /// `n = calldataload(0); while n != 0 { n -= 1 }`.
+    const fn burner_code() -> Bytes {
+        Bytes::from_static(&[
+            0x60, 0x00, 0x35, // n
+            0x5b, // 3: loop
+            0x80, 0x15, 0x60, 0x10, 0x57, // if n == 0 goto 16
+            0x60, 0x01, 0x90, 0x03, // n -= 1
+            0x60, 0x03, 0x56, // goto 3
+            0x5b, 0x00, // 16: stop
+        ])
+    }
+
+    const fn key(i: u8) -> B256 {
+        B256::with_last_byte(i)
+    }
+
+    fn sign(k: u8, transaction: Transaction) -> TransactionSigned {
+        let signature = sign_message(key(k), transaction.signature_hash()).unwrap();
+        TransactionSigned::new_unhashed(transaction, signature)
+    }
+
+    fn address_of(k: u8) -> Address {
+        sign(k, Transaction::Legacy(TxLegacy::default())).try_into_recovered().unwrap().signer()
+    }
+
+    fn call(k: u8, nonce: u64, to: Address, input: Vec<u8>, gas_limit: u64) -> TransactionSigned {
+        sign(
+            k,
+            Transaction::Eip1559(TxEip1559 {
+                chain_id: chain_id(),
+                nonce,
+                gas_limit,
+                max_fee_per_gas: 100_000_000_000,
+                max_priority_fee_per_gas: 1,
+                to: TxKind::Call(to),
+                value: U256::ZERO,
+                access_list: Default::default(),
+                input: input.into(),
+            }),
+        )
+    }
+
+    fn chain_id() -> u64 {
+        let genesis: Genesis =
+            serde_json::from_str(include_str!("../testdata/signed-beacon-genesis.json")).unwrap();
+        genesis.config.chain_id
+    }
+
+    fn burn(n: u64) -> Vec<u8> {
+        U256::from(n).to_be_bytes::<32>().to_vec()
+    }
+
+    fn table() -> EmitterTable {
+        EmitterTable::new(vec![(VAULT, EmitterRole::NativeVault)]).unwrap()
+    }
+
+    fn pins() -> BridgeReceiptPins {
+        BridgeReceiptPins {
+            release_digest: RELEASE,
+            not_before_uc_time: NOT_BEFORE,
+            table_digest: table().digest(),
+        }
+    }
+
+    fn genesis_entry(epoch: u64, state: EntryState) -> ScheduleEntry {
+        ScheduleEntry {
+            rule_id: bridge_receipt_rule_id(),
+            release_digest: RELEASE,
+            root_epoch: epoch,
+            not_before_uc_time: NOT_BEFORE,
+            state,
+            change_id: 1,
+        }
+    }
+
+    /// A world whose genesis holds the latched epoch-1 entry, `nextChangeId = 2`, the emitter
+    /// table and the test contracts; the jobs carry the pins. `on = false` is the same world with
+    /// the entry scheduled for epoch 2 and no pins: the rule is not in force.
+    fn world(
+        on: bool,
+        entries: Option<Vec<ScheduleEntry>>,
+        table_words: Option<Vec<(U256, U256)>>,
+    ) -> HookWorld {
+        let entries = entries.unwrap_or_else(|| {
+            vec![if on {
+                genesis_entry(1, EntryState::Latched)
+            } else {
+                genesis_entry(2, EntryState::Active)
+            }]
+        });
+        let mut slots = schedule_storage(&entries);
+        slots.push(next_change_id_storage(2));
+        let words = table_words.unwrap_or_else(|| table().storage());
+        let mut w = hook_world_with(&testing::import_of(3), |provider| {
+            provider.insert_contract(
+                CUSTODY,
+                testing::custody_code(testing::ADVANCE),
+                U256::ZERO,
+                &[(U256::from(1), U256::from(32))],
+            );
+            provider.insert_contract(
+                VALIDATOR_REGISTRY,
+                Bytes::from_static(testing::NOTHING),
+                U256::ZERO,
+                &slots,
+            );
+            provider.insert_contract(
+                BRIDGE_EMITTER_TABLE,
+                BRIDGE_EMITTER_TABLE_CODE.to_vec().into(),
+                U256::ZERO,
+                &words,
+            );
+            provider.insert_contract(VAULT, emitter_code(&[PAID]), U256::ZERO, &[]);
+            provider.insert_contract(LOOKALIKE, emitter_code(&[PAID]), U256::ZERO, &[]);
+            provider.insert_contract(BURNER, burner_code(), U256::ZERO, &[]);
+            provider.insert_contract(
+                REVERTER,
+                Bytes::from_static(testing::REVERT),
+                U256::ZERO,
+                &[],
+            );
+            for k in [2u8, 3, 4] {
+                provider.insert_contract(
+                    address_of(k),
+                    Bytes::new(),
+                    U256::from(10u128.pow(21)),
+                    &[],
+                );
+            }
+        });
+        w.extra_ordinary = EXTRA_ORDINARY;
+        w.bridge = on.then(pins);
+        w
+    }
+
+    fn hook() -> RecordsHook {
+        RecordsHook { custody: CUSTODY, h_records: 2, record_gas: 1_000_000, ..Default::default() }
+    }
+
+    fn recovered(
+        txs: &[TransactionSigned],
+    ) -> Vec<reth_primitives_traits::Recovered<TransactionSigned>> {
+        txs.iter().map(|t| t.clone().try_into_recovered().unwrap()).collect()
+    }
+
+    fn build(
+        w: &HookWorld,
+        txs: &[TransactionSigned],
+    ) -> Result<reth_unicity_execution::block_executor::CompletedBuild, BlockExecutionError> {
+        let config = w.config(hook());
+        let mut state =
+            State::builder().with_database(w.provider.clone()).with_bundle_update().build();
+        build_complete(
+            &config,
+            &w.parent,
+            w.attributes(),
+            &mut state,
+            w.provider.clone(),
+            recovered(txs),
+        )
+    }
+
+    fn replay(w: &HookWorld, block: &RecoveredBlock<Block>) -> Result<(), String> {
+        replay_complete(&w.config(hook()), w.provider.clone(), &w.provider, block)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    fn refusal(error: &BlockExecutionError) -> Option<BridgeReceiptLimitExceeded> {
+        match error {
+            BlockExecutionError::Validation(BlockValidationError::InvalidTx { error, .. }) => {
+                BridgeReceiptLimitExceeded::from_invalid_tx(error.as_ref()).copied()
+            }
+            _ => None,
+        }
+    }
+
+    fn encoded_len(receipt: &reth_ethereum_primitives::Receipt) -> usize {
+        use alloy_consensus::TxReceipt;
+        let mut out = Vec::new();
+        receipt.with_bloom_ref().encode_2718(&mut out);
+        out.len()
+    }
+
+    /// The signed candidate and the burner count that put its post-refund cumulative gas inside
+    /// `[2^24 - 21,006, 2^24)` after the burner, with its receipt exactly `R` bytes there; the
+    /// 21,006-gas revert of an independent sender then moves it past `2^24`.
+    struct Vector {
+        burner: TransactionSigned,
+        revert: TransactionSigned,
+        candidate: TransactionSigned,
+        low_cumulative: u64,
+    }
+
+    fn vector(w: &HookWorld) -> Vector {
+        // the revert's gas: the window the low cumulative gas must fall in
+        let revert = call(3, 0, REVERTER, vec![], 50_000);
+        let mut pad = 3_700usize;
+        let mut n = 410_000u64;
+        for _ in 0..64 {
+            let burner = call(2, 0, BURNER, burn(n), 16_900_000);
+            let candidate = call(1, 0, VAULT, vec![0x5a; pad], 200_000);
+            let built =
+                build(&world(false, None, None), &[burner.clone(), candidate.clone()]).unwrap();
+            let receipts = &built.outcome.execution_result.receipts;
+            let low = receipts[1].cumulative_gas_used;
+            let len = encoded_len(&receipts[1]);
+            let window = (1u64 << 24) - 21_006..(1u64 << 24);
+            if window.contains(&low) && len == MAX_BRIDGE_RECEIPT_BYTES {
+                let _ = w;
+                return Vector { burner, revert, candidate, low_cumulative: low };
+            }
+            if window.contains(&low) {
+                pad = (pad as i64 + MAX_BRIDGE_RECEIPT_BYTES as i64 - len as i64) as usize;
+            } else {
+                // 40 gas per loop iteration; aim at the middle of the window
+                let target = (1u64 << 24) - 10_000;
+                n = (n as i64 + (target as i64 - low as i64) / 40) as u64;
+            }
+        }
+        panic!("the vector did not converge")
+    }
+
+    /// The same signed bridge transaction is valid after the low-width prefix (4,083 bytes) and
+    /// invalid after an independent sender's mined revert moves its cumulative gas across 2^24
+    /// (4,084 bytes): the builder refuses it, and replay (seal import, restart repair and the
+    /// engine's executor all run it) refuses a block that includes it. The revert itself is an
+    /// ordinary mined failure with its gas, index, nonce and fee.
+    #[test]
+    fn cumulative_gas_width_moves_the_same_transaction_across_the_limit() {
+        let on = world(true, None, None);
+        let off = world(false, None, None);
+        let v = vector(&on);
+        assert!(v.low_cumulative < 1 << 24);
+        println!(
+            "bridge-receipt vector: low cumulative gas {}, revert 21,006 gas",
+            v.low_cumulative
+        );
+
+        // low prefix: valid under the rule, replays, receipt bytes and index as built
+        let low = build(&on, &[v.burner.clone(), v.candidate.clone()]).unwrap();
+        let receipts = &low.outcome.execution_result.receipts;
+        assert_eq!(encoded_len(&receipts[1]), 4083);
+        assert_eq!(receipts[1].cumulative_gas_used, v.low_cumulative);
+        replay(&on, &low.outcome.block).unwrap();
+
+        // high prefix: the mined revert advances gas and index ...
+        let txs = [v.burner.clone(), v.revert.clone(), v.candidate];
+        let err = build(&on, &txs).unwrap_err();
+        let refused = refusal(&err).unwrap_or_else(|| panic!("not the typed refusal: {err}"));
+        assert_eq!(
+            refused.violation,
+            BridgeReceiptViolation::Oversize { length: 4084, limit: 4083 }
+        );
+        assert_eq!(refused.index, 2);
+        assert!(refused.cumulative_gas_used >= 1 << 24);
+        // ... built where the rule is not in force, the same block is consensus-valid there
+        let high = build(&off, &txs).unwrap();
+        let r = &high.outcome.execution_result.receipts;
+        assert!(!r[1].success, "the revert is mined");
+        assert_eq!(r[1].cumulative_gas_used - r[0].cumulative_gas_used, 21_006);
+        assert_eq!(r[2].cumulative_gas_used, refused.cumulative_gas_used);
+        assert_eq!(encoded_len(&r[2]), 4084);
+        replay(&off, &high.outcome.block).unwrap();
+        // and invalid where it is: replay refuses before any accounting
+        let err = replay(&on, &high.outcome.block).unwrap_err();
+        assert!(err.contains("bridge receipt limit exceeded"), "{err}");
+        assert!(err.contains("4084"), "{err}");
+    }
+
+    /// A refused candidate advances neither the cumulative gas nor the next index: the next
+    /// committed transaction takes its place.
+    #[test]
+    fn a_refused_candidate_advances_neither_gas_nor_index() {
+        use reth_evm::execute::BlockBuilder;
+        let on = world(true, None, None);
+        let config = on.config(hook());
+        let mut state =
+            State::builder().with_database(on.provider.clone()).with_bundle_update().build();
+        let mut builder =
+            config.builder_for_next_block(&mut state, &on.parent, on.attributes()).unwrap();
+        builder.apply_pre_execution_changes().unwrap();
+        let first = call(2, 0, BURNER, burn(10), 100_000).try_into_recovered().unwrap();
+        builder.execute_transaction(first).unwrap();
+        let after_first = builder.executor().receipts()[0].cumulative_gas_used;
+        let oversized = call(1, 0, VAULT, vec![1; 5_000], 500_000).try_into_recovered().unwrap();
+        let err = builder.execute_transaction(oversized).unwrap_err();
+        assert!(refusal(&err).is_some(), "{err}");
+        assert_eq!(builder.executor().receipts().len(), 1);
+        // the sender's nonce did not move: its replacement-free successor at nonce 0 still fits
+        let fits = call(1, 0, VAULT, vec![1; 100], 500_000).try_into_recovered().unwrap();
+        builder.execute_transaction(fits).unwrap();
+        let receipts = builder.executor().receipts();
+        assert_eq!(receipts.len(), 2);
+        assert!(receipts[1].cumulative_gas_used > after_first);
+        let gas_of_fit = receipts[1].cumulative_gas_used - after_first;
+        assert!(gas_of_fit < 50_000, "only the committed transaction's gas: {gas_of_fit}");
+    }
+
+    /// Only a pinned emitter with its role's topic triggers; the cap applies once to the whole
+    /// receipt; a reverted call's logs never trigger.
+    #[test]
+    fn trigger_selection_at_the_executor() {
+        let on = world(true, None, None);
+        // the same topic from an unpinned address: any size commits
+        build(&on, &[call(1, 0, LOOKALIKE, vec![1; 6_000], 1_000_000)]).unwrap();
+        // the pinned address: refused
+        let err = build(&on, &[call(1, 0, VAULT, vec![1; 6_000], 1_000_000)]).unwrap_err();
+        assert!(refusal(&err).is_some(), "{err}");
+        // a reverted transaction to the vault (out of gas inside the log) is ordinary failure
+        let built = build(&on, &[call(1, 0, VAULT, vec![1; 6_000], 130_000)]).unwrap();
+        assert!(!built.outcome.execution_result.receipts[0].success);
+    }
+
+    /// Two protected events in one receipt are both kept at their receipt-local positions and the
+    /// cap applies once to the whole receipt.
+    #[test]
+    fn two_matching_events_are_capped_together() {
+        let twin = Address::new([0xa3; 20]);
+        let table = EmitterTable::new(vec![(twin, EmitterRole::NativeVault)]).unwrap();
+        let mut w = world(true, None, Some(table.storage()));
+        w.bridge = Some(BridgeReceiptPins { table_digest: table.digest(), ..pins() });
+        w.provider.insert_contract(twin, emitter_code(&[PAID, SEGMENT_SEALED]), U256::ZERO, &[]);
+        let ok = build(&w, &[call(1, 0, twin, vec![1; 1_500], 1_000_000)]).unwrap();
+        let logs = &ok.outcome.execution_result.receipts[0].logs;
+        assert_eq!(logs.len(), 2);
+        assert_eq!((logs[0].topics()[0], logs[1].topics()[0]), (PAID, SEGMENT_SEALED));
+        // each alone fits (1,500 B), together they do not
+        let err = build(&w, &[call(1, 0, twin, vec![1; 2_100], 1_000_000)]).unwrap_err();
+        match refusal(&err).unwrap().violation {
+            BridgeReceiptViolation::Oversize { length, .. } => {
+                assert!(length > 4_200 && length < 4_700)
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Each side's genesis tuple is checked at every parent: a missing or divergent entry, wrong
+    /// table digest, an active rule without pins or pins without the rule all fail closed.
+    #[test]
+    fn divergent_activation_or_table_fails_closed() {
+        let small = call(1, 0, VAULT, vec![1; 10], 100_000);
+        build(&world(true, None, None), std::slice::from_ref(&small)).unwrap();
+        let bad_entries: Vec<(&str, ScheduleEntry)> = vec![
+            ("change id", ScheduleEntry { change_id: 2, ..genesis_entry(1, EntryState::Latched) }),
+            ("state", genesis_entry(1, EntryState::Active)),
+            ("epoch", ScheduleEntry { root_epoch: 0, ..genesis_entry(1, EntryState::Latched) }),
+            (
+                "release",
+                ScheduleEntry {
+                    release_digest: B256::repeat_byte(1),
+                    ..genesis_entry(1, EntryState::Latched)
+                },
+            ),
+            (
+                "uc time",
+                ScheduleEntry { not_before_uc_time: 7, ..genesis_entry(1, EntryState::Latched) },
+            ),
+        ];
+        for (what, entry) in bad_entries {
+            let err = build(&world(true, Some(vec![entry]), None), std::slice::from_ref(&small))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("bridge-receipt activation mismatch"), "{what}: {err}");
+        }
+        // missing tuple with pins: the rule is not active
+        let err = build(&world(true, Some(vec![]), None), std::slice::from_ref(&small))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not active"), "{err}");
+        // the rule active but the node unpinned
+        let mut unpinned = world(true, None, None);
+        unpinned.bridge = None;
+        let err = build(&unpinned, std::slice::from_ref(&small)).unwrap_err().to_string();
+        assert!(err.contains("pins no bridge-receipt profile"), "{err}");
+        // wrong table digest
+        let mut wrong = world(true, None, None);
+        wrong.bridge = Some(BridgeReceiptPins { table_digest: B256::repeat_byte(9), ..pins() });
+        let err = build(&wrong, std::slice::from_ref(&small)).unwrap_err().to_string();
+        assert!(err.contains("table digest"), "{err}");
+        // a table that differs from the pinned one
+        let other = EmitterTable::new(vec![(LOOKALIKE, EmitterRole::NativeVault)]).unwrap();
+        let err = build(&world(true, None, Some(other.storage())), std::slice::from_ref(&small))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("table digest"), "{err}");
+        // a rule that is not in force and no pins: an ordinary generation
+        build(&world(false, None, None), &[small]).unwrap();
+    }
+
+    /// The first transaction-bearing block enforces the rule (it is latched at genesis).
+    #[test]
+    fn the_first_transaction_bearing_block_enforces_the_rule() {
+        let on = world(true, None, None);
+        assert_eq!(on.root.origin.root_epoch, 1);
+        let err = build(&on, &[call(1, 0, VAULT, vec![1; 4_500], 1_000_000)]).unwrap_err();
+        assert!(refusal(&err).is_some());
     }
 }

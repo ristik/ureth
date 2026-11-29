@@ -287,10 +287,37 @@ pub trait EthCall: EstimateCall + Call + LoadPendingBlock + LoadBlock + FullEthA
     ) -> impl Future<Output = Result<Bytes, Self::Error>> + Send {
         async move {
             let _permit = self.acquire_owned_blocking_io().await;
-            let res =
-                self.transact_call_at(request, block_number.unwrap_or_default(), overrides).await?;
+            // the type the caller intends to sign: the converted environment infers it from the
+            // fee fields and may size a type-2 receipt as legacy
+            let declared_type = request.as_ref().transaction_type;
+            let guard = CancelOnDrop::default();
+            let cancel = guard.clone();
+            let this = self.clone();
+            let res = self
+                .spawn_with_call_at(
+                    request,
+                    block_number.unwrap_or_default(),
+                    overrides,
+                    move |db, evm_env, tx_env| {
+                        if cancel.is_cancelled() {
+                            return Err(EthApiError::InternalEthError.into())
+                        }
+                        let tx_type = declared_type.unwrap_or_else(|| tx_env.tx_type());
+                        let block_gas_limit = evm_env.block_env.gas_limit();
+                        let res = this.transact(&mut *db, evm_env, tx_env)?;
+                        // the result the call returns is checked on the snapshot it ran on
+                        if let revm::context::result::ExecutionResult::Success { logs, .. } =
+                            &res.result
+                        {
+                            this.check_simulated_success(db, block_gas_limit, tx_type, logs)?;
+                        }
+                        Ok(res)
+                    },
+                )
+                .await;
+            drop(guard);
 
-            Self::Error::ensure_success(res.result)
+            Self::Error::ensure_success(res?.result)
         }
     }
 
@@ -523,6 +550,29 @@ pub trait Call:
         tx_env: &TxEnvFor<Self::Evm>,
     ) -> Result<u64, Self::Error> {
         alloy_evm::call::caller_gas_allowance(&mut db, tx_env).map_err(Self::Error::from_eth_err)
+    }
+
+    /// Applies [`reth_evm::ConfigureEvm::rpc_check_success`] to a successful simulation: a
+    /// chain rule that would make the transaction invalid in a block becomes a named RPC error,
+    /// separate from revert data and out-of-gas.
+    fn check_simulated_success<DB: reth_evm::Database>(
+        &self,
+        db: &mut DB,
+        block_gas_limit: u64,
+        tx_type: u8,
+        logs: &[alloy_primitives::Log],
+    ) -> Result<(), Self::Error> {
+        match self.evm_config().rpc_check_success(db, block_gas_limit, tx_type, logs) {
+            Ok(None) => Ok(()),
+            Ok(Some(refusal)) => {
+                let data: serde_json::Map<String, serde_json::Value> =
+                    refusal.data.iter().map(|(k, v)| ((*k).to_owned(), (*v).into())).collect();
+                Err(Self::Error::from_eth_err(EthApiError::other(
+                    jsonrpsee_types::ErrorObject::owned(refusal.code, refusal.message, Some(data)),
+                )))
+            }
+            Err(error) => Err(Self::Error::from_eth_err(EthApiError::EvmCustom(error.to_string()))),
+        }
     }
 
     /// Executes the `TxEnv` against the given [Database] without committing state

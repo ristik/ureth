@@ -252,7 +252,10 @@ where
         ComponentsBuilder::default()
             .node_types::<N>()
             .pool(UnicityPoolBuilder)
-            .executor(UnicityExecutorBuilder::new(self.execution_inputs.clone(), self.seal.b1))
+            .executor(
+                UnicityExecutorBuilder::new(self.execution_inputs.clone(), self.seal.b1)
+                    .with_profile(self.seal.profile),
+            )
             .payload(BasicPayloadServiceBuilder::new(UnicityPayloadBuilderBuilder::new(
                 self.registry.clone(),
                 self.builder_config.clone(),
@@ -307,8 +310,11 @@ where
                 // engine API add-on resolved.
                 let provider = ctx.provider().clone();
                 let store = companion_store(&store, ctx.config().datadir().data_dir())?;
-                ctx.modules
-                    .merge_configured(unicity_rpc_module(provider.clone(), store.clone()))?;
+                ctx.modules.merge_configured(unicity_rpc_module(
+                    provider.clone(),
+                    store.clone(),
+                    seal.b1.bridge_receipts,
+                ))?;
 
                 let replay_provider = provider.clone();
                 let replay_store = store.clone();
@@ -454,13 +460,24 @@ where
 pub struct UnicityExecutorBuilder {
     execution_inputs: UnicityBlockExecutionRegistry,
     b1: B1Context,
+    /// The block profile, for the RPC bridge-receipt projection's widest ordinary cumulative gas.
+    profile: Option<reth_unicity_execution::block::BlockProfile>,
 }
 
 impl UnicityExecutorBuilder {
     /// Creates the builder from the registry shared with the import path and the B1 bindings whose
     /// deployment pins the certificate batch compares the registry against.
     pub const fn new(execution_inputs: UnicityBlockExecutionRegistry, b1: B1Context) -> Self {
-        Self { execution_inputs, b1 }
+        Self { execution_inputs, b1, profile: None }
+    }
+
+    /// The node's block profile: the RPC receipt projection uses its ordinary capacity.
+    pub const fn with_profile(
+        mut self,
+        profile: reth_unicity_execution::block::BlockProfile,
+    ) -> Self {
+        self.profile = Some(profile);
+        self
     }
 }
 
@@ -475,6 +492,10 @@ where
         Ok(UnicityNodeEvmConfig::new(
             unicity_eth_config(ctx.chain_spec(), &self.b1),
             self.execution_inputs,
+        )
+        .with_bridge_projection(
+            self.profile.and_then(|p| p.ordinary_capacity().ok()),
+            self.b1.bridge_receipts,
         ))
     }
 }
@@ -566,7 +587,10 @@ where
             self.registry,
             base_config,
         )
-        .with_parent_accounting(self.parent_accounting))
+        .with_parent_accounting(self.parent_accounting)
+        // selection stops well before the job deadline, leaving time to finish the prefix
+        .with_selection_cutoff(crate::DEFAULT_SELECTION_CUTOFF.min(conf.deadline() * 3 / 4))
+        .with_job_lifetime(conf.deadline()))
     }
 }
 
@@ -740,6 +764,7 @@ mod tests {
                 fee_collector: Address::ZERO,
                 pins: PairPins { network_id: 1, root_genesis_id: B256::repeat_byte(1) },
                 b1: B1Context {
+                    bridge_receipts: None,
                     network: 1,
                     root_genesis_id: B256::repeat_byte(1),
                     execution_chain_id: 1337,

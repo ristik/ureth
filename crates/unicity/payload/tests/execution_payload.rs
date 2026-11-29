@@ -741,10 +741,14 @@ async fn real_pool_payload_resolves_prefix_skips_oversized_and_replays() {
         Default::default(),
         None,
     );
-    assert!(matches!(
-        builder.on_missing_payload(valid_missing_args),
-        MissingPayloadBehaviour::RaceEmptyPayload
-    ));
+    // the job's first attempt kept a finished fallback: a resolve without a best payload gets it,
+    // held until its release
+    match builder.on_missing_payload(valid_missing_args) {
+        MissingPayloadBehaviour::Fallback { payload, .. } => {
+            assert!(payload.block().body().transactions.is_empty())
+        }
+        other => panic!("the kept fallback is not offered: {other:?}"),
+    }
 
     let mut bad_attrs = attrs.clone();
     bad_attrs.commitment = B256::repeat_byte(0x99);
@@ -5008,10 +5012,15 @@ async fn a_pool_batch_call_that_hits_a_corrupt_epoch_entry_fails_the_whole_build
     add(&rig.pool, signed_batch_call(2, price(&rig), request)).await;
     let pooled = rig.pool.pool_size().total;
     assert_eq!(pooled, 3);
-    let (first, first_reads) = rig.failed_attempt();
+    // The job's first attempt also builds its finished fallback (bft-core#1355), so its reads
+    // exceed a later attempt's; from the second attempt on every attempt is identical.
+    let (first, warm_reads) = rig.failed_attempt();
     // The error names the fatal registry failure and the transaction; the offending slot is not
     // carried yet.
     assert!(first.contains("fatal: impossible admitted B1 registry"), "{first}");
+    let (second, first_reads) = rig.failed_attempt();
+    assert_eq!(second, first);
+    assert!(warm_reads >= first_reads);
     for _ in 0..3 {
         assert_eq!(rig.failed_attempt(), (first.clone(), first_reads), "deterministic and bounded");
     }
@@ -5739,6 +5748,659 @@ async fn scheduled_spec_reaches_pool_and_rpc_across_the_acknowledgement() -> eyr
     let gas: U256 = client.request("eth_estimateGas", rpc_params![estimate, e_minus_one]).await?;
     assert_eq!(gas, cancun_estimate);
     Ok(())
+}
+
+// ---- bft-core#1355: the builder's local budget, cutoff and rotation under the receipt limit ----
+
+mod bridge_receipt_builder {
+    use super::*;
+    use reth_unicity_execution::{
+        bridge_receipts::{
+            bridge_receipt_rule_id, BridgeReceiptPins, EmitterRole, EmitterTable,
+            BRIDGE_EMITTER_TABLE, BRIDGE_EMITTER_TABLE_CODE, PAID,
+        },
+        rules::{next_change_id_storage, schedule_storage, EntryState, ScheduleEntry},
+        VALIDATOR_REGISTRY,
+    };
+    use reth_unicity_payload::candidates::BUDGET_CAPACITY_MULTIPLE;
+    use std::time::Duration;
+
+    const VAULT: Address = Address::new([0xa1; 20]);
+
+    fn emitter_code() -> alloy_primitives::Bytes {
+        let mut c = vec![0x36, 0x60, 0x00, 0x60, 0x00, 0x37, 0x7f];
+        c.extend_from_slice(PAID.as_slice());
+        c.extend([0x36, 0x60, 0x00, 0xa1, 0x00]);
+        c.into()
+    }
+
+    fn sign(key: u8, transaction: Transaction) -> TransactionSigned {
+        let signature =
+            sign_message(B256::with_last_byte(key), transaction.signature_hash()).unwrap();
+        TransactionSigned::new_unhashed(transaction, signature)
+    }
+
+    fn address_of(key: u8) -> Address {
+        sign(key, Transaction::Legacy(TxLegacy::default())).try_into_recovered().unwrap().signer()
+    }
+
+    fn tx(
+        key: u8,
+        gas_price: u128,
+        to: Address,
+        input: Vec<u8>,
+        gas_limit: u64,
+    ) -> TransactionSigned {
+        sign(
+            key,
+            Transaction::Legacy(TxLegacy {
+                chain_id: Some(1337),
+                nonce: 0,
+                gas_price,
+                gas_limit,
+                to: TxKind::Call(to),
+                value: U256::ZERO,
+                input: input.into(),
+            }),
+        )
+    }
+
+    struct World {
+        builder: UnicityExecutionPayloadBuilder<TestPool, Client, FixedPayloadJobResolver>,
+        config: PayloadConfig<UnicityPayloadAttributes>,
+        evm: UnicityEvmConfig,
+        state: FixtureProvider,
+        price: u128,
+    }
+
+    async fn world(senders: &[u8], cutoff: Duration) -> (World, TestPool) {
+        let genesis: Genesis = serde_json::from_str(include_str!(
+            "../../execution/testdata/signed-beacon-genesis.json"
+        ))
+        .unwrap();
+        let chain_spec = Arc::new(ChainSpec::from_genesis(genesis));
+        let parent =
+            Arc::new(SealedHeader::new(chain_spec.genesis_header().clone(), genesis_hash()));
+        let table = EmitterTable::new(vec![(VAULT, EmitterRole::NativeVault)]).unwrap();
+        let entry = ScheduleEntry {
+            rule_id: bridge_receipt_rule_id(),
+            release_digest: B256::repeat_byte(0x55),
+            root_epoch: 1,
+            not_before_uc_time: 0,
+            state: EntryState::Latched,
+            change_id: 1,
+        };
+        let mut slots = schedule_storage(&[entry]);
+        slots.push(next_change_id_storage(2));
+        let mut state = FixtureProvider::signed_genesis();
+        state.set_block_hash(0, genesis_hash());
+        state.insert_contract(VALIDATOR_REGISTRY, vec![0x00].into(), &slots);
+        state.insert_contract(
+            BRIDGE_EMITTER_TABLE,
+            BRIDGE_EMITTER_TABLE_CODE.to_vec().into(),
+            &table.storage(),
+        );
+        state.insert_contract(VAULT, emitter_code(), &[]);
+        for key in senders {
+            state.fund(address_of(*key), U256::from(10u128.pow(21)));
+        }
+        let client = Client {
+            chain_spec: chain_spec.clone(),
+            parent_hash: genesis_hash(),
+            state: state.clone(),
+            extra_headers: Vec::new(),
+            finalized: 0,
+            best_number: 0,
+            persisted_number: 0,
+            fail_finalized: false,
+        };
+        let root = Arc::new(input(1, 1, genesis_hash()));
+        let attrs = attributes(&root, parent.timestamp);
+        let base = EthereumBuilderConfig::new()
+            .with_gas_limit(profile().max_gas)
+            .with_await_payload_on_missing(false);
+        let mut job = b1::job(&root);
+        job.context.bridge_receipts = Some(BridgeReceiptPins {
+            release_digest: entry.release_digest,
+            not_before_uc_time: 0,
+            table_digest: table.digest(),
+        });
+        let bound = Arc::new(
+            BoundExecutionInput::from_validated_genesis(
+                root,
+                job,
+                profile(),
+                &parent,
+                genesis_hash(),
+                FEE_COLLECTOR,
+            )
+            .unwrap()
+            .with_parent_spec(&mut StateProviderDatabase::new(state.clone())),
+        );
+        let evm = UnicityEvmConfig::new(
+            unicity_eth_config(chain_spec, &reth_unicity_execution::testing::b1_context()),
+            bound,
+        );
+        let job =
+            ResolvedPayloadJob::new(parent.clone(), attrs.clone(), evm.clone(), &base).unwrap();
+        let resolver = FixedPayloadJobResolver::new(vec![job]).unwrap();
+        let pool = test_pool();
+        let builder = UnicityExecutionPayloadBuilder::new(client, pool.clone(), resolver, base)
+            .with_selection_cutoff(cutoff);
+        let config =
+            PayloadConfig::new(parent.clone(), attrs.clone(), attrs.payload_id(&genesis_hash()));
+        let price = u128::from(parent.base_fee_per_gas.unwrap()) + 100;
+        (World { builder, config, evm, state, price }, pool)
+    }
+
+    fn attempt(w: &World) -> EthBuiltPayload {
+        let args = BuildArguments::new(
+            Default::default(),
+            None,
+            None,
+            w.config.clone(),
+            Default::default(),
+            None,
+        );
+        match w.builder.try_build(args).unwrap() {
+            BuildOutcome::Better { payload, .. } | BuildOutcome::Freeze(payload) => payload,
+            BuildOutcome::Aborted { .. } => panic!("aborted"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn senders_of(payload: &EthBuiltPayload) -> Vec<Address> {
+        payload
+            .block()
+            .body()
+            .transactions
+            .iter()
+            .map(|t| t.clone().try_into_recovered().unwrap().signer())
+            .collect()
+    }
+
+    /// High-fee candidates that execute and then exceed the receipt limit are skipped and charged
+    /// to the job; a low-fee independent sender is included in every attempt; same-prefix
+    /// refusals are remembered and not executed again; the payload replays.
+    #[tokio::test]
+    async fn oversized_candidates_are_skipped_within_the_job_budget() {
+        let heavy = [5u8, 6, 7];
+        let honest = 8u8;
+        let (w, pool) = world(&[5, 6, 7, 8], Duration::from_secs(60)).await;
+        let probe_gas = 300_000;
+        for key in heavy {
+            add(&pool, tx(key, w.price + 1_000, VAULT, vec![1; 6_000], probe_gas)).await;
+        }
+        add(&pool, tx(honest, w.price, Address::repeat_byte(0x42), vec![], 21_000)).await;
+        let job = w.config.payload_id();
+        let capacity = profile().ordinary_capacity().unwrap();
+
+        let first = attempt(&w);
+        assert_eq!(senders_of(&first), vec![address_of(honest)]);
+        let charged = BUDGET_CAPACITY_MULTIPLE * capacity - w.builder.candidates().remaining(job);
+        assert_eq!(charged, 3 * probe_gas, "each executed-and-skipped probe keeps its charge");
+
+        // the same job again: the refusals are remembered for this prefix, so nothing new is
+        // charged and the honest sender is still included
+        let second = attempt(&w);
+        assert_eq!(senders_of(&second), vec![address_of(honest)]);
+        assert_eq!(
+            BUDGET_CAPACITY_MULTIPLE * capacity - w.builder.candidates().remaining(job),
+            charged
+        );
+
+        // the honest sender is in the rotation queue
+        assert!(w.builder.candidates().rotation().contains(&address_of(honest)));
+
+        // the payload is consensus-valid on its own
+        let recovered = RecoveredBlock::try_new(
+            first.block().clone().into_block(),
+            vec![address_of(honest)],
+            first.block().hash(),
+        )
+        .unwrap();
+        replay_complete(&w.evm, w.state.clone(), &w.state, &recovered).unwrap();
+    }
+
+    /// Candidates whose declared gas exceeds the remaining budget are not launched; the
+    /// independent sender's probe still fits.
+    #[tokio::test]
+    async fn an_exhausted_budget_stops_launching_large_probes() {
+        let capacity = profile().ordinary_capacity().unwrap();
+        let keys: Vec<u8> = (10..20).collect();
+        let (w, pool) = world(&[keys.as_slice(), &[30]].concat(), Duration::from_secs(60)).await;
+        // each probe declares just over a third of the capacity: five fit the budget, the sixth
+        // does not and is not launched, and what remains still admits the honest transfer
+        let probe_gas = capacity / 3 + 1;
+        for key in &keys {
+            add(&pool, tx(*key, w.price + 1_000, VAULT, vec![1; 6_000], probe_gas)).await;
+        }
+        add(&pool, tx(30, w.price, Address::repeat_byte(0x42), vec![], 21_000)).await;
+        let job = w.config.payload_id();
+        let payload = attempt(&w);
+        assert_eq!(senders_of(&payload), vec![address_of(30)]);
+        let charged = BUDGET_CAPACITY_MULTIPLE * capacity - w.builder.candidates().remaining(job);
+        assert!(charged <= BUDGET_CAPACITY_MULTIPLE * capacity);
+        assert_eq!(
+            charged,
+            5 * probe_gas,
+            "five probes ran and were charged, the rest were not launched"
+        );
+    }
+
+    fn wide_key(i: u16) -> B256 {
+        B256::left_padding_from(&(0x1000u32 + u32::from(i)).to_be_bytes())
+    }
+
+    fn wide_tx(i: u16, gas_price: u128) -> TransactionSigned {
+        let t = Transaction::Legacy(TxLegacy {
+            chain_id: Some(1337),
+            nonce: 0,
+            gas_price,
+            gas_limit: 21_000,
+            to: TxKind::Call(Address::repeat_byte(0x42)),
+            value: U256::ZERO,
+            input: Default::default(),
+        });
+        let signature = sign_message(wide_key(i), t.signature_hash()).unwrap();
+        TransactionSigned::new_unhashed(t, signature)
+    }
+
+    /// Discovery is not a window of the fee order: a sender ranked below 300 better-paying
+    /// transactions joins the rotation and gets its probe, every sender exactly once per round.
+    #[tokio::test]
+    async fn a_sender_beyond_any_fee_window_reaches_the_probe() {
+        use reth_transaction_pool::TransactionPool;
+        let pool = test_pool();
+        let senders = 301u16;
+        let mut addresses = Vec::new();
+        for i in 0..senders {
+            // the last sender pays least: it ranks below every other one
+            let tx = wide_tx(i, 2_000_000_000 - u128::from(i) * 1_000);
+            addresses.push(tx.clone().try_into_recovered().unwrap().signer());
+            add(&pool, tx).await;
+        }
+        let honest = *addresses.last().unwrap();
+        let rank = pool.best_transactions().position(|tx| tx.sender() == honest).unwrap();
+        assert!(rank >= 300, "the honest sender ranks {rank}");
+        let book = reth_unicity_payload::candidates::CandidateBook::default();
+        let mut probed = Vec::new();
+        for _ in 0..senders {
+            let mut it = book.rotate(&pool, pool.best_transactions(), u64::MAX);
+            let first = it.next().unwrap();
+            probed.push(first.sender());
+            // the probe is not offered twice in the same pass
+            assert!(it.all(|tx| tx.hash() != first.hash()));
+        }
+        assert!(probed.contains(&honest));
+        let mut unique = probed.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), usize::from(senders), "one probe per sender per round");
+        // a probe above the remaining budget is not reserved for its sender
+        let mut it = book.rotate(&pool, pool.best_transactions(), 20_000);
+        assert!(it.next().is_some_and(|tx| tx.gas_limit() == 21_000), "fee order continues");
+    }
+
+    /// A sender outside a full rotation window still reaches the probe: the window's membership
+    /// rotates along a cursor over the whole sender set, while every enrolled sender keeps
+    /// transactions in the pool.
+    #[tokio::test]
+    async fn a_sender_beyond_the_rotation_window_reaches_the_probe() {
+        use reth_transaction_pool::TransactionPool;
+        let pool = test_pool();
+        let senders = 40u16;
+        for i in 0..senders {
+            add(&pool, wide_tx(i, 2_000_000_000 - u128::from(i) * 1_000)).await;
+        }
+        let book = reth_unicity_payload::candidates::CandidateBook::with_rotation_bound(16);
+        let mut probed = Vec::new();
+        for _ in 0..senders {
+            let mut it = book.rotate(&pool, pool.best_transactions(), u64::MAX);
+            probed.push(it.next().unwrap().sender());
+            assert!(book.rotation().len() <= 16, "the window stays bounded");
+        }
+        let mut unique = probed.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), usize::from(senders), "every sender was probed within one pass");
+    }
+
+    /// A full window of queued-only senders (no pending head, so no probe and no slot freed)
+    /// does not hold discovery: the cursor advances past it and every eligible sender outside the
+    /// window reaches the probe.
+    #[tokio::test]
+    async fn a_full_window_of_queued_only_senders_does_not_stall_discovery() {
+        use reth_transaction_pool::{
+            TransactionPool, TransactionValidationOutcome, TransactionValidator,
+        };
+        /// Every sender's on-chain nonce is 0: a nonce-1 transaction alone is queued.
+        #[derive(Debug, Default)]
+        struct NonceZero(OkValidator<EthPooledTransaction>);
+        impl TransactionValidator for NonceZero {
+            type Transaction = EthPooledTransaction;
+            type Block = reth_ethereum_primitives::Block;
+            async fn validate_transaction(
+                &self,
+                origin: TransactionOrigin,
+                transaction: Self::Transaction,
+            ) -> TransactionValidationOutcome<Self::Transaction> {
+                match self.0.validate_transaction(origin, transaction).await {
+                    TransactionValidationOutcome::Valid {
+                        balance,
+                        bytecode_hash,
+                        transaction,
+                        propagate,
+                        authorities,
+                        ..
+                    } => TransactionValidationOutcome::Valid {
+                        balance,
+                        state_nonce: 0,
+                        bytecode_hash,
+                        transaction,
+                        propagate,
+                        authorities,
+                    },
+                    other => other,
+                }
+            }
+        }
+        let pool = Pool::new(
+            NonceZero::default(),
+            CoinbaseTipOrdering::default(),
+            InMemoryBlobStore::default(),
+            Default::default(),
+        );
+        let add = |tx: TransactionSigned| {
+            let pool = pool.clone();
+            async move {
+                let recovered = tx.try_into_recovered().unwrap();
+                pool.add_transaction(
+                    TransactionOrigin::External,
+                    EthPooledTransaction::new(recovered, 200),
+                )
+                .await
+                .unwrap();
+            }
+        };
+        let senders = 20u16;
+        let signer = |i: u16| wide_tx(i, 1).try_into_recovered().unwrap().signer();
+        let mut order: Vec<u16> = (0..senders).collect();
+        order.sort_by_key(|i| signer(*i));
+        // the four lowest addresses fill the window first; each has only a nonce-1 transaction
+        let (queued, eligible) = order.split_at(4);
+        for i in queued {
+            let t = Transaction::Legacy(TxLegacy {
+                chain_id: Some(1337),
+                nonce: 1,
+                gas_price: 2_000_000_000,
+                gas_limit: 21_000,
+                to: TxKind::Call(Address::repeat_byte(0x42)),
+                value: U256::ZERO,
+                input: Default::default(),
+            });
+            let signature = sign_message(wide_key(*i), t.signature_hash()).unwrap();
+            add(TransactionSigned::new_unhashed(t, signature)).await;
+        }
+        for i in eligible {
+            add(wide_tx(*i, 1_000_000_000)).await;
+        }
+        for i in queued {
+            assert!(pool.get_pending_transactions_by_sender(signer(*i)).is_empty(), "queued only");
+        }
+        let book = reth_unicity_payload::candidates::CandidateBook::with_rotation_bound(4);
+        let mut probed = Vec::new();
+        for _ in 0..eligible.len() {
+            let mut it = book.rotate(&pool, pool.best_transactions(), u64::MAX);
+            probed.push(it.next().unwrap().sender());
+        }
+        let mut want: Vec<Address> = eligible.iter().map(|i| signer(*i)).collect();
+        want.sort();
+        probed.sort();
+        assert_eq!(probed, want, "every eligible sender outside the window got the probe");
+        let window = book.rotation();
+        assert!(window.iter().all(|a| queued.iter().any(|i| signer(*i) == *a)));
+    }
+
+    /// A resolver that subscribed to a job's fallback slot before the job's first attempt keeps
+    /// it through the cleanup at the tracking threshold, whether another job or the job itself
+    /// triggers it: the original receiver sees the fallback the attempt publishes.
+    #[test]
+    fn a_subscribed_fallback_slot_survives_cleanup_at_the_threshold() {
+        use reth_unicity_payload::candidates::{CandidateBook, MAX_TRACKED_JOBS};
+        use std::time::{Duration, Instant};
+        let book = CandidateBook::default();
+        let early = PayloadId::new([0xee; 8]);
+        // the handoff subscribes before the first attempt registers the job's budget
+        let watched = book.watch_fallback::<u32>(early);
+        // the book fills with expired jobs (their deadline has passed)
+        for i in 0..MAX_TRACKED_JOBS as u64 {
+            let mut id = [0u8; 8];
+            id.copy_from_slice(&(i + 1000).to_be_bytes());
+            drop(book.attempt(
+                PayloadId::new(id),
+                B256::ZERO,
+                1_000,
+                Duration::ZERO,
+                Instant::now(),
+            ));
+        }
+        // another job's attempt triggers the cleanup: the subscribed slot stays
+        drop(book.attempt(
+            PayloadId::new([0xaa; 8]),
+            B256::ZERO,
+            1_000,
+            Duration::ZERO,
+            Instant::now(),
+        ));
+        assert!(book.has_fallback_slot(early));
+        // refill to the threshold (the other job plus 63 fillers): the early job's own first
+        // attempt is the one that triggers the cleanup this time
+        for i in 0..MAX_TRACKED_JOBS as u64 - 1 {
+            let mut id = [0u8; 8];
+            id.copy_from_slice(&(i + 5000).to_be_bytes());
+            drop(book.attempt(
+                PayloadId::new(id),
+                B256::ZERO,
+                1_000,
+                Duration::ZERO,
+                Instant::now(),
+            ));
+        }
+        let later = Instant::now() + Duration::from_secs(60);
+        drop(book.attempt(early, B256::ZERO, 1_000, Duration::from_secs(1), later));
+        book.keep_fallback(early, 7u32);
+        assert_eq!(*watched.borrow(), Some(7), "the original receiver sees the publication");
+        // an unsubscribed slot of an expired job is still cleaned up
+        let lone = PayloadId::new([0xbb; 8]);
+        drop(book.attempt(lone, B256::ZERO, 1_000, Duration::ZERO, Instant::now()));
+        book.keep_fallback(lone, 1u32);
+        for i in 0..MAX_TRACKED_JOBS as u64 {
+            let mut id = [0u8; 8];
+            id.copy_from_slice(&(i + 9000).to_be_bytes());
+            drop(book.attempt(
+                PayloadId::new(id),
+                B256::ZERO,
+                1_000,
+                Duration::ZERO,
+                Instant::now(),
+            ));
+        }
+        assert!(!book.has_fallback_slot(lone));
+    }
+
+    /// A job's budget lives as long as the job: past the tracking bound a retry of a live job
+    /// finds its own budget, never a fresh allowance.
+    #[test]
+    fn a_live_jobs_budget_survives_other_jobs() {
+        use reth_unicity_payload::candidates::{CandidateBook, MAX_TRACKED_JOBS};
+        use std::time::{Duration, Instant};
+        let book = CandidateBook::default();
+        let first = PayloadId::new([1; 8]);
+        let long = Duration::from_secs(60);
+        let later = Instant::now() + long;
+        drop(book.attempt(first, B256::ZERO, 1_000, long, later));
+        {
+            use reth_ethereum_payload_builder::CandidatePolicy;
+            let policy = book.attempt(first, B256::ZERO, 1_000, long, later);
+            policy.admit(B256::repeat_byte(1), Address::ZERO, 700).unwrap();
+        }
+        assert_eq!(book.remaining(first), 1_300);
+        for i in 0..(MAX_TRACKED_JOBS as u64 + 10) {
+            let mut id = [0u8; 8];
+            id.copy_from_slice(&(i + 100).to_be_bytes());
+            drop(book.attempt(PayloadId::new(id), B256::ZERO, 1_000, long, later));
+        }
+        drop(book.attempt(first, B256::ZERO, 1_000, long, later));
+        assert_eq!(book.remaining(first), 1_300, "the retry kept its charged budget");
+        // an expired job is the one evicted
+        let short = PayloadId::new([2; 8]);
+        drop(book.attempt(short, B256::ZERO, 1_000, Duration::ZERO, Instant::now()));
+        drop(book.attempt(PayloadId::new([3; 8]), B256::ZERO, 1_000, long, later));
+        assert_eq!(book.remaining(first), 1_300);
+        // the budget lives to the job's own deadline, not a worker-relative lifetime: a job whose
+        // deadline is far ahead (a future timestamp) keeps its charged budget on every retry
+        let future = PayloadId::new([4; 8]);
+        let far = Instant::now() + Duration::from_secs(3_600);
+        {
+            use reth_ethereum_payload_builder::CandidatePolicy;
+            let policy = book.attempt(future, B256::ZERO, 1_000, long, far);
+            policy.admit(B256::repeat_byte(4), Address::ZERO, 500).unwrap();
+        }
+        drop(book.attempt(future, B256::ZERO, 1_000, long, Instant::now()));
+        assert_eq!(
+            book.remaining(future),
+            1_500,
+            "the retry found the job's budget, not a fresh one"
+        );
+    }
+
+    /// The first attempt of a job keeps a finished, system-prefix payload before any speculative
+    /// work; a resolve that finds no best payload hands that payload itself to the resolver, held
+    /// until the job's fallback instant (cutoff plus one selection window), not a task to wait on.
+    #[tokio::test]
+    async fn the_first_attempt_keeps_a_finished_fallback() {
+        let cutoff = Duration::from_millis(250);
+        let (w, pool) = world(&[8], cutoff).await;
+        add(&pool, tx(8, w.price, Address::repeat_byte(0x42), vec![], 21_000)).await;
+        let args = || {
+            BuildArguments::new(
+                Default::default(),
+                None,
+                None,
+                w.config.clone(),
+                Default::default(),
+                None,
+            )
+        };
+        // before any attempt: an empty payload is built at the handoff and held to the window
+        let start = std::time::Instant::now();
+        let (early, watched) = match w.builder.on_missing_payload(args()) {
+            MissingPayloadBehaviour::RacePayloadUntil { job, release, published } => {
+                assert!(release >= start + cutoff * 2 - Duration::from_millis(20));
+                // the resolver watches the job's fallback slot: the first attempt publishes there
+                (job().unwrap(), published)
+            }
+            other => panic!("no held fallback before the first attempt: {other:?}"),
+        };
+        assert!(early.block().body().transactions.is_empty());
+        let started = std::time::Instant::now();
+        let built = attempt(&w);
+        assert_eq!(built.block().body().transactions.len(), 1, "the attempt still speculates");
+        let seen =
+            watched.expect("a watched slot").borrow().clone().expect("published after the handoff");
+        assert!(
+            seen.block().body().transactions.is_empty(),
+            "the published fallback is the system prefix"
+        );
+        let (fallback, release) = match w.builder.on_missing_payload(args()) {
+            MissingPayloadBehaviour::Fallback { payload, release } => (payload, release),
+            other => panic!("the kept fallback is not offered: {other:?}"),
+        };
+        assert!(release >= started + cutoff * 2 - Duration::from_millis(20));
+        assert!(release < started + cutoff * 2 + Duration::from_secs(5));
+        assert!(fallback.block().body().transactions.is_empty());
+        let recovered = RecoveredBlock::try_new(
+            fallback.block().clone().into_block(),
+            vec![],
+            fallback.block().hash(),
+        )
+        .unwrap();
+        replay_complete(&w.evm, w.state.clone(), &w.state, &recovered).unwrap();
+    }
+
+    /// The fallback is released no later than the job's actual deadline (fixed by the job
+    /// generator at creation, before the worker ran), however long the selection window, both
+    /// before and after a first attempt.
+    #[tokio::test]
+    async fn the_fallback_release_is_clamped_to_the_job_deadline() {
+        let cutoff = Duration::from_secs(5);
+        let (w, _pool) = world(&[8], cutoff).await;
+        let deadline = std::time::Instant::now() + Duration::from_millis(300);
+        let config = w.config.clone().with_deadline(Some(deadline));
+        let args = || {
+            BuildArguments::new(
+                Default::default(),
+                None,
+                None,
+                config.clone(),
+                Default::default(),
+                None,
+            )
+        };
+        match w.builder.on_missing_payload(args()) {
+            MissingPayloadBehaviour::RacePayloadUntil { release, .. } => {
+                assert_eq!(release, deadline)
+            }
+            other => panic!("no held fallback: {other:?}"),
+        }
+        let _ = w.builder.try_build(args()).unwrap();
+        match w.builder.on_missing_payload(args()) {
+            MissingPayloadBehaviour::Fallback { release, .. } => assert_eq!(release, deadline),
+            other => panic!("the kept fallback is not offered: {other:?}"),
+        }
+    }
+
+    /// At the cutoff selection stops and the valid prefix (here: just the system prefix) is
+    /// finished and replays.
+    #[tokio::test]
+    async fn the_cutoff_finishes_the_valid_prefix() {
+        let (w, pool) = world(&[8], Duration::ZERO).await;
+        add(&pool, tx(8, w.price, Address::repeat_byte(0x42), vec![], 21_000)).await;
+        let payload = attempt(&w);
+        assert!(payload.block().body().transactions.is_empty());
+        let recovered = RecoveredBlock::try_new(
+            payload.block().clone().into_block(),
+            vec![],
+            payload.block().hash(),
+        )
+        .unwrap();
+        replay_complete(&w.evm, w.state.clone(), &w.state, &recovered).unwrap();
+    }
+}
+
+/// `unicity_rulesV1` publishes the bridge-receipt profile the node verified at startup, so the
+/// paired shard node can compare it with its generation profile; a generation without the rule
+/// publishes none.
+#[tokio::test]
+async fn rules_v1_publishes_the_verified_bridge_receipt_profile() {
+    use reth_unicity_execution::bridge_receipts::{bridge_receipt_rule_id, BridgeReceiptPins};
+    let (client, ..) = seal_fixture();
+    let (_dir, store) = temp_store();
+    let plain = UnicityRpcModuleImpl::new(client.clone(), store.clone());
+    assert!(plain.rules_v1().await.unwrap().bridge_receipts.is_none());
+    let pins = BridgeReceiptPins {
+        release_digest: B256::repeat_byte(1),
+        not_before_uc_time: 0,
+        table_digest: B256::repeat_byte(2),
+    };
+    let pinned = UnicityRpcModuleImpl::new(client, store).with_bridge_receipts(Some(pins));
+    let view = pinned.rules_v1().await.unwrap().bridge_receipts.unwrap();
+    assert_eq!(view.rule_id, bridge_receipt_rule_id());
+    assert_eq!(
+        (view.release_digest, view.table_digest, view.limit),
+        (pins.release_digest, pins.table_digest, 4083)
+    );
 }
 
 /// The Unicity form of Hive's "Sync after 128 blocks" case (ristik/bft-core#1359): a follower is

@@ -22,7 +22,13 @@ use clap::{Args, Parser};
 use reth_cli::chainspec::ChainSpecParser;
 use reth_config::Config as RethConfig;
 use reth_ethereum_cli::{chainspec::EthereumChainSpecParser, interface::Cli};
-use reth_unicity_execution::{block::BlockProfile, pairing::PairPins, update::B1Context};
+use reth_unicity_execution::{
+    block::BlockProfile,
+    bridge_receipts::{genesis_bears_rule, verify_chain_spec_genesis, BridgeReceiptPins},
+    pairing::PairPins,
+    rules::UnicityRules,
+    update::B1Context,
+};
 use reth_unicity_payload::{
     recovery::ACCOUNTING_WINDOW, SealJobRegistry, UnicityNode, UnicityRetentionConfig,
     UnicitySealConfig,
@@ -153,6 +159,21 @@ struct UnicityArgs {
     #[arg(long = "unicity.archive-state-proofs")]
     archive_state_proofs: bool,
 
+    /// Release digest of the bridge-receipt rule's latched genesis activation (bft-core#1355).
+    /// Together with the two flags below it pins the generation's rule: the node then requires
+    /// the latched epoch-1 entry with change id 1 and the emitter table at genesis and at every
+    /// parent. All three or none.
+    #[arg(long = "unicity.bridge-receipt-release", value_name = "HASH")]
+    bridge_receipt_release: Option<B256>,
+
+    /// `notBeforeUcTime` of the bridge-receipt rule's genesis activation.
+    #[arg(long = "unicity.bridge-receipt-not-before", value_name = "UC_TIME")]
+    bridge_receipt_not_before: Option<u64>,
+
+    /// Digest of the genesis bridge emitter table.
+    #[arg(long = "unicity.bridge-emitter-digest", value_name = "HASH")]
+    bridge_emitter_digest: Option<B256>,
+
     /// Maximum historical blocks replayed from a durable parent-accounting token at startup.
     #[arg(long = "unicity.accounting-repair-limit", default_value_t = 64, value_name = "BLOCKS")]
     accounting_repair_limit: u64,
@@ -192,6 +213,7 @@ impl UnicityArgs {
                 election: self.election.unwrap_or(Address::ZERO),
                 elect_gas: self.elect_gas,
             },
+            bridge_receipts: self.bridge_receipts()?,
         };
         context.hook.validate().map_err(|err| eyre::eyre!("invalid records hook: {err:?}"))?;
         let required = context
@@ -204,6 +226,24 @@ impl UnicityArgs {
             );
         }
         Ok(context)
+    }
+
+    /// The bridge-receipt pins: all three flags or none.
+    fn bridge_receipts(&self) -> eyre::Result<Option<BridgeReceiptPins>> {
+        match (
+            self.bridge_receipt_release,
+            self.bridge_receipt_not_before,
+            self.bridge_emitter_digest,
+        ) {
+            (None, None, None) => Ok(None),
+            (Some(release_digest), Some(not_before_uc_time), Some(table_digest)) => {
+                Ok(Some(BridgeReceiptPins { release_digest, not_before_uc_time, table_digest }))
+            }
+            _ => Err(eyre::eyre!(
+                "--unicity.bridge-receipt-release, --unicity.bridge-receipt-not-before and \
+                 --unicity.bridge-emitter-digest go together"
+            )),
+        }
     }
 
     /// The companion retention policy this configuration selects.
@@ -282,6 +322,26 @@ fn main() {
         async move |mut builder, args: UnicityArgs| {
             let profile = args.profile()?;
             let b1 = args.b1(&profile)?;
+            // The genesis tuple and emitter table are verified before any service starts, so the
+            // node never builds or imports a payload under a divergent activation.
+            if b1.bridge_receipts.is_none() && genesis_bears_rule(&builder.config().chain) {
+                eyre::bail!(
+                    "the genesis carries the bridge-receipt rule (bft-core#1355) but this node pins \
+                     no bridge-receipt profile: pass --unicity.bridge-receipt-release, \
+                     --unicity.bridge-receipt-not-before and --unicity.bridge-emitter-digest"
+                );
+            }
+            if let Some(pins) = b1.bridge_receipts {
+                let table =
+                    verify_chain_spec_genesis(&builder.config().chain, &UnicityRules::global(), &pins)
+                        .map_err(|err| eyre::eyre!("bridge-receipt genesis check failed: {err}"))?;
+                info!(
+                    target: "reth::unicity",
+                    emitters = table.entries().len(),
+                    digest = %pins.table_digest,
+                    "bridge-receipt rule pinned at genesis"
+                );
+            }
             args.validate_retention()?;
             if args.proof_source_enabled() || args.archive_state_proofs {
                 // Validate before launch starts payload-building and other node services.
@@ -435,6 +495,9 @@ mod tests {
             accounting_repair_limit: 2,
             no_proof_source: false,
             archive_state_proofs: false,
+            bridge_receipt_release: None,
+            bridge_receipt_not_before: None,
+            bridge_emitter_digest: None,
         };
         assert!(args.validate_retention().is_err());
         let args = UnicityArgs { companion_retention_depth: Some(ACCOUNTING_WINDOW + 2), ..args };
@@ -463,6 +526,9 @@ mod tests {
             companion_retention_depth,
             no_proof_source: !enabled,
             archive_state_proofs: false,
+            bridge_receipt_release: None,
+            bridge_receipt_not_before: None,
+            bridge_emitter_digest: None,
             accounting_repair_limit: 64,
         }
     }
