@@ -636,6 +636,7 @@ fn build_replay_and_opaque_parent_token_agree_across_two_blocks() {
 struct ImportFixture {
     chain_spec: Arc<ChainSpec>,
     config: UnicityEvmConfig,
+    bound: Arc<BoundExecutionInput>,
     provider: FixtureProvider,
     first_block: RecoveredBlock<Block>,
 }
@@ -664,7 +665,7 @@ fn import_fixture() -> ImportFixture {
     );
     let config = UnicityEvmConfig::new(
         unicity_eth_config(chain_spec.clone(), &reth_unicity_execution::testing::b1_context()),
-        bound,
+        bound.clone(),
     );
     let mut build_state =
         State::builder().with_database(provider.clone()).with_bundle_update().build();
@@ -687,7 +688,36 @@ fn import_fixture() -> ImportFixture {
         vec![transfer],
     )
     .unwrap();
-    ImportFixture { chain_spec, config, provider, first_block: built.outcome.block }
+    ImportFixture { chain_spec, config, bound, provider, first_block: built.outcome.block }
+}
+
+/// The staged storage-preimage lookup is a pre-Cancun path. A Unicity block replays with
+/// the Cancun-at-genesis configuration, and its execution environment rejects an older fork.
+#[test]
+fn hive_profile_excludes_pre_cancun_execution() {
+    use revm::primitives::hardfork::SpecId;
+
+    let fixture = import_fixture();
+    let env = fixture.config.evm_env(fixture.chain_spec.genesis_header()).unwrap();
+    assert_eq!(env.cfg_env.spec, SpecId::CANCUN);
+    assert_eq!(fixture.first_block.header().blob_gas_used, Some(0));
+    assert!(fixture.first_block.body().withdrawals().is_some_and(|ws| ws.is_empty()));
+    replay_complete(
+        &fixture.config,
+        fixture.provider.clone(),
+        &fixture.provider,
+        &fixture.first_block,
+    )
+    .unwrap();
+
+    let mut genesis = fixture.chain_spec.genesis().clone();
+    genesis.config.cancun_time = None;
+    let pre_cancun = UnicityEvmConfig::new(
+        unicity_eth_config(Arc::new(ChainSpec::from_genesis(genesis)), &testing::b1_context()),
+        fixture.bound,
+    );
+    let error = pre_cancun.evm_env(fixture.first_block.header()).unwrap_err();
+    assert!(error.to_string().contains("only the fixed Cancun profile is supported"), "{error}");
 }
 
 /// Returns a copy of `block` with `transactions` and the matching `senders`, recomputing only the
