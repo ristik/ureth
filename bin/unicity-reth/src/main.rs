@@ -215,10 +215,10 @@ impl UnicityArgs {
             (Some(release_digest), Some(not_before_uc_time), Some(table_digest)) => {
                 Ok(Some(BridgeReceiptPins { release_digest, not_before_uc_time, table_digest }))
             }
-            _ => eyre::bail!(
+            _ => Err(eyre::eyre!(
                 "--unicity.bridge-receipt-release, --unicity.bridge-receipt-not-before and \
                  --unicity.bridge-emitter-digest go together"
-            ),
+            )),
         }
     }
 
