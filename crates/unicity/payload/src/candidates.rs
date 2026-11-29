@@ -61,7 +61,7 @@ struct Book {
     /// Each live job's fallback slot: a `watch::Sender<Option<P>>`, type-erased (the book is
     /// payload-agnostic). A resolver that handed off before the first attempt finished its
     /// fallback watches the slot, so a fallback published after the handoff is still delivered.
-    fallbacks: HashMap<PayloadId, Box<dyn std::any::Any + Send>>,
+    fallbacks: HashMap<PayloadId, Box<dyn FallbackSlot>>,
     refusals: VecDeque<RefusalKey>,
     refused: HashSet<RefusalKey>,
     rotation: VecDeque<Address>,
@@ -69,6 +69,23 @@ struct Book {
     cursor: Option<Address>,
     /// The window bound (`MAX_ROTATION_SENDERS`; smaller in tests).
     bound: Option<usize>,
+}
+
+/// A job's type-erased fallback slot (a `watch::Sender<Option<P>>`).
+trait FallbackSlot: Send {
+    fn as_any(&self) -> &dyn std::any::Any;
+    /// A resolver holds a receiver on it.
+    fn subscribed(&self) -> bool;
+}
+
+impl<P: Send + Sync + 'static> FallbackSlot for tokio::sync::watch::Sender<Option<P>> {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn subscribed(&self) -> bool {
+        self.receiver_count() > 0
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -132,7 +149,9 @@ impl CandidateBook {
         if !book.jobs.contains_key(&job) && book.jobs.len() >= MAX_TRACKED_JOBS {
             book.jobs.retain(|_, b| b.expires > now);
             let live: Vec<PayloadId> = book.jobs.keys().copied().collect();
-            book.fallbacks.retain(|id, _| live.contains(id));
+            // a slot a resolver is subscribed to stays (the resolver of a handoff that preceded its
+            // job's first attempt watches it), whichever job triggered the cleanup
+            book.fallbacks.retain(|id, slot| *id == job || live.contains(id) || slot.subscribed());
         }
         if book.jobs.contains_key(&job) || book.jobs.len() < MAX_LIVE_JOBS {
             book.jobs.entry(job).or_insert_with(|| JobBudget {
@@ -164,10 +183,18 @@ impl CandidateBook {
             .fallbacks
             .entry(job)
             .or_insert_with(|| Box::new(tokio::sync::watch::Sender::<Option<P>>::new(None)));
-        if entry.downcast_ref::<tokio::sync::watch::Sender<Option<P>>>().is_none() {
+        if entry.as_any().downcast_ref::<tokio::sync::watch::Sender<Option<P>>>().is_none() {
             *entry = Box::new(tokio::sync::watch::Sender::<Option<P>>::new(None));
         }
-        entry.downcast_ref::<tokio::sync::watch::Sender<Option<P>>>().expect("just inserted")
+        entry
+            .as_any()
+            .downcast_ref::<tokio::sync::watch::Sender<Option<P>>>()
+            .expect("just inserted")
+    }
+
+    /// Whether `job` still has a fallback slot (tests).
+    pub fn has_fallback_slot(&self, job: PayloadId) -> bool {
+        self.lock().fallbacks.contains_key(&job)
     }
 
     /// A watch on `job`'s fallback slot: it sees a fallback the first attempt publishes later.

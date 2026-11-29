@@ -6162,6 +6162,72 @@ mod bridge_receipt_builder {
         assert!(window.iter().all(|a| queued.iter().any(|i| signer(*i) == *a)));
     }
 
+    /// A resolver that subscribed to a job's fallback slot before the job's first attempt keeps
+    /// it through the cleanup at the tracking threshold, whether another job or the job itself
+    /// triggers it: the original receiver sees the fallback the attempt publishes.
+    #[test]
+    fn a_subscribed_fallback_slot_survives_cleanup_at_the_threshold() {
+        use reth_unicity_payload::candidates::{CandidateBook, MAX_TRACKED_JOBS};
+        use std::time::{Duration, Instant};
+        let book = CandidateBook::default();
+        let early = PayloadId::new([0xee; 8]);
+        // the handoff subscribes before the first attempt registers the job's budget
+        let watched = book.watch_fallback::<u32>(early);
+        // the book fills with expired jobs (their deadline has passed)
+        for i in 0..MAX_TRACKED_JOBS as u64 {
+            let mut id = [0u8; 8];
+            id.copy_from_slice(&(i + 1000).to_be_bytes());
+            drop(book.attempt(
+                PayloadId::new(id),
+                B256::ZERO,
+                1_000,
+                Duration::ZERO,
+                Instant::now(),
+            ));
+        }
+        // another job's attempt triggers the cleanup: the subscribed slot stays
+        drop(book.attempt(
+            PayloadId::new([0xaa; 8]),
+            B256::ZERO,
+            1_000,
+            Duration::ZERO,
+            Instant::now(),
+        ));
+        assert!(book.has_fallback_slot(early));
+        // refill to the threshold; the early job's own first attempt triggers it again
+        for i in 0..MAX_TRACKED_JOBS as u64 {
+            let mut id = [0u8; 8];
+            id.copy_from_slice(&(i + 5000).to_be_bytes());
+            drop(book.attempt(
+                PayloadId::new(id),
+                B256::ZERO,
+                1_000,
+                Duration::ZERO,
+                Instant::now(),
+            ));
+        }
+        let later = Instant::now() + Duration::from_secs(60);
+        drop(book.attempt(early, B256::ZERO, 1_000, Duration::from_secs(1), later));
+        book.keep_fallback(early, 7u32);
+        assert_eq!(*watched.borrow(), Some(7), "the original receiver sees the publication");
+        // an unsubscribed slot of an expired job is still cleaned up
+        let lone = PayloadId::new([0xbb; 8]);
+        drop(book.attempt(lone, B256::ZERO, 1_000, Duration::ZERO, Instant::now()));
+        book.keep_fallback(lone, 1u32);
+        for i in 0..MAX_TRACKED_JOBS as u64 {
+            let mut id = [0u8; 8];
+            id.copy_from_slice(&(i + 9000).to_be_bytes());
+            drop(book.attempt(
+                PayloadId::new(id),
+                B256::ZERO,
+                1_000,
+                Duration::ZERO,
+                Instant::now(),
+            ));
+        }
+        assert!(!book.has_fallback_slot(lone));
+    }
+
     /// A job's budget lives as long as the job: past the tracking bound a retry of a live job
     /// finds its own budget, never a fresh allowance.
     #[test]

@@ -646,6 +646,7 @@ where
             empty_payload: empty_payload.filter(|_| !waits),
             fallback: fallback.filter(|_| !waits),
             published: published.filter(|_| !waits),
+            published_change: None,
             release: release
                 .filter(|_| !waits)
                 .map(|at| Box::pin(tokio::time::sleep_until(tokio::time::Instant::from_std(at)))),
@@ -707,6 +708,9 @@ pub struct ResolveBestPayload<Payload> {
     /// A slot the job's worker may publish its fallback to after the handoff: at the release its
     /// newest payload is preferred over `fallback` and over a separate `empty_payload` build.
     pub published: Option<tokio::sync::watch::Receiver<Option<Payload>>>,
+    /// Once the release has passed with the slot still empty: the wait for its next publication,
+    /// polled alongside the separate empty build so a publication wakes the resolver.
+    pub published_change: Option<SlotChange<Payload>>,
     /// When the fallback is delivered. Before it, a finished build wins and the fallback is held;
     /// from it on, a build still in flight (or one that finishes only now) is not taken: the
     /// payload already finished, else the fallback, resolves.
@@ -725,9 +729,29 @@ impl<Payload> ResolveBestPayload<Payload> {
     }
 }
 
+/// A pending wait for the next publication to a fallback slot (see
+/// [`ResolveBestPayload::published_change`]); it yields the receiver back, or `None` once the
+/// slot's sender is gone.
+pub struct SlotChange<P>(
+    Pin<Box<dyn Future<Output = Option<tokio::sync::watch::Receiver<Option<P>>>> + Send>>,
+);
+
+impl<P: Send + Sync + 'static> SlotChange<P> {
+    /// Waits for the next value `slot` sees.
+    pub fn new(mut slot: tokio::sync::watch::Receiver<Option<P>>) -> Self {
+        Self(Box::pin(async move { slot.changed().await.ok().map(|()| slot) }))
+    }
+}
+
+impl<P> fmt::Debug for SlotChange<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SlotChange")
+    }
+}
+
 impl<Payload> Future for ResolveBestPayload<Payload>
 where
-    Payload: Unpin + Clone,
+    Payload: Unpin + Clone + Send + Sync + 'static,
 {
     type Output = Result<Payload, PayloadBuilderError>;
 
@@ -758,8 +782,28 @@ where
                     debug!(target: "payload_builder", "resolving the fallback payload at its release");
                     return Poll::Ready(fallback)
                 }
+                // the slot is still empty: a fallback the worker publishes from now on wakes the
+                // resolver, alongside the separate empty build (whose receiver is registered above)
+                while let Some(slot) = this.published.as_ref() {
+                    let change =
+                        this.published_change.get_or_insert_with(|| SlotChange::new(slot.clone()));
+                    match change.0.as_mut().poll(cx) {
+                        Poll::Ready(Some(slot)) => {
+                            this.published_change = None;
+                            if let Some(newest) = slot.borrow().clone() {
+                                debug!(target: "payload_builder", "resolving the fallback the worker published after its release");
+                                return Poll::Ready(Ok(newest))
+                            }
+                            this.published = Some(slot);
+                        }
+                        Poll::Ready(None) => {
+                            this.published_change = None;
+                            this.published = None;
+                        }
+                        Poll::Pending => break,
+                    }
+                }
                 if this.empty_payload.is_some() {
-                    // still being built: it alone is awaited (its receiver is registered above)
                     return Poll::Pending
                 }
                 this.release = None;
@@ -1205,6 +1249,7 @@ mod resolve_tests {
             empty_payload: building.then_some(empty_rx),
             fallback: fallback.map(Ok),
             published: None,
+            published_change: None,
             release: Some(Box::pin(tokio::time::sleep(after))),
             deadline: None,
         };
@@ -1276,6 +1321,29 @@ mod resolve_tests {
         assert_eq!(fut.await.unwrap(), 7);
     }
 
+    /// The release passes with the slot empty while the separate empty build is held; a later
+    /// publication wakes the resolver, which returns it at once.
+    #[tokio::test]
+    async fn a_publication_after_the_release_wakes_the_resolver() {
+        let (_worker, pending) = in_flight();
+        let (mut fut, empty) = held(pending, Duration::from_millis(20), None);
+        let slot = tokio::sync::watch::Sender::new(None);
+        fut.published = Some(slot.subscribe());
+        let started = std::time::Instant::now();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            slot.send_replace(Some(8));
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop((slot, empty));
+        });
+        assert_eq!(fut.await.unwrap(), 8);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(140) && elapsed < Duration::from_secs(2),
+            "{elapsed:?}"
+        );
+    }
+
     /// First polled after the deadline with a best payload already built: the best payload
     /// resolves, not a build that finished late.
     #[tokio::test]
@@ -1288,6 +1356,7 @@ mod resolve_tests {
             empty_payload: None,
             fallback: None,
             published: None,
+            published_change: None,
             release: None,
             deadline: Some(std::time::Instant::now() - Duration::from_millis(1)),
         };

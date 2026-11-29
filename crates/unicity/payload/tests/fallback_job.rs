@@ -184,6 +184,10 @@ const EMPTY: u64 = 3;
 #[derive(Clone, Debug)]
 struct Publishing {
     slot: Arc<tokio::sync::watch::Sender<Option<EthBuiltPayload>>>,
+    /// When the worker publishes its fallback, into its attempt.
+    publish_after: Duration,
+    /// The fallback release, from the handoff (`None`: the job deadline).
+    release_after: Option<Duration>,
 }
 
 impl PayloadBuilder for Publishing {
@@ -196,7 +200,7 @@ impl PayloadBuilder for Publishing {
     ) -> Result<BuildOutcome<Self::BuiltPayload>, PayloadBuilderError> {
         // the fallback is finished and published 100 ms into the attempt; speculation and its
         // finalization are then held far past the deadline
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(self.publish_after);
         self.slot.send_replace(Some(payload(FALLBACK)));
         std::thread::sleep(Duration::from_secs(2));
         Ok(BuildOutcome::Better { payload: payload(SPECULATIVE), cached_reads: args.cached_reads })
@@ -206,7 +210,9 @@ impl PayloadBuilder for Publishing {
         &self,
         args: BuildArguments<Self::Attributes, Self::BuiltPayload>,
     ) -> MissingPayloadBehaviour<Self::BuiltPayload> {
-        let release = args.config.deadline.expect("the generator fixes the job deadline");
+        let deadline = args.config.deadline.expect("the generator fixes the job deadline");
+        let release =
+            self.release_after.map_or(deadline, |after| (Instant::now() + after).min(deadline));
         if let Some(payload) = self.slot.borrow().clone() {
             return MissingPayloadBehaviour::Fallback { payload, release };
         }
@@ -247,7 +253,11 @@ async fn a_fallback_published_after_the_handoff_wins_at_the_deadline() {
         provider,
         Runtime::test(),
         config,
-        Publishing { slot: slot.clone() },
+        Publishing {
+            slot: slot.clone(),
+            publish_after: Duration::from_millis(100),
+            release_after: None,
+        },
     );
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let attributes = PayloadAttributes { timestamp: now, ..Default::default() };
@@ -266,4 +276,45 @@ async fn a_fallback_published_after_the_handoff_wins_at_the_deadline() {
     assert_eq!(p.block().header().number, FALLBACK, "the published fallback, not the empty build");
     assert!(elapsed >= Duration::from_millis(350), "at the deadline: {elapsed:?}");
     assert!(elapsed < Duration::from_millis(1500), "while both builds are still held: {elapsed:?}");
+}
+
+/// The fallback release (100 ms) comes before the deadline (800 ms), and the worker publishes
+/// between them (at about 300 ms), while the separate empty build and the speculative
+/// finalization are both held for 2 s: the publication wakes the resolver, which returns it then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_publication_after_the_release_wakes_the_resolver() {
+    let provider = MockEthProvider::default();
+    let parent = B256::repeat_byte(0x33);
+    provider.add_header(parent, Header::default());
+    let config = BasicPayloadJobGeneratorConfig::default()
+        .deadline(Duration::from_millis(800))
+        .interval(Duration::from_secs(60))
+        .max_payload_tasks(1);
+    let slot = Arc::new(tokio::sync::watch::Sender::new(None));
+    let generator = BasicPayloadJobGenerator::with_builder(
+        provider,
+        Runtime::test(),
+        config,
+        Publishing {
+            slot: slot.clone(),
+            publish_after: Duration::from_millis(300),
+            release_after: Some(Duration::from_millis(100)),
+        },
+    );
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let attributes = PayloadAttributes { timestamp: now, ..Default::default() };
+    let mut job = generator
+        .new_payload_job(
+            BuildNewPayload { attributes, parent_hash: parent, resources: Default::default() },
+            PayloadId::new([10; 8]),
+        )
+        .unwrap();
+    let started = Instant::now();
+    let (fut, _) = job.resolve_kind(PayloadKind::Earliest);
+    assert!(slot.borrow().is_none());
+    let p = fut.await.unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(p.block().header().number, FALLBACK);
+    assert!(elapsed >= Duration::from_millis(250), "after the publication: {elapsed:?}");
+    assert!(elapsed < Duration::from_millis(700), "woken by it, before the deadline: {elapsed:?}");
 }
