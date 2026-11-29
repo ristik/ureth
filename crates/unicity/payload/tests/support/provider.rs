@@ -110,6 +110,12 @@ impl FixtureProvider {
         }
     }
 
+    /// Adds a funded externally owned account.
+    #[allow(dead_code)]
+    pub(crate) fn fund(&mut self, address: Address, balance: U256) {
+        self.accounts.insert(address, AccountInfo { balance, ..Default::default() });
+    }
+
     /// Overwrites one storage word, for tests that start from corrupt imported state.
     #[allow(dead_code)]
     pub(crate) fn set_storage(&mut self, address: Address, key: U256, value: U256) {

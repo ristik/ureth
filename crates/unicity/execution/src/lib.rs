@@ -27,6 +27,7 @@ mod b1_profile;
 mod b1_tests;
 pub mod block;
 pub mod block_executor;
+pub mod bridge_receipts;
 pub mod evm_factory;
 pub mod hook;
 pub mod node_evm;

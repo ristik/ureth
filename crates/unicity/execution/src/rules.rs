@@ -62,6 +62,10 @@ pub const VR_NAMESPACE: B256 =
     b256!("2015195c564edf8b5942ad7bb1fe48e96d190815eb762db2ddff1d85ce73f900");
 /// Slot offset of the packed `status` word (holds `activationCount`).
 const STATUS_OFFSET: u64 = 6;
+/// Slot offset of the packed `counters` word (holds `nextChangeId`).
+const COUNTERS_OFFSET: u64 = 10;
+/// Slot offset of the `changes` mapping.
+const CHANGES_OFFSET: u64 = 33;
 /// Slot offset of the `activations` mapping.
 const ACTIVATIONS_OFFSET: u64 = 35;
 
@@ -132,6 +136,12 @@ pub fn builtin_rules() -> Vec<KnownRule> {
         name: NOOP_TEST_RULE_NAME,
         id: noop_test_rule_id(),
         // changes nothing in execution
+        spec: GENESIS_SPEC,
+    });
+    // the bridge-receipt limit (bft-core#1355): no spec change, enforced by the block executor
+    rules.push(KnownRule {
+        name: crate::bridge_receipts::BRIDGE_RECEIPT_RULE_NAME,
+        id: crate::bridge_receipts::bridge_receipt_rule_id(),
         spec: GENESIS_SPEC,
     });
     #[cfg(feature = "test-prague-rule")]
@@ -299,6 +309,47 @@ fn read_count<DB: Database>(db: &mut DB, vr: Address) -> Result<u32, RuleError> 
         return Err(RuleError::Schedule("activationCount exceeds MAX_ACTIVATIONS"));
     }
     Ok(count)
+}
+
+/// Reads `nextChangeId` from the registry's `counters` word (`u64 @0`).
+pub fn read_next_change_id<DB: Database>(db: &mut DB, vr: Address) -> Result<u64, RuleError> {
+    let word = load(db, vr, vr_slot(COUNTERS_OFFSET))?;
+    Ok(u64::from_be_bytes(word[24..32].try_into().expect("eight bytes")))
+}
+
+/// Whether the four words of `changes[id]` are all zero (the unknown change).
+pub fn change_record_is_empty<DB: Database>(
+    db: &mut DB,
+    vr: Address,
+    id: u64,
+) -> Result<bool, RuleError> {
+    let mut preimage = [0u8; 64];
+    preimage[24..32].copy_from_slice(&id.to_be_bytes());
+    preimage[32..].copy_from_slice(&vr_slot(CHANGES_OFFSET).to_be_bytes::<32>());
+    let base = U256::from_be_bytes(keccak256(preimage).0);
+    for j in 0..4u64 {
+        if load(db, vr, base + U256::from(j))? != [0u8; 32] {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The slot of the `counters` word and its value for `nextChangeId = next` (test support).
+#[cfg(any(test, feature = "test-utils"))]
+pub fn next_change_id_storage(next: u64) -> (U256, U256) {
+    let mut word = [0u8; 32];
+    word[24..].copy_from_slice(&next.to_be_bytes());
+    (vr_slot(COUNTERS_OFFSET), U256::from_be_bytes(word))
+}
+
+/// The first slot of `changes[id]` (test support).
+#[cfg(any(test, feature = "test-utils"))]
+pub fn change_record_slot(id: u64) -> U256 {
+    let mut preimage = [0u8; 64];
+    preimage[24..32].copy_from_slice(&id.to_be_bytes());
+    preimage[32..].copy_from_slice(&vr_slot(CHANGES_OFFSET).to_be_bytes::<32>());
+    U256::from_be_bytes(keccak256(preimage).0)
 }
 
 fn entry_base(index: u32) -> U256 {

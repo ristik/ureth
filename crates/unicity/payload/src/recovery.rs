@@ -590,6 +590,7 @@ mod tests {
                 fee_collector: Address::ZERO,
                 pins: PINS,
                 b1: B1Context {
+                    bridge_receipts: None,
                     network: 1,
                     root_genesis_id: B256::repeat_byte(1),
                     execution_chain_id: 1337,

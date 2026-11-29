@@ -257,6 +257,7 @@ mod tests {
             fee_collector: Address::repeat_byte(1),
             pins: PairPins { network_id: 1, root_genesis_id: B256::ZERO },
             b1: B1Context {
+                bridge_receipts: None,
                 network: 1,
                 root_genesis_id: B256::ZERO,
                 execution_chain_id: 1,

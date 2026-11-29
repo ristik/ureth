@@ -612,6 +612,11 @@ impl UnicityEvmConfig {
         &self.bound.input
     }
 
+    /// The ordinary gas capacity of this job's block profile.
+    pub fn ordinary_capacity(&self) -> Option<u64> {
+        self.bound.profile.ordinary_capacity().ok()
+    }
+
     /// Returns the exact committed update bytes this immutable job executes.
     pub fn b1_update(&self) -> &[u8] {
         &self.bound.b1.update
@@ -688,6 +693,9 @@ pub struct UnicityBlockExecutor<'a, E, Spec, R: ReceiptBuilder> {
     /// Shared slot where `finish` records the gross system gas it charged.
     system_gas: Arc<Mutex<Option<u64>>>,
     prefix: PrefixState,
+    /// The bridge-receipt rule of this block, resolved once from the authenticated parent in
+    /// `apply_pre_execution_changes`; `None` when it does not apply.
+    bridge: Option<crate::bridge_receipts::BridgeReceiptRule>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -715,7 +723,13 @@ impl<'a, E, Spec, R: ReceiptBuilder> UnicityBlockExecutor<'a, E, Spec, R> {
         inner: EthBlockExecutor<'a, E, Spec, R>,
         bound: Option<Arc<BoundExecutionInput>>,
     ) -> Self {
-        Self { inner, bound, system_gas: Arc::new(Mutex::new(None)), prefix: PrefixState::Pending }
+        Self {
+            inner,
+            bound,
+            system_gas: Arc::new(Mutex::new(None)),
+            prefix: PrefixState::Pending,
+            bridge: None,
+        }
     }
 
     /// Returns the bound input, or the named failure when the node did not resolve one.
@@ -761,6 +775,7 @@ where
             bound: Some(self.bound.clone()),
             system_gas: self.system_gas.clone(),
             prefix: PrefixState::Pending,
+            bridge: None,
         }
     }
 }
@@ -792,8 +807,17 @@ where
         let bound = self.bound()?.clone();
         // The first site that holds the parent state: the schedule resolves before any system
         // call, so an unknown active rule refuses the block on build, import and replay alike.
-        let (spec, _active) =
+        let (spec, active) =
             bound.resolve_parent(self.inner.evm.db_mut()).map_err(BlockExecutionError::other)?;
+        // The bridge-receipt rule follows the active set, never the interpreter spec. With the
+        // generation's pins every parent must hold the latched genesis entry and the pinned
+        // table; an active rule without pins, or pins without the rule, fails closed.
+        self.bridge = crate::bridge_receipts::resolve_for_block(
+            self.inner.evm.db_mut(),
+            &active,
+            bound.b1.context.bridge_receipts,
+        )
+        .map_err(BlockExecutionError::other)?;
         // The resolved spec must be the one this block's EVM, and so every ordinary transaction,
         // runs under (bft-core#1230). `evm_env` holds no state, so it builds the environment from
         // the job's spec, resolved where the job was bound (`with_parent_spec`). Both come from
@@ -894,9 +918,38 @@ where
             }
             .into());
         }
+        let refusal_hash = self.bridge.is_some().then(|| keccak256(recovered.tx().encoded_2718()));
+        let tx_type = alloy_consensus::Typed2718::ty(recovered.tx());
         let result = self.inner.execute_transaction_without_commit((env, recovered))?;
-        if result.result().result.gas().tx_gas_used() > available {
+        let tx_gas_used = result.result().result.gas().tx_gas_used();
+        if tx_gas_used > available {
             return Err(BlockExecutionError::msg("ordinary gas capacity exceeded"));
+        }
+        if let (Some(rule), Some(hash)) = (&self.bridge, refusal_hash) {
+            // Only a successful result keeps logs; a revert or halt is ordinary failure handling.
+            if let revm::context::result::ExecutionResult::Success { logs, .. } =
+                &result.result().result
+            {
+                // the receipt carries the post-refund cumulative ordinary gas the commit writes
+                let cumulative = self
+                    .inner
+                    .cumulative_tx_gas_used
+                    .checked_add(tx_gas_used)
+                    .ok_or_else(|| BlockExecutionError::msg("cumulative gas overflow"))?;
+                let index = self.inner.receipts.len() as u64;
+                if let Err(violation) = rule.check(tx_type, index, cumulative, logs) {
+                    metrics::counter!("unicity_bridge_receipt_refusals_total").increment(1);
+                    return Err(BlockValidationError::InvalidTx {
+                        hash,
+                        error: Box::new(crate::bridge_receipts::BridgeReceiptLimitExceeded {
+                            violation,
+                            index,
+                            cumulative_gas_used: cumulative,
+                        }),
+                    }
+                    .into());
+                }
+            }
         }
         Ok(result)
     }

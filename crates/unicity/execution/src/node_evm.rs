@@ -448,6 +448,16 @@ impl ConfigureEvm for UnicityNodeEvmConfig {
         Ok(self.rpc_env_with_spec(header, attributes, spec)?)
     }
 
+    fn rpc_check_success<DB: alloy_evm::Database>(
+        &self,
+        db: &mut DB,
+        block_gas_limit: u64,
+        tx_type: u8,
+        logs: &[alloy_primitives::Log],
+    ) -> Result<Option<reth_evm::RpcResultRefusal>, Box<dyn Error + Send + Sync>> {
+        crate::bridge_receipts::rpc_projection(db, block_gas_limit, tx_type, logs)
+    }
+
     fn tx_pool_prague(
         &self,
         provider: &impl StateProviderFactory,

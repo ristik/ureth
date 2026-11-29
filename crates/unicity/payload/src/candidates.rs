@@ -1,0 +1,285 @@
+//! The local payload-builder policy for the bridge-receipt limit (bft-core#1355).
+//!
+//! A candidate refused by the receipt limit has already executed. Without a bound, a stream of
+//! such candidates could keep a builder busy and starve independent senders. The policy here is
+//! local to the builder; validators evaluate the actual block without it:
+//!
+//! - **Skipped-work budget.** Every attempt of one payload job draws on one finite budget. Before
+//!   execution a candidate reserves its declared gas limit. A commit or a refusal before execution
+//!   releases the reservation; a candidate that executed and was skipped keeps the charge.
+//!   Candidates that exceed the remaining budget are not launched, and an exhausted budget stops
+//!   selection. The budget admits at least one probe at the job's full ordinary capacity.
+//! - **Selection cutoff.** Each job has a monotonic cutoff before its deadline; at the cutoff
+//!   selection stops and the valid prefix is finished. The payload job keeps its best finished
+//!   payload (an empty one with the system prefix at least), which is what a late resolve gets.
+//! - **Sender rotation.** The first affordable probe of every attempt goes to the sender at the
+//!   head of a rotating queue kept across attempts and jobs; new senders join behind waiting ones,
+//!   and nonce order within a sender is kept.
+//! - **Refusal memory.** A receipt-limit refusal is remembered, in bounded memory, under the
+//!   transaction hash, the bound environment (parent and commitment) and the ordered committed
+//!   prefix. The same candidate on the same prefix is not executed again; a different parent,
+//!   prefix or replacement transaction is. A refusal never removes a transaction from the pool.
+
+use alloy_primitives::{keccak256, Address, B256};
+use alloy_rpc_types_engine::PayloadId;
+use reth_ethereum_payload_builder::{CandidateOutcome, CandidatePolicy};
+use reth_transaction_pool::{
+    error::InvalidPoolTransactionError, BestTransactions, PoolTransaction, ValidPoolTransaction,
+};
+use reth_unicity_execution::bridge_receipts::BridgeReceiptLimitExceeded;
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{Arc, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+
+/// Jobs whose budgets are kept.
+pub const MAX_TRACKED_JOBS: usize = 64;
+/// Remembered receipt-limit refusals.
+pub const MAX_REMEMBERED_REFUSALS: usize = 4096;
+/// Senders in the rotation queue.
+pub const MAX_ROTATION_SENDERS: usize = 4096;
+/// Candidates scanned ahead to find the rotating sender's first probe.
+pub const ROTATION_SCAN: usize = 256;
+/// The job budget in multiples of its ordinary capacity.
+pub const BUDGET_CAPACITY_MULTIPLE: u64 = 2;
+
+/// The builder's shared candidate book: budgets per job, refusal memory and the rotation queue.
+#[derive(Clone, Debug, Default)]
+pub struct CandidateBook {
+    inner: Arc<Mutex<Book>>,
+}
+
+#[derive(Debug, Default)]
+struct Book {
+    jobs: HashMap<PayloadId, JobBudget>,
+    refusals: VecDeque<RefusalKey>,
+    refused: HashSet<RefusalKey>,
+    rotation: VecDeque<Address>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct JobBudget {
+    remaining: u64,
+    started: Instant,
+    cutoff: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct RefusalKey {
+    tx: B256,
+    env: B256,
+    prefix: B256,
+}
+
+impl CandidateBook {
+    fn lock(&self) -> MutexGuard<'_, Book> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The policy of one attempt of job `job`, bound to environment `env` (parent hash and
+    /// commitment). The job's budget and cutoff are created by its first attempt.
+    pub fn attempt(
+        &self,
+        job: PayloadId,
+        env: B256,
+        ordinary_capacity: u64,
+        cutoff: Duration,
+    ) -> JobPolicy {
+        let mut book = self.lock();
+        if !book.jobs.contains_key(&job) && book.jobs.len() >= MAX_TRACKED_JOBS {
+            if let Some(oldest) = book.jobs.iter().min_by_key(|(_, b)| b.started).map(|(id, _)| *id)
+            {
+                book.jobs.remove(&oldest);
+            }
+        }
+        let now = Instant::now();
+        book.jobs.entry(job).or_insert(JobBudget {
+            remaining: ordinary_capacity.saturating_mul(BUDGET_CAPACITY_MULTIPLE),
+            started: now,
+            cutoff: now + cutoff,
+        });
+        JobPolicy { book: self.clone(), job, env, prefix: Mutex::new(env) }
+    }
+
+    /// The remaining budget of `job`.
+    pub fn remaining(&self, job: PayloadId) -> u64 {
+        self.lock().jobs.get(&job).map(|b| b.remaining).unwrap_or(0)
+    }
+
+    /// The rotation queue, head first (diagnostics and tests).
+    pub fn rotation(&self) -> Vec<Address> {
+        self.lock().rotation.iter().copied().collect()
+    }
+
+    /// Wraps the pool's fee order so the first affordable probe goes to the rotating sender.
+    pub fn rotate<I, T>(&self, inner: I, budget: u64) -> RotatingBest<I>
+    where
+        I: BestTransactions<Item = Arc<ValidPoolTransaction<T>>>,
+        T: PoolTransaction,
+    {
+        let mut inner = inner;
+        let mut ahead: VecDeque<Arc<ValidPoolTransaction<T>>> = VecDeque::new();
+        while ahead.len() < ROTATION_SCAN {
+            match inner.next() {
+                Some(tx) => ahead.push_back(tx),
+                None => break,
+            }
+        }
+        let complete = ahead.len() < ROTATION_SCAN;
+        let mut book = self.lock();
+        let mut seen: Vec<Address> = Vec::new();
+        for tx in &ahead {
+            if !seen.contains(&tx.sender()) {
+                seen.push(tx.sender());
+            }
+        }
+        if complete {
+            // senders no longer eligible leave the queue
+            book.rotation.retain(|s| seen.contains(s));
+        }
+        for sender in &seen {
+            if !book.rotation.contains(sender) && book.rotation.len() < MAX_ROTATION_SENDERS {
+                book.rotation.push_back(*sender);
+            }
+        }
+        // the first queued sender whose first ready candidate is affordable gets the probe
+        let mut first = None;
+        for position in 0..book.rotation.len() {
+            let sender = book.rotation[position];
+            if let Some(i) = ahead.iter().position(|tx| tx.sender() == sender) {
+                if ahead[i].gas_limit() <= budget {
+                    first = ahead.remove(i);
+                    book.rotation.remove(position);
+                    book.rotation.push_back(sender);
+                    break;
+                }
+            }
+        }
+        RotatingBest { inner, first, ahead }
+    }
+}
+
+/// The policy of one payload attempt.
+#[derive(Debug)]
+pub struct JobPolicy {
+    book: CandidateBook,
+    job: PayloadId,
+    env: B256,
+    /// `keccak(prefix ‖ tx)` over the committed candidates, starting at the environment.
+    prefix: Mutex<B256>,
+}
+
+impl JobPolicy {
+    fn prefix(&self) -> B256 {
+        *self.prefix.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn with_budget<R>(&self, f: impl FnOnce(&mut JobBudget) -> R) -> Option<R> {
+        self.book.lock().jobs.get_mut(&self.job).map(f)
+    }
+}
+
+impl CandidatePolicy for JobPolicy {
+    fn should_stop(&self) -> bool {
+        self.with_budget(|b| b.remaining == 0 || Instant::now() >= b.cutoff).unwrap_or(true)
+    }
+
+    fn admit(&self, tx_hash: B256, _sender: Address, gas_limit: u64) -> Result<(), u64> {
+        let key = RefusalKey { tx: tx_hash, env: self.env, prefix: self.prefix() };
+        let mut book = self.book.lock();
+        let remembered = book.refused.contains(&key);
+        let Some(budget) = book.jobs.get_mut(&self.job) else { return Err(0) };
+        if remembered {
+            metrics::counter!("unicity_builder_receipt_limit_remembered_total").increment(1);
+            return Err(budget.remaining);
+        }
+        if gas_limit > budget.remaining {
+            return Err(budget.remaining);
+        }
+        budget.remaining -= gas_limit;
+        Ok(())
+    }
+
+    fn settle(&self, tx_hash: B256, gas_limit: u64, outcome: CandidateOutcome<'_>) {
+        let executed_and_skipped = match outcome {
+            CandidateOutcome::Committed => {
+                let mut prefix = self.prefix.lock().unwrap_or_else(|p| p.into_inner());
+                let mut preimage = [0u8; 64];
+                preimage[..32].copy_from_slice(prefix.as_slice());
+                preimage[32..].copy_from_slice(tx_hash.as_slice());
+                *prefix = keccak256(preimage);
+                false
+            }
+            CandidateOutcome::RefusedBeforeExecution => false,
+            CandidateOutcome::Refused(error) => {
+                BridgeReceiptLimitExceeded::from_invalid_tx(error).is_some()
+            }
+        };
+        if !executed_and_skipped {
+            self.with_budget(|b| b.remaining = b.remaining.saturating_add(gas_limit));
+            return;
+        }
+        metrics::counter!("unicity_builder_receipt_limit_skips_total").increment(1);
+        metrics::counter!("unicity_builder_skipped_work_gas_total").increment(gas_limit);
+        let key = RefusalKey { tx: tx_hash, env: self.env, prefix: self.prefix() };
+        let mut book = self.book.lock();
+        if book.refused.insert(key) {
+            book.refusals.push_back(key);
+            if book.refusals.len() > MAX_REMEMBERED_REFUSALS {
+                if let Some(old) = book.refusals.pop_front() {
+                    book.refused.remove(&old);
+                }
+            }
+        }
+    }
+}
+
+/// The pool's fee order with one rotating probe first.
+#[derive(Debug)]
+pub struct RotatingBest<I: Iterator> {
+    inner: I,
+    first: Option<I::Item>,
+    ahead: VecDeque<I::Item>,
+}
+
+impl<I, T> Iterator for RotatingBest<I>
+where
+    I: BestTransactions<Item = Arc<ValidPoolTransaction<T>>>,
+    T: PoolTransaction,
+{
+    type Item = Arc<ValidPoolTransaction<T>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.first.take().or_else(|| self.ahead.pop_front()).or_else(|| self.inner.next())
+    }
+}
+
+impl<I, T> BestTransactions for RotatingBest<I>
+where
+    I: BestTransactions<Item = Arc<ValidPoolTransaction<T>>>,
+    T: PoolTransaction,
+{
+    fn mark_invalid(&mut self, transaction: &Self::Item, kind: InvalidPoolTransactionError) {
+        // the sender's later nonces already pulled ahead go with it
+        let (sender, nonce) = (transaction.sender(), transaction.nonce());
+        self.ahead.retain(|tx| tx.sender() != sender || tx.nonce() <= nonce);
+        self.inner.mark_invalid(transaction, kind);
+    }
+
+    fn no_updates(&mut self) {
+        self.inner.no_updates();
+    }
+
+    fn set_skip_blobs(&mut self, skip_blobs: bool) {
+        self.inner.set_skip_blobs(skip_blobs);
+    }
+}
+
+/// The environment key of a job: its parent and its root-input commitment.
+pub fn environment_key(parent: B256, commitment: B256) -> B256 {
+    let mut preimage = [0u8; 64];
+    preimage[..32].copy_from_slice(parent.as_slice());
+    preimage[32..].copy_from_slice(commitment.as_slice());
+    keccak256(preimage)
+}

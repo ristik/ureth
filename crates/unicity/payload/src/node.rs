@@ -566,7 +566,9 @@ where
             self.registry,
             base_config,
         )
-        .with_parent_accounting(self.parent_accounting))
+        .with_parent_accounting(self.parent_accounting)
+        // selection stops well before the job deadline, leaving time to finish the prefix
+        .with_selection_cutoff(crate::DEFAULT_SELECTION_CUTOFF.min(conf.deadline() * 3 / 4)))
     }
 }
 
@@ -740,6 +742,7 @@ mod tests {
                 fee_collector: Address::ZERO,
                 pins: PairPins { network_id: 1, root_genesis_id: B256::repeat_byte(1) },
                 b1: B1Context {
+                    bridge_receipts: None,
                     network: 1,
                     root_genesis_id: B256::repeat_byte(1),
                     execution_chain_id: 1337,

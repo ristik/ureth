@@ -33,6 +33,7 @@
 //! `sealBuildInput` supplies none; bft-core holds the authenticated certificate and must populate
 //! them before dissemination. See the crate README.
 
+pub mod candidates;
 pub mod consensus;
 pub mod engine;
 mod fees;
@@ -409,7 +410,14 @@ pub struct UnicityExecutionPayloadBuilder<Pool, Client, Resolver> {
     resolver: Resolver,
     base_config: EthereumBuilderConfig,
     parent_accounting: UnicityParentAccountings,
+    /// Local candidate budgets, refusal memory and sender rotation (bft-core#1355).
+    candidates: candidates::CandidateBook,
+    /// How long after a job's first attempt its candidate selection stops.
+    selection_cutoff: std::time::Duration,
 }
+
+/// Default selection cutoff of a payload job, measured from its first attempt.
+pub const DEFAULT_SELECTION_CUTOFF: std::time::Duration = std::time::Duration::from_millis(1500);
 
 impl<Pool, Client, Resolver> UnicityExecutionPayloadBuilder<Pool, Client, Resolver> {
     /// Creates an execution-aware payload builder. No stock EVM fallback is retained.
@@ -419,7 +427,27 @@ impl<Pool, Client, Resolver> UnicityExecutionPayloadBuilder<Pool, Client, Resolv
         resolver: Resolver,
         base_config: EthereumBuilderConfig,
     ) -> Self {
-        Self { client, pool, resolver, base_config, parent_accounting: Default::default() }
+        Self {
+            client,
+            pool,
+            resolver,
+            base_config,
+            parent_accounting: Default::default(),
+            candidates: Default::default(),
+            selection_cutoff: DEFAULT_SELECTION_CUTOFF,
+        }
+    }
+
+    /// Sets the time after a job's first attempt at which its candidate selection stops, leaving
+    /// the rest of the job's deadline to finish and publish the valid prefix.
+    pub const fn with_selection_cutoff(mut self, cutoff: std::time::Duration) -> Self {
+        self.selection_cutoff = cutoff;
+        self
+    }
+
+    /// The shared candidate book (diagnostics and tests).
+    pub const fn candidates(&self) -> &candidates::CandidateBook {
+        &self.candidates
     }
 
     /// Shares the store where completed builds publish their parent-accounting tokens.
@@ -531,11 +559,22 @@ where
                 .map_err(PayloadBuilderError::other)?;
         }
         let builder = self.for_resolved_job(&args.config, evm_config.clone());
+        let job = args.config.payload_id();
+        let env = candidates::environment_key(
+            args.config.parent_header.hash(),
+            args.config.attributes.commitment,
+        );
         let (_, args) = split_args(args);
         let outcome = if acknowledgement {
             builder.try_build_without_transactions(args)?
         } else {
-            builder.try_build(args)?
+            let capacity = evm_config.ordinary_capacity().unwrap_or_default();
+            let policy = self.candidates.attempt(job, env, capacity, self.selection_cutoff);
+            let budget = self.candidates.remaining(job);
+            let book = self.candidates.clone();
+            builder.try_build_with_policy(args, &policy, move |pool, attributes| {
+                Box::new(book.rotate(pool.best_transactions_with_attributes(attributes), budget))
+            })?
         };
         if let BuildOutcome::Better { payload, .. } | BuildOutcome::Freeze(payload) = &outcome {
             self.remember_parent(&evm_config, payload)?;

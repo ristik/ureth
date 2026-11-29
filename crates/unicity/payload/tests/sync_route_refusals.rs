@@ -53,6 +53,7 @@ async fn launch_unicity_network() -> eyre::Result<GossipNet> {
                 fee_collector: Address::ZERO,
                 pins: PairPins { network_id: 3, root_genesis_id: B256::repeat_byte(0x5a) },
                 b1: B1Context {
+                    bridge_receipts: None,
                     network: 3,
                     root_genesis_id: B256::repeat_byte(0x5a),
                     execution_chain_id: 1337,

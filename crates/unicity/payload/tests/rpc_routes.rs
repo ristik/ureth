@@ -131,6 +131,7 @@ async fn rpc_routes_run_the_same_precompiles_over_the_same_registry_state() -> e
                     root_genesis_id: w.root_genesis_id,
                 },
                 b1: reth_unicity_execution::update::B1Context {
+                    bridge_receipts: None,
                     network: vector["preState"]["network"].as_u64().unwrap() as u16,
                     genesis_commitment: B256::from_slice(&hex(vector["preState"]
                         ["pinnedGenesisCommitment"]

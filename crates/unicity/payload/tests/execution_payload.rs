@@ -5740,3 +5740,259 @@ async fn scheduled_spec_reaches_pool_and_rpc_across_the_acknowledgement() -> eyr
     assert_eq!(gas, cancun_estimate);
     Ok(())
 }
+
+// ---- bft-core#1355: the builder's local budget, cutoff and rotation under the receipt limit ----
+
+mod bridge_receipt_builder {
+    use super::*;
+    use reth_unicity_execution::{
+        bridge_receipts::{
+            bridge_receipt_rule_id, BridgeReceiptPins, EmitterRole, EmitterTable,
+            BRIDGE_EMITTER_TABLE, BRIDGE_EMITTER_TABLE_CODE, PAID,
+        },
+        rules::{next_change_id_storage, schedule_storage, EntryState, ScheduleEntry},
+        VALIDATOR_REGISTRY,
+    };
+    use reth_unicity_payload::candidates::BUDGET_CAPACITY_MULTIPLE;
+    use std::time::Duration;
+
+    const VAULT: Address = Address::new([0xa1; 20]);
+
+    fn emitter_code() -> alloy_primitives::Bytes {
+        let mut c = vec![0x36, 0x60, 0x00, 0x60, 0x00, 0x37, 0x7f];
+        c.extend_from_slice(PAID.as_slice());
+        c.extend([0x36, 0x60, 0x00, 0xa1, 0x00]);
+        c.into()
+    }
+
+    fn sign(key: u8, transaction: Transaction) -> TransactionSigned {
+        let signature =
+            sign_message(B256::with_last_byte(key), transaction.signature_hash()).unwrap();
+        TransactionSigned::new_unhashed(transaction, signature)
+    }
+
+    fn address_of(key: u8) -> Address {
+        sign(key, Transaction::Legacy(TxLegacy::default())).try_into_recovered().unwrap().signer()
+    }
+
+    fn tx(
+        key: u8,
+        gas_price: u128,
+        to: Address,
+        input: Vec<u8>,
+        gas_limit: u64,
+    ) -> TransactionSigned {
+        sign(
+            key,
+            Transaction::Legacy(TxLegacy {
+                chain_id: Some(1337),
+                nonce: 0,
+                gas_price,
+                gas_limit,
+                to: TxKind::Call(to),
+                value: U256::ZERO,
+                input: input.into(),
+            }),
+        )
+    }
+
+    struct World {
+        builder: UnicityExecutionPayloadBuilder<TestPool, Client, FixedPayloadJobResolver>,
+        config: PayloadConfig<UnicityPayloadAttributes>,
+        evm: UnicityEvmConfig,
+        state: FixtureProvider,
+        price: u128,
+    }
+
+    async fn world(senders: &[u8], cutoff: Duration) -> (World, TestPool) {
+        let genesis: Genesis = serde_json::from_str(include_str!(
+            "../../execution/testdata/signed-beacon-genesis.json"
+        ))
+        .unwrap();
+        let chain_spec = Arc::new(ChainSpec::from_genesis(genesis));
+        let parent =
+            Arc::new(SealedHeader::new(chain_spec.genesis_header().clone(), genesis_hash()));
+        let table = EmitterTable::new(vec![(VAULT, EmitterRole::NativeVault)]).unwrap();
+        let entry = ScheduleEntry {
+            rule_id: bridge_receipt_rule_id(),
+            release_digest: B256::repeat_byte(0x55),
+            root_epoch: 1,
+            not_before_uc_time: 0,
+            state: EntryState::Latched,
+            change_id: 1,
+        };
+        let mut slots = schedule_storage(&[entry]);
+        slots.push(next_change_id_storage(2));
+        let mut state = FixtureProvider::signed_genesis();
+        state.set_block_hash(0, genesis_hash());
+        state.insert_contract(VALIDATOR_REGISTRY, vec![0x00].into(), &slots);
+        state.insert_contract(
+            BRIDGE_EMITTER_TABLE,
+            BRIDGE_EMITTER_TABLE_CODE.to_vec().into(),
+            &table.storage(),
+        );
+        state.insert_contract(VAULT, emitter_code(), &[]);
+        for key in senders {
+            state.fund(address_of(*key), U256::from(10u128.pow(21)));
+        }
+        let client = Client {
+            chain_spec: chain_spec.clone(),
+            parent_hash: genesis_hash(),
+            state: state.clone(),
+            extra_headers: Vec::new(),
+            finalized: 0,
+            best_number: 0,
+            persisted_number: 0,
+            fail_finalized: false,
+        };
+        let root = Arc::new(input(1, 1, genesis_hash()));
+        let attrs = attributes(&root, parent.timestamp);
+        let base = EthereumBuilderConfig::new()
+            .with_gas_limit(profile().max_gas)
+            .with_await_payload_on_missing(false);
+        let mut job = b1::job(&root);
+        job.context.bridge_receipts = Some(BridgeReceiptPins {
+            release_digest: entry.release_digest,
+            not_before_uc_time: 0,
+            table_digest: table.digest(),
+        });
+        let bound = Arc::new(
+            BoundExecutionInput::from_validated_genesis(
+                root.clone(),
+                job,
+                profile(),
+                &parent,
+                genesis_hash(),
+                FEE_COLLECTOR,
+            )
+            .unwrap()
+            .with_parent_spec(&mut StateProviderDatabase::new(state.clone())),
+        );
+        let evm = UnicityEvmConfig::new(
+            unicity_eth_config(chain_spec.clone(), &reth_unicity_execution::testing::b1_context()),
+            bound,
+        );
+        let job =
+            ResolvedPayloadJob::new(parent.clone(), attrs.clone(), evm.clone(), &base).unwrap();
+        let resolver = FixedPayloadJobResolver::new(vec![job]).unwrap();
+        let pool = test_pool();
+        let builder = UnicityExecutionPayloadBuilder::new(client, pool.clone(), resolver, base)
+            .with_selection_cutoff(cutoff);
+        let config =
+            PayloadConfig::new(parent.clone(), attrs.clone(), attrs.payload_id(&genesis_hash()));
+        let price = u128::from(parent.base_fee_per_gas.unwrap()) + 100;
+        (World { builder, config, evm, state, price }, pool)
+    }
+
+    fn attempt(w: &World) -> EthBuiltPayload {
+        let args = BuildArguments::new(
+            Default::default(),
+            None,
+            None,
+            w.config.clone(),
+            Default::default(),
+            None,
+        );
+        match w.builder.try_build(args).unwrap() {
+            BuildOutcome::Better { payload, .. } | BuildOutcome::Freeze(payload) => payload,
+            BuildOutcome::Aborted { .. } => panic!("aborted"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn senders_of(payload: &EthBuiltPayload) -> Vec<Address> {
+        payload
+            .block()
+            .body()
+            .transactions
+            .iter()
+            .map(|t| t.clone().try_into_recovered().unwrap().signer())
+            .collect()
+    }
+
+    /// High-fee candidates that execute and then exceed the receipt limit are skipped and charged
+    /// to the job; a low-fee independent sender is included in every attempt; same-prefix
+    /// refusals are remembered and not executed again; the payload replays.
+    #[tokio::test]
+    async fn oversized_candidates_are_skipped_within_the_job_budget() {
+        let heavy = [5u8, 6, 7];
+        let honest = 8u8;
+        let (w, pool) = world(&[5, 6, 7, 8], Duration::from_secs(60)).await;
+        let probe_gas = 300_000;
+        for key in heavy {
+            add(&pool, tx(key, w.price + 1_000, VAULT, vec![1; 6_000], probe_gas)).await;
+        }
+        add(&pool, tx(honest, w.price, Address::repeat_byte(0x42), vec![], 21_000)).await;
+        let job = w.config.payload_id();
+        let capacity = profile().ordinary_capacity().unwrap();
+
+        let first = attempt(&w);
+        assert_eq!(senders_of(&first), vec![address_of(honest)]);
+        let charged = BUDGET_CAPACITY_MULTIPLE * capacity - w.builder.candidates().remaining(job);
+        assert_eq!(charged, 3 * probe_gas, "each executed-and-skipped probe keeps its charge");
+
+        // the same job again: the refusals are remembered for this prefix, so nothing new is
+        // charged and the honest sender is still included
+        let second = attempt(&w);
+        assert_eq!(senders_of(&second), vec![address_of(honest)]);
+        assert_eq!(
+            BUDGET_CAPACITY_MULTIPLE * capacity - w.builder.candidates().remaining(job),
+            charged
+        );
+
+        // the honest sender is in the rotation queue
+        assert!(w.builder.candidates().rotation().contains(&address_of(honest)));
+
+        // the payload is consensus-valid on its own
+        let recovered = RecoveredBlock::try_new(
+            first.block().clone().into_block(),
+            vec![address_of(honest)],
+            first.block().hash(),
+        )
+        .unwrap();
+        replay_complete(&w.evm, w.state.clone(), &w.state, &recovered).unwrap();
+    }
+
+    /// Candidates whose declared gas exceeds the remaining budget are not launched; the
+    /// independent sender's probe still fits.
+    #[tokio::test]
+    async fn an_exhausted_budget_stops_launching_large_probes() {
+        let capacity = profile().ordinary_capacity().unwrap();
+        let keys: Vec<u8> = (10..20).collect();
+        let (w, pool) = world(&[keys.as_slice(), &[30]].concat(), Duration::from_secs(60)).await;
+        // each probe declares just over a third of the capacity: five fit the budget, the sixth
+        // does not and is not launched, and what remains still admits the honest transfer
+        let probe_gas = capacity / 3 + 1;
+        for key in &keys {
+            add(&pool, tx(*key, w.price + 1_000, VAULT, vec![1; 6_000], probe_gas)).await;
+        }
+        add(&pool, tx(30, w.price, Address::repeat_byte(0x42), vec![], 21_000)).await;
+        let job = w.config.payload_id();
+        let payload = attempt(&w);
+        assert_eq!(senders_of(&payload), vec![address_of(30)]);
+        let charged = BUDGET_CAPACITY_MULTIPLE * capacity - w.builder.candidates().remaining(job);
+        assert!(charged <= BUDGET_CAPACITY_MULTIPLE * capacity);
+        assert_eq!(
+            charged,
+            5 * probe_gas,
+            "five probes ran and were charged, the rest were not launched"
+        );
+    }
+
+    /// At the cutoff selection stops and the valid prefix (here: just the system prefix) is
+    /// finished and replays.
+    #[tokio::test]
+    async fn the_cutoff_finishes_the_valid_prefix() {
+        let (w, pool) = world(&[8], Duration::ZERO).await;
+        add(&pool, tx(8, w.price, Address::repeat_byte(0x42), vec![], 21_000)).await;
+        let payload = attempt(&w);
+        assert!(payload.block().body().transactions.is_empty());
+        let recovered = RecoveredBlock::try_new(
+            payload.block().clone().into_block(),
+            vec![],
+            payload.block().hash(),
+        )
+        .unwrap();
+        replay_complete(&w.evm, w.state.clone(), &w.state, &recovered).unwrap();
+    }
+}

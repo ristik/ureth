@@ -59,6 +59,19 @@ pub use alloy_evm::{
     *,
 };
 
+/// A chain-specific refusal of a successful simulated result, returned by
+/// [`ConfigureEvm::rpc_check_success`] and surfaced by the RPC as a JSON-RPC error with `code`,
+/// `message` and the numeric `data` fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RpcResultRefusal {
+    /// JSON-RPC error code.
+    pub code: i32,
+    /// Error message.
+    pub message: String,
+    /// Named numeric details, serialized as the error's `data` object.
+    pub data: Vec<(&'static str, u64)>,
+}
+
 /// A complete configuration of EVM for Reth.
 ///
 /// This trait encapsulates complete configuration required for transaction execution and block
@@ -240,6 +253,21 @@ pub trait ConfigureEvm: Clone + Debug + Send + Sync + Unpin {
             None => self.evm_env(header),
         }
         .map_err(Into::into)
+    }
+
+    /// Checks a successful simulated result (`eth_call`, `eth_estimateGas`) against a
+    /// chain-specific execution rule that the block executor enforces on the same result, reading
+    /// the rule from `db`, the snapshot the simulation ran on. `Ok(Some(_))` is a named refusal the
+    /// RPC returns in place of the result. `block_gas_limit` bounds the cumulative gas a receipt at
+    /// an unknown block position can carry. The default enforces nothing.
+    fn rpc_check_success<DB: Database>(
+        &self,
+        _db: &mut DB,
+        _block_gas_limit: u64,
+        _tx_type: u8,
+        _logs: &[alloy_primitives::Log],
+    ) -> Result<Option<RpcResultRefusal>, alloc::boxed::Box<dyn Error + Send + Sync>> {
+        Ok(None)
     }
 
     /// Optionally resolves Prague admission from chain state instead of the pool's timestamp

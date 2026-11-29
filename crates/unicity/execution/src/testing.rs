@@ -81,6 +81,7 @@ fn genesis_commitment() -> B256 {
 pub fn b1_context() -> B1Context {
     let w = world();
     B1Context {
+        bridge_receipts: None,
         genesis_commitment: genesis_commitment(),
         network: w.network,
         root_genesis_id: w.root_genesis_id,
