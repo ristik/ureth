@@ -6041,34 +6041,74 @@ mod bridge_receipt_builder {
         assert!(it.next().is_some_and(|tx| tx.gas_limit() == 21_000), "fee order continues");
     }
 
+    /// A sender outside a full rotation window still reaches the probe: the window's membership
+    /// rotates along a cursor over the whole sender set, while every enrolled sender keeps
+    /// transactions in the pool.
+    #[tokio::test]
+    async fn a_sender_beyond_the_rotation_window_reaches_the_probe() {
+        use reth_transaction_pool::TransactionPool;
+        let pool = test_pool();
+        let senders = 40u16;
+        for i in 0..senders {
+            add(&pool, wide_tx(i, 2_000_000_000 - u128::from(i) * 1_000)).await;
+        }
+        let book = reth_unicity_payload::candidates::CandidateBook::with_rotation_bound(16);
+        let mut probed = Vec::new();
+        for _ in 0..senders {
+            let mut it = book.rotate(&pool, pool.best_transactions(), u64::MAX);
+            probed.push(it.next().unwrap().sender());
+            assert!(book.rotation().len() <= 16, "the window stays bounded");
+        }
+        let mut unique = probed.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), usize::from(senders), "every sender was probed within one pass");
+    }
+
     /// A job's budget lives as long as the job: past the tracking bound a retry of a live job
     /// finds its own budget, never a fresh allowance.
     #[test]
     fn a_live_jobs_budget_survives_other_jobs() {
         use reth_unicity_payload::candidates::{CandidateBook, MAX_TRACKED_JOBS};
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
         let book = CandidateBook::default();
         let first = PayloadId::new([1; 8]);
         let long = Duration::from_secs(60);
-        drop(book.attempt(first, B256::ZERO, 1_000, long, long));
+        let later = Instant::now() + long;
+        drop(book.attempt(first, B256::ZERO, 1_000, long, later));
         {
             use reth_ethereum_payload_builder::CandidatePolicy;
-            let policy = book.attempt(first, B256::ZERO, 1_000, long, long);
+            let policy = book.attempt(first, B256::ZERO, 1_000, long, later);
             policy.admit(B256::repeat_byte(1), Address::ZERO, 700).unwrap();
         }
         assert_eq!(book.remaining(first), 1_300);
         for i in 0..(MAX_TRACKED_JOBS as u64 + 10) {
             let mut id = [0u8; 8];
             id.copy_from_slice(&(i + 100).to_be_bytes());
-            drop(book.attempt(PayloadId::new(id), B256::ZERO, 1_000, long, long));
+            drop(book.attempt(PayloadId::new(id), B256::ZERO, 1_000, long, later));
         }
-        drop(book.attempt(first, B256::ZERO, 1_000, long, long));
+        drop(book.attempt(first, B256::ZERO, 1_000, long, later));
         assert_eq!(book.remaining(first), 1_300, "the retry kept its charged budget");
         // an expired job is the one evicted
         let short = PayloadId::new([2; 8]);
-        drop(book.attempt(short, B256::ZERO, 1_000, Duration::ZERO, Duration::ZERO));
-        drop(book.attempt(PayloadId::new([3; 8]), B256::ZERO, 1_000, long, long));
+        drop(book.attempt(short, B256::ZERO, 1_000, Duration::ZERO, Instant::now()));
+        drop(book.attempt(PayloadId::new([3; 8]), B256::ZERO, 1_000, long, later));
         assert_eq!(book.remaining(first), 1_300);
+        // the budget lives to the job's own deadline, not a worker-relative lifetime: a job whose
+        // deadline is far ahead (a future timestamp) keeps its charged budget on every retry
+        let future = PayloadId::new([4; 8]);
+        let far = Instant::now() + Duration::from_secs(3_600);
+        {
+            use reth_ethereum_payload_builder::CandidatePolicy;
+            let policy = book.attempt(future, B256::ZERO, 1_000, long, far);
+            policy.admit(B256::repeat_byte(4), Address::ZERO, 500).unwrap();
+        }
+        drop(book.attempt(future, B256::ZERO, 1_000, long, Instant::now()));
+        assert_eq!(
+            book.remaining(future),
+            1_500,
+            "the retry found the job's budget, not a fresh one"
+        );
     }
 
     /// The first attempt of a job keeps a finished, system-prefix payload before any speculative
@@ -6115,6 +6155,63 @@ mod bridge_receipt_builder {
         )
         .unwrap();
         replay_complete(&w.evm, w.state.clone(), &w.state, &recovered).unwrap();
+    }
+
+    /// The fallback is released no later than the job's actual deadline (fixed by the job
+    /// generator at creation, before the worker ran), however long the selection window: a resolve
+    /// that arrives before any attempt still gets a finished payload by then.
+    #[tokio::test]
+    async fn the_fallback_release_is_clamped_to_the_job_deadline() {
+        let cutoff = Duration::from_secs(5);
+        let (w, _pool) = world(&[8], cutoff).await;
+        let deadline = std::time::Instant::now() + Duration::from_millis(300);
+        let args = || {
+            BuildArguments::new(
+                Default::default(),
+                None,
+                None,
+                w.config.clone().with_deadline(Some(deadline)),
+                Default::default(),
+                None,
+            )
+        };
+        let started = std::time::Instant::now();
+        let early = match w.builder.on_missing_payload(args()) {
+            MissingPayloadBehaviour::RacePayload(job) => job().unwrap(),
+            _ => panic!("no fallback is raced"),
+        };
+        assert!(early.block().body().transactions.is_empty());
+        assert!(std::time::Instant::now() >= deadline - Duration::from_millis(20));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "released at the deadline, not 2 x cutoff"
+        );
+        // after a first attempt (whose clock starts late, at the worker) the kept fallback is
+        // released at the same deadline too
+        let deadline = std::time::Instant::now() + Duration::from_millis(300);
+        let config = w.config.clone().with_deadline(Some(deadline));
+        let first = BuildArguments::new(
+            Default::default(),
+            None,
+            None,
+            config.clone(),
+            Default::default(),
+            None,
+        );
+        let _ = w.builder.try_build(first).unwrap();
+        let started = std::time::Instant::now();
+        match w.builder.on_missing_payload(BuildArguments::new(
+            Default::default(),
+            None,
+            None,
+            config,
+            Default::default(),
+            None,
+        )) {
+            MissingPayloadBehaviour::RacePayload(job) => drop(job().unwrap()),
+            _ => panic!("the kept fallback is not offered"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     /// At the cutoff selection stops and the valid prefix (here: just the system prefix) is

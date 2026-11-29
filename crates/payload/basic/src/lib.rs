@@ -188,6 +188,8 @@ where
             .with_parent_block_info(parent_block_info);
 
         let until = self.job_deadline(config.attributes.timestamp());
+        // the builder sees the job's absolute deadline, fixed here at creation (before any permit)
+        let config = config.with_deadline(Some(until.into_std()));
         let deadline = Box::pin(tokio::time::sleep_until(until));
 
         let mut job = BasicPayloadJob {
@@ -620,6 +622,7 @@ where
             best_payload,
             maybe_better,
             empty_payload: empty_payload.filter(|_| kind != PayloadKind::WaitForPending),
+            deadline: self.config.deadline,
         };
 
         (fut, KeepPayloadJobAlive::No)
@@ -671,6 +674,9 @@ pub struct ResolveBestPayload<Payload> {
     pub maybe_better: Option<PendingPayload<Payload>>,
     /// The empty payload building job in progress, if any.
     pub empty_payload: Option<oneshot::Receiver<Result<Payload, PayloadBuilderError>>>,
+    /// The job's deadline. Once it has passed, a ready fallback (`empty_payload`) is taken before
+    /// an in-flight build that finished late.
+    pub deadline: Option<std::time::Instant>,
 }
 
 impl<Payload> ResolveBestPayload<Payload> {
@@ -687,6 +693,20 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
+
+        // past the deadline a finished fallback wins over an in-flight build that finished late
+        if this.best_payload.is_none() &&
+            this.deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) &&
+            let Some(fut) = Pin::new(&mut this.empty_payload).as_pin_mut() &&
+            let Poll::Ready(res) = fut.poll(cx)
+        {
+            this.empty_payload = None;
+            debug!(target: "payload_builder", "resolving the fallback payload at the deadline");
+            return match res {
+                Ok(res) => Poll::Ready(res),
+                Err(err) => Poll::Ready(Err(err.into())),
+            }
+        }
 
         // check if there is a better payload before returning the best payload
         if let Some(fut) = Pin::new(&mut this.maybe_better).as_pin_mut() &&
@@ -770,6 +790,8 @@ pub struct PayloadConfig<Attributes, Header = alloy_consensus::Header> {
     pub attributes: Attributes,
     /// The payload id.
     pub payload_id: PayloadId,
+    /// The job's absolute deadline, when the job generator set one.
+    pub deadline: Option<std::time::Instant>,
 }
 
 /// Additional information about the parent block.
@@ -789,7 +811,13 @@ where
         attributes: Attributes,
         payload_id: PayloadId,
     ) -> Self {
-        Self { parent_header, parent_block_info: None, attributes, payload_id }
+        Self { parent_header, parent_block_info: None, attributes, payload_id, deadline: None }
+    }
+
+    /// Attaches the job's absolute deadline.
+    pub const fn with_deadline(mut self, deadline: Option<std::time::Instant>) -> Self {
+        self.deadline = deadline;
+        self
     }
 
     /// Attaches cached parent block information.
@@ -1048,4 +1076,63 @@ fn duration_until(unix_timestamp_secs: u64) -> Duration {
     let unix_now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let timestamp = Duration::from_secs(unix_timestamp_secs);
     timestamp.saturating_sub(unix_now)
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    type Outcome = Result<BuildOutcome<u32>, PayloadBuilderError>;
+
+    fn in_flight() -> (oneshot::Sender<Outcome>, PendingPayload<u32>) {
+        let (tx, rx) = oneshot::channel();
+        (tx, PendingPayload::new(CancelOnDrop::default(), rx))
+    }
+
+    fn fallback(value: u32) -> oneshot::Receiver<Result<u32, PayloadBuilderError>> {
+        let (tx, rx) = oneshot::channel();
+        tx.send(Ok(value)).unwrap();
+        rx
+    }
+
+    fn resolve(
+        maybe_better: PendingPayload<u32>,
+        deadline: std::time::Instant,
+    ) -> ResolveBestPayload<u32> {
+        ResolveBestPayload {
+            best_payload: None,
+            maybe_better: Some(maybe_better),
+            empty_payload: Some(fallback(2)),
+            deadline: Some(deadline),
+        }
+    }
+
+    /// A worker still waiting for its permit (or still finalizing) at the deadline does not hold
+    /// the handoff: the finished fallback resolves.
+    #[test]
+    fn a_delayed_worker_yields_the_fallback_at_the_deadline() {
+        let (_worker, pending) = in_flight();
+        let past = std::time::Instant::now() - Duration::from_millis(1);
+        assert_eq!(resolve(pending, past).now_or_never().unwrap().unwrap(), 2);
+    }
+
+    /// An in-flight build that finished only after the deadline loses to the finished fallback.
+    #[test]
+    fn a_build_finished_late_loses_to_the_fallback() {
+        let (worker, pending) = in_flight();
+        worker.send(Ok(BuildOutcome::Freeze(1))).unwrap();
+        let past = std::time::Instant::now() - Duration::from_millis(1);
+        assert_eq!(resolve(pending, past).now_or_never().unwrap().unwrap(), 2);
+    }
+
+    /// Before the deadline a finished in-flight build wins, and an unfinished one is waited for
+    /// only as long as the fallback is held back.
+    #[test]
+    fn before_the_deadline_the_finished_build_wins() {
+        let (worker, pending) = in_flight();
+        worker.send(Ok(BuildOutcome::Freeze(1))).unwrap();
+        let future = std::time::Instant::now() + Duration::from_secs(60);
+        assert_eq!(resolve(pending, future).now_or_never().unwrap().unwrap(), 1);
+    }
 }

@@ -222,7 +222,8 @@ fn split_args(
 fn split_config(
     config: PayloadConfig<UnicityPayloadAttributes>,
 ) -> (B256, PayloadConfig<EthPayloadAttributes>) {
-    let PayloadConfig { parent_header, parent_block_info, attributes, payload_id } = config;
+    let PayloadConfig { parent_header, parent_block_info, attributes, payload_id, deadline } =
+        config;
     (
         attributes.commitment,
         PayloadConfig {
@@ -230,6 +231,7 @@ fn split_config(
             parent_block_info,
             attributes: attributes.inner,
             payload_id,
+            deadline,
         },
     )
 }
@@ -587,13 +589,9 @@ where
         } else {
             let capacity = evm_config.ordinary_capacity().unwrap_or_default();
             // the job's clock and budget start here, at its first attempt
-            let policy = self.candidates.attempt(
-                job,
-                env,
-                capacity,
-                self.selection_cutoff,
-                self.job_lifetime,
-            );
+            let deadline = job_deadline(&config.deadline, self.job_lifetime);
+            let policy =
+                self.candidates.attempt(job, env, capacity, self.selection_cutoff, deadline);
             if first_attempt && self.candidates.fallback::<EthBuiltPayload>(job).is_none() {
                 // a finished payload with the system prefix exists before any speculative work:
                 // a resolve that finds no best payload races it (`on_missing_payload`)
@@ -632,10 +630,13 @@ where
         // in-flight attempt and is released at the job's fallback instant, one selection window
         // after the cutoff and never past its deadline.
         let job = args.config.payload_id();
+        // never past the job's actual deadline (fixed at its creation, before any worker ran)
+        let deadline = job_deadline(&args.config.deadline, self.job_lifetime);
         let release = self
             .candidates
             .fallback_release(job)
-            .unwrap_or_else(|| std::time::Instant::now() + self.selection_cutoff * 2);
+            .unwrap_or_else(|| std::time::Instant::now() + self.selection_cutoff * 2)
+            .min(deadline);
         let wait = move || {
             let now = std::time::Instant::now();
             if release > now {
@@ -670,6 +671,15 @@ where
         self.remember_parent(&evm_config, &payload)?;
         Ok(payload)
     }
+}
+
+/// The job's absolute deadline: the one its generator fixed at creation, or (a job without one)
+/// `lifetime` from now.
+fn job_deadline(
+    deadline: &Option<std::time::Instant>,
+    lifetime: std::time::Duration,
+) -> std::time::Instant {
+    deadline.unwrap_or_else(|| std::time::Instant::now() + lifetime)
 }
 
 fn next_block_attributes(
@@ -773,6 +783,7 @@ mod tests {
             parent_block_info: None,
             attributes: a,
             payload_id,
+            deadline: None,
         }
     }
 
@@ -907,6 +918,7 @@ mod tests {
             parent_block_info: None,
             attributes: a,
             payload_id,
+            deadline: None,
         };
         let p = stock.build_empty_payload(cfg).expect("stock empty");
         assert_eq!(extra_data_of(&p).as_ref(), b"stock-extra");

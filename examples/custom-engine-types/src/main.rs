@@ -343,7 +343,8 @@ where
             cancel,
             best_payload,
         } = args;
-        let PayloadConfig { parent_header, parent_block_info, attributes, payload_id } = config;
+        let PayloadConfig { parent_header, parent_block_info, attributes, payload_id, deadline } =
+            config;
 
         // This reuses the default EthereumPayloadBuilder to build the payload
         // but any custom logic can be implemented here
@@ -356,6 +357,7 @@ where
                 parent_block_info,
                 attributes: attributes.inner,
                 payload_id,
+                deadline,
             },
             cancel,
             best_payload,
@@ -366,12 +368,14 @@ where
         &self,
         config: PayloadConfig<Self::Attributes>,
     ) -> Result<Self::BuiltPayload, PayloadBuilderError> {
-        let PayloadConfig { parent_header, parent_block_info, attributes, payload_id } = config;
+        let PayloadConfig { parent_header, parent_block_info, attributes, payload_id, deadline } =
+            config;
         self.inner.build_empty_payload(PayloadConfig {
             parent_header,
             parent_block_info,
             attributes: attributes.inner,
             payload_id,
+            deadline,
         })
     }
 }

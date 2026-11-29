@@ -175,7 +175,8 @@ where
             cancel,
             best_payload,
         } = args;
-        let PayloadConfig { parent_header, parent_block_info, attributes, payload_id } = config;
+        let PayloadConfig { parent_header, parent_block_info, attributes, payload_id, deadline } =
+            config;
 
         match attributes {
             Either::Left(left_attr) => {
@@ -188,6 +189,7 @@ where
                         parent_block_info,
                         attributes: left_attr,
                         payload_id,
+                        deadline,
                     },
                     cancel,
                     best_payload: best_payload.and_then(|payload| {
@@ -210,6 +212,7 @@ where
                         parent_block_info,
                         attributes: right_attr,
                         payload_id,
+                        deadline,
                     },
                     cancel,
                     best_payload: best_payload.and_then(|payload| {
@@ -235,12 +238,14 @@ where
                 parent_block_info,
                 attributes: Either::Left(left_attr),
                 payload_id,
+                deadline,
             } => {
                 let left_config = PayloadConfig {
                     parent_header,
                     parent_block_info,
                     attributes: left_attr,
                     payload_id,
+                    deadline,
                 };
                 self.left.build_empty_payload(left_config).map(Either::Left)
             }
@@ -249,12 +254,14 @@ where
                 parent_block_info,
                 attributes: Either::Right(right_attr),
                 payload_id,
+                deadline,
             } => {
                 let right_config = PayloadConfig {
                     parent_header,
                     parent_block_info,
                     attributes: right_attr,
                     payload_id,
+                    deadline,
                 };
                 self.right.build_empty_payload(right_config).map(Either::Right)
             }

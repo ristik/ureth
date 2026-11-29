@@ -14,7 +14,10 @@
 //!   payload (an empty one with the system prefix at least), which is what a late resolve gets.
 //! - **Sender rotation.** The first affordable probe of every attempt goes to the sender at the
 //!   head of a rotating queue kept across attempts and jobs; new senders join behind waiting ones,
-//!   and nonce order within a sender is kept.
+//!   and nonce order within a sender is kept. The queue is a bounded window over every eligible
+//!   sender: a discovery cursor walks the full sender set in address order, and while senders wait
+//!   outside the window a served sender leaves it, so the next one past the cursor enters. Every
+//!   eligible sender reaches the head within one pass over the whole set.
 //! - **Refusal memory.** A receipt-limit refusal is remembered, in bounded memory, under the
 //!   transaction hash, the bound environment (parent and commitment) and the ordered committed
 //!   prefix. The same candidate on the same prefix is not executed again; a different parent,
@@ -60,6 +63,10 @@ struct Book {
     refusals: VecDeque<RefusalKey>,
     refused: HashSet<RefusalKey>,
     rotation: VecDeque<Address>,
+    /// The last sender enrolled from the pool's sender set (address order, wrapping).
+    cursor: Option<Address>,
+    /// The window bound (`MAX_ROTATION_SENDERS`; smaller in tests).
+    bound: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -90,13 +97,23 @@ impl fmt::Debug for Book {
 }
 
 impl CandidateBook {
+    /// A book whose rotation window holds at most `bound` senders (tests; the default is
+    /// [`MAX_ROTATION_SENDERS`]).
+    pub fn with_rotation_bound(bound: usize) -> Self {
+        let book = Self::default();
+        book.lock().bound = Some(bound.max(1));
+        book
+    }
+
     fn lock(&self) -> MutexGuard<'_, Book> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// The policy of one attempt of job `job`, bound to environment `env` (parent hash and
     /// commitment). The job's budget and cutoff are created by its first attempt and live as long
-    /// as the job (`lifetime`, its deadline): a retry of a live job always finds its own budget.
+    /// as the job (until `deadline`, the job's absolute deadline as its generator fixed it at
+    /// creation): a retry of a live job always finds its own budget. The cutoff never falls after
+    /// that deadline.
     /// Only expired jobs are evicted; past [`MAX_TRACKED_JOBS`] live jobs a new job is still
     /// tracked, up to [`MAX_LIVE_JOBS`], and beyond that it gets no budget (it builds its
     /// fallback and nothing speculative).
@@ -106,7 +123,7 @@ impl CandidateBook {
         env: B256,
         ordinary_capacity: u64,
         cutoff: Duration,
-        lifetime: Duration,
+        deadline: Instant,
     ) -> JobPolicy {
         let mut book = self.lock();
         let now = Instant::now();
@@ -119,8 +136,8 @@ impl CandidateBook {
             book.jobs.entry(job).or_insert_with(|| JobBudget {
                 remaining: ordinary_capacity.saturating_mul(BUDGET_CAPACITY_MULTIPLE),
                 started: now,
-                cutoff: now + cutoff,
-                expires: now + lifetime.max(cutoff),
+                cutoff: (now + cutoff).min(deadline).max(now),
+                expires: deadline.max(now),
             });
         }
         JobPolicy { book: self.clone(), job, env, prefix: Mutex::new(env) }
@@ -167,15 +184,25 @@ impl CandidateBook {
     {
         let senders = pool.unique_senders();
         let mut book = self.lock();
+        let bound = book.bound.unwrap_or(MAX_ROTATION_SENDERS);
         book.rotation.retain(|s| senders.contains(s));
+        let enrolled: HashSet<Address> = book.rotation.iter().copied().collect();
         let mut fresh: Vec<Address> =
-            senders.iter().filter(|s| !book.rotation.contains(s)).copied().collect();
+            senders.iter().filter(|s| !enrolled.contains(*s)).copied().collect();
         fresh.sort();
+        // continue after the cursor, wrapping: the whole sender set is walked, not its prefix
+        if let Some(cursor) = book.cursor {
+            let split = fresh.partition_point(|s| *s <= cursor);
+            fresh.rotate_left(split);
+        }
+        let mut waiting = fresh.len();
         for sender in fresh {
-            if book.rotation.len() >= MAX_ROTATION_SENDERS {
+            if book.rotation.len() >= bound {
                 break;
             }
             book.rotation.push_back(sender);
+            book.cursor = Some(sender);
+            waiting -= 1;
         }
         let mut first = None;
         for position in 0..book.rotation.len() {
@@ -188,7 +215,11 @@ impl CandidateBook {
             if let Some(tx) = probe {
                 first = Some(tx);
                 book.rotation.remove(position);
-                book.rotation.push_back(sender);
+                // with senders waiting outside the full window the served sender leaves it (it
+                // re-enters when the cursor comes round); otherwise it goes to the back
+                if waiting == 0 {
+                    book.rotation.push_back(sender);
+                }
                 break;
             }
         }
