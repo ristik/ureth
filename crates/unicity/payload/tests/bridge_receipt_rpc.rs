@@ -37,7 +37,7 @@ use std::sync::Arc;
 const GENESIS: &str = include_str!("../../execution/testdata/signed-beacon-genesis.json");
 const VAULT: Address = address!("3000000000000000000000000000000000000003");
 const RECOVERY: Address = address!("3000000000000000000000000000000000000004");
-/// The SealRegistry's assignment root epoch word (the rule is in force from root epoch 1).
+/// The `SealRegistry` assignment root epoch word (the rule is in force from root epoch 1).
 const ASSIGNMENT_ROOT_EPOCH_SLOT: B256 =
     b256!("52ff97c9251b51e7f509a2b0fc46b23b06051f0336a4c2214c3a1b91f9bd79ad");
 
