@@ -6228,13 +6228,11 @@ mod bridge_receipt_builder {
         };
         // before any attempt: an empty payload is built at the handoff and held to the window
         let start = std::time::Instant::now();
-        let mut watched = None;
-        let early = match w.builder.on_missing_payload(args()) {
+        let (early, watched) = match w.builder.on_missing_payload(args()) {
             MissingPayloadBehaviour::RacePayloadUntil { job, release, published } => {
                 assert!(release >= start + cutoff * 2 - Duration::from_millis(20));
                 // the resolver watches the job's fallback slot: the first attempt publishes there
-                watched = published;
-                job().unwrap()
+                (job().unwrap(), published)
             }
             other => panic!("no held fallback before the first attempt: {other:?}"),
         };
