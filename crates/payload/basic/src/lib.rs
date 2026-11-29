@@ -732,9 +732,10 @@ impl<Payload> ResolveBestPayload<Payload> {
 /// A pending wait for the next publication to a fallback slot (see
 /// [`ResolveBestPayload::published_change`]); it yields the receiver back, or `None` once the
 /// slot's sender is gone.
-pub struct SlotChange<P>(
-    Pin<Box<dyn Future<Output = Option<tokio::sync::watch::Receiver<Option<P>>>> + Send>>,
-);
+pub struct SlotChange<P>(Pin<Box<dyn Future<Output = Option<FallbackSlot<P>>> + Send>>);
+
+/// The receiving end of a job's fallback slot.
+pub type FallbackSlot<P> = tokio::sync::watch::Receiver<Option<P>>;
 
 impl<P: Send + Sync + 'static> SlotChange<P> {
     /// Waits for the next value `slot` sees.
