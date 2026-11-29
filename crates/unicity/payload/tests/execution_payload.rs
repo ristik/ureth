@@ -5858,7 +5858,7 @@ mod bridge_receipt_builder {
         });
         let bound = Arc::new(
             BoundExecutionInput::from_validated_genesis(
-                root.clone(),
+                root,
                 job,
                 profile(),
                 &parent,
@@ -5869,7 +5869,7 @@ mod bridge_receipt_builder {
             .with_parent_spec(&mut StateProviderDatabase::new(state.clone())),
         );
         let evm = UnicityEvmConfig::new(
-            unicity_eth_config(chain_spec.clone(), &reth_unicity_execution::testing::b1_context()),
+            unicity_eth_config(chain_spec, &reth_unicity_execution::testing::b1_context()),
             bound,
         );
         let job =

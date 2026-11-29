@@ -84,7 +84,7 @@ impl EmitterRole {
     }
 
     /// The event signature hashes (topic 0) this role emits under the limit.
-    pub fn topics(self) -> &'static [B256] {
+    pub const fn topics(self) -> &'static [B256] {
         match self {
             Self::NativeVault => &NATIVE_VAULT_TOPICS,
             Self::Erc20Vault => &ERC20_VAULT_TOPICS,
@@ -647,7 +647,7 @@ pub const fn rlp_u64_len(v: u64) -> usize {
 }
 
 /// Length of the RLP encoding of a byte string.
-pub fn rlp_bytes_len(b: &[u8]) -> usize {
+pub const fn rlp_bytes_len(b: &[u8]) -> usize {
     if b.len() == 1 && b[0] < 0x80 {
         1
     } else {
@@ -858,7 +858,7 @@ mod tests {
         assert_eq!(rule.check(2, 0, 1, &[log(VAULT, vec![NB2_GAP11], big.clone())]), Ok(None));
         assert_eq!(rule.check(2, 0, 1, &[log(RECOVERY, vec![PAID], big.clone())]), Ok(None));
         // no topics
-        assert_eq!(rule.check(2, 0, 1, &[log(VAULT, vec![], big.clone())]), Ok(None));
+        assert_eq!(rule.check(2, 0, 1, &[log(VAULT, vec![], big)]), Ok(None));
         // unrelated logs before and after a match all count, once, against the whole receipt
         let logs = vec![
             log(OTHER, vec![], vec![1; 2000]),

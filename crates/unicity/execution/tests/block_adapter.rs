@@ -1877,7 +1877,7 @@ mod bridge_receipt_limit {
     }
 
     /// `n = calldataload(0); while n != 0 { n -= 1 }`.
-    fn burner_code() -> Bytes {
+    const fn burner_code() -> Bytes {
         Bytes::from_static(&[
             0x60, 0x00, 0x35, // n
             0x5b, // 3: loop
@@ -1888,7 +1888,7 @@ mod bridge_receipt_limit {
         ])
     }
 
-    fn key(i: u8) -> B256 {
+    const fn key(i: u8) -> B256 {
         B256::with_last_byte(i)
     }
 
@@ -2088,12 +2088,12 @@ mod bridge_receipt_limit {
                 let _ = w;
                 return Vector { burner, revert, candidate, low_cumulative: low };
             }
-            if !window.contains(&low) {
+            if window.contains(&low) {
+                pad = (pad as i64 + MAX_BRIDGE_RECEIPT_BYTES as i64 - len as i64) as usize;
+            } else {
                 // 40 gas per loop iteration; aim at the middle of the window
                 let target = (1u64 << 24) - 10_000;
                 n = (n as i64 + (target as i64 - low as i64) / 40) as u64;
-            } else {
-                pad = (pad as i64 + MAX_BRIDGE_RECEIPT_BYTES as i64 - len as i64) as usize;
             }
         }
         panic!("the vector did not converge")
@@ -2123,7 +2123,7 @@ mod bridge_receipt_limit {
         replay(&on, &low.outcome.block).unwrap();
 
         // high prefix: the mined revert advances gas and index ...
-        let txs = [v.burner.clone(), v.revert.clone(), v.candidate.clone()];
+        let txs = [v.burner.clone(), v.revert.clone(), v.candidate];
         let err = build(&on, &txs).unwrap_err();
         let refused = refusal(&err).unwrap_or_else(|| panic!("not the typed refusal: {err}"));
         assert_eq!(
@@ -2218,7 +2218,7 @@ mod bridge_receipt_limit {
     #[test]
     fn divergent_activation_or_table_fails_closed() {
         let small = call(1, 0, VAULT, vec![1; 10], 100_000);
-        build(&world(true, None, None), &[small.clone()]).unwrap();
+        build(&world(true, None, None), std::slice::from_ref(&small)).unwrap();
         let bad_entries: Vec<(&str, ScheduleEntry)> = vec![
             ("change id", ScheduleEntry { change_id: 2, ..genesis_entry(1, EntryState::Latched) }),
             ("state", genesis_entry(1, EntryState::Active)),
@@ -2236,28 +2236,29 @@ mod bridge_receipt_limit {
             ),
         ];
         for (what, entry) in bad_entries {
-            let err = build(&world(true, Some(vec![entry]), None), &[small.clone()])
+            let err = build(&world(true, Some(vec![entry]), None), std::slice::from_ref(&small))
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("bridge-receipt activation mismatch"), "{what}: {err}");
         }
         // missing tuple with pins: the rule is not active
-        let err =
-            build(&world(true, Some(vec![]), None), &[small.clone()]).unwrap_err().to_string();
+        let err = build(&world(true, Some(vec![]), None), std::slice::from_ref(&small))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("not active"), "{err}");
         // the rule active but the node unpinned
         let mut unpinned = world(true, None, None);
         unpinned.bridge = None;
-        let err = build(&unpinned, &[small.clone()]).unwrap_err().to_string();
+        let err = build(&unpinned, std::slice::from_ref(&small)).unwrap_err().to_string();
         assert!(err.contains("pins no bridge-receipt profile"), "{err}");
         // wrong table digest
         let mut wrong = world(true, None, None);
         wrong.bridge = Some(BridgeReceiptPins { table_digest: B256::repeat_byte(9), ..pins() });
-        let err = build(&wrong, &[small.clone()]).unwrap_err().to_string();
+        let err = build(&wrong, std::slice::from_ref(&small)).unwrap_err().to_string();
         assert!(err.contains("table digest"), "{err}");
         // a table that differs from the pinned one
         let other = EmitterTable::new(vec![(LOOKALIKE, EmitterRole::NativeVault)]).unwrap();
-        let err = build(&world(true, None, Some(other.storage())), &[small.clone()])
+        let err = build(&world(true, None, Some(other.storage())), std::slice::from_ref(&small))
             .unwrap_err()
             .to_string();
         assert!(err.contains("table digest"), "{err}");

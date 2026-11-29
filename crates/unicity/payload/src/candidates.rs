@@ -87,14 +87,14 @@ impl CandidateBook {
         cutoff: Duration,
     ) -> JobPolicy {
         let mut book = self.lock();
-        if !book.jobs.contains_key(&job) && book.jobs.len() >= MAX_TRACKED_JOBS {
-            if let Some(oldest) = book.jobs.iter().min_by_key(|(_, b)| b.started).map(|(id, _)| *id)
-            {
-                book.jobs.remove(&oldest);
-            }
+        if !book.jobs.contains_key(&job) &&
+            book.jobs.len() >= MAX_TRACKED_JOBS &&
+            let Some(oldest) = book.jobs.iter().min_by_key(|(_, b)| b.started).map(|(id, _)| *id)
+        {
+            book.jobs.remove(&oldest);
         }
         let now = Instant::now();
-        book.jobs.entry(job).or_insert(JobBudget {
+        book.jobs.entry(job).or_insert_with(|| JobBudget {
             remaining: ordinary_capacity.saturating_mul(BUDGET_CAPACITY_MULTIPLE),
             started: now,
             cutoff: now + cutoff,
@@ -147,13 +147,13 @@ impl CandidateBook {
         let mut first = None;
         for position in 0..book.rotation.len() {
             let sender = book.rotation[position];
-            if let Some(i) = ahead.iter().position(|tx| tx.sender() == sender) {
-                if ahead[i].gas_limit() <= budget {
-                    first = ahead.remove(i);
-                    book.rotation.remove(position);
-                    book.rotation.push_back(sender);
-                    break;
-                }
+            if let Some(i) = ahead.iter().position(|tx| tx.sender() == sender) &&
+                ahead[i].gas_limit() <= budget
+            {
+                first = ahead.remove(i);
+                book.rotation.remove(position);
+                book.rotation.push_back(sender);
+                break;
             }
         }
         RotatingBest { inner, first, ahead }
@@ -226,10 +226,10 @@ impl CandidatePolicy for JobPolicy {
         let mut book = self.book.lock();
         if book.refused.insert(key) {
             book.refusals.push_back(key);
-            if book.refusals.len() > MAX_REMEMBERED_REFUSALS {
-                if let Some(old) = book.refusals.pop_front() {
-                    book.refused.remove(&old);
-                }
+            if book.refusals.len() > MAX_REMEMBERED_REFUSALS &&
+                let Some(old) = book.refusals.pop_front()
+            {
+                book.refused.remove(&old);
             }
         }
     }
