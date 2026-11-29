@@ -65,7 +65,6 @@ struct Book {
 #[derive(Clone, Copy, Debug)]
 struct JobBudget {
     remaining: u64,
-    #[allow(dead_code)]
     started: Instant,
     cutoff: Instant,
     /// The job's deadline: until then a retry finds this budget.
@@ -140,6 +139,13 @@ impl CandidateBook {
     /// Keeps `payload`, a finished payload of `job` with its system prefix, as the job's fallback.
     pub fn keep_fallback<P: Clone + Send + 'static>(&self, job: PayloadId, payload: P) {
         self.lock().fallbacks.insert(job, Box::new(payload));
+    }
+
+    /// When the handoff may take `job`'s finished fallback instead of its in-flight build: one
+    /// selection window after the cutoff (the finalization allowance), never past the job's
+    /// deadline. Until then a resolve without a best payload waits for the in-flight attempt.
+    pub fn fallback_release(&self, job: PayloadId) -> Option<Instant> {
+        self.lock().jobs.get(&job).map(|b| (b.cutoff + (b.cutoff - b.started)).min(b.expires))
     }
 
     /// The finished fallback of `job`, if one was kept.

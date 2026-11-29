@@ -552,9 +552,12 @@ where
 impl<Pool, Client, Resolver> PayloadBuilder
     for UnicityExecutionPayloadBuilder<Pool, Client, Resolver>
 where
-    Client: StateProviderFactory + ChainSpecProvider<ChainSpec = reth_chainspec::ChainSpec> + Clone,
-    Pool: TransactionPool<Transaction: PoolTransaction<Consensus = TransactionSigned>>,
-    Resolver: ExecutionPayloadJobResolver,
+    Client: StateProviderFactory
+        + ChainSpecProvider<ChainSpec = reth_chainspec::ChainSpec>
+        + Clone
+        + 'static,
+    Pool: TransactionPool<Transaction: PoolTransaction<Consensus = TransactionSigned>> + 'static,
+    Resolver: ExecutionPayloadJobResolver + 'static,
 {
     type Attributes = UnicityPayloadAttributes;
     type BuiltPayload = EthBuiltPayload;
@@ -593,7 +596,7 @@ where
             );
             if first_attempt && self.candidates.fallback::<EthBuiltPayload>(job).is_none() {
                 // a finished payload with the system prefix exists before any speculative work:
-                // a resolve that finds no best payload takes it at once (`on_missing_payload`)
+                // a resolve that finds no best payload races it (`on_missing_payload`)
                 let (_, empty) = split_config(config);
                 let fallback = builder.build_empty_payload(empty)?;
                 self.remember_parent(&evm_config, &fallback)?;
@@ -623,15 +626,37 @@ where
             Ok(config) => config,
             Err(error) => return MissingPayloadBehaviour::RacePayload(Box::new(|| Err(error))),
         };
-        // never wait for a speculative build at the handoff: the job's finished fallback, or an
-        // empty payload raced now when the first attempt has not finished it yet
-        if let Some(fallback) =
-            self.candidates.fallback::<EthBuiltPayload>(args.config.payload_id())
-        {
-            return MissingPayloadBehaviour::RacePayload(Box::new(move || Ok(fallback)));
+        // The handoff never starts a build it has to wait for, and never gives up the in-flight
+        // attempt before the selection window has closed: the job's finished fallback (or, while
+        // the first attempt has not finished it yet, an empty payload built now) races the
+        // in-flight attempt and is released at the job's fallback instant, one selection window
+        // after the cutoff and never past its deadline.
+        let job = args.config.payload_id();
+        let release = self
+            .candidates
+            .fallback_release(job)
+            .unwrap_or_else(|| std::time::Instant::now() + self.selection_cutoff * 2);
+        let wait = move || {
+            let now = std::time::Instant::now();
+            if release > now {
+                std::thread::sleep(release - now);
+            }
+        };
+        if let Some(fallback) = self.candidates.fallback::<EthBuiltPayload>(job) {
+            return MissingPayloadBehaviour::RacePayload(Box::new(move || {
+                wait();
+                Ok(fallback)
+            }));
         }
-        let _ = (evm_config, args);
-        MissingPayloadBehaviour::RaceEmptyPayload
+        let builder = self.for_resolved_job(&args.config, evm_config.clone());
+        let parent_accounting = self.clone();
+        let (_, config) = split_config(args.config);
+        MissingPayloadBehaviour::RacePayload(Box::new(move || {
+            let payload = builder.build_empty_payload(config)?;
+            parent_accounting.remember_parent(&evm_config, &payload)?;
+            wait();
+            Ok(payload)
+        }))
     }
 
     fn build_empty_payload(

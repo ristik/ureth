@@ -741,7 +741,7 @@ async fn real_pool_payload_resolves_prefix_skips_oversized_and_replays() {
         Default::default(),
         None,
     );
-    // the job's first attempt kept a finished fallback: a resolve without a best payload takes it
+    // the job's first attempt kept a finished fallback: a resolve without a best payload races it
     match builder.on_missing_payload(valid_missing_args) {
         MissingPayloadBehaviour::RacePayload(fallback) => {
             assert!(fallback().unwrap().block().body().transactions.is_empty())
@@ -6075,7 +6075,8 @@ mod bridge_receipt_builder {
     /// work; a resolve that finds no best payload takes it at once, never waiting for a build.
     #[tokio::test]
     async fn the_first_attempt_keeps_a_finished_fallback() {
-        let (w, pool) = world(&[8], Duration::from_secs(60)).await;
+        let cutoff = Duration::from_millis(250);
+        let (w, pool) = world(&[8], cutoff).await;
         add(&pool, tx(8, w.price, Address::repeat_byte(0x42), vec![], 21_000)).await;
         let args = || {
             BuildArguments::new(
@@ -6087,17 +6088,25 @@ mod bridge_receipt_builder {
                 None,
             )
         };
-        // before any attempt: race an empty payload, never await a speculative build
-        assert!(matches!(
-            w.builder.on_missing_payload(args()),
-            MissingPayloadBehaviour::RaceEmptyPayload
-        ));
+        // before any attempt: an empty payload is raced, held back one selection window past the
+        // cutoff so an in-flight attempt that finishes in time wins the handoff
+        let start = std::time::Instant::now();
+        let early = match w.builder.on_missing_payload(args()) {
+            MissingPayloadBehaviour::RacePayload(job) => job().unwrap(),
+            _ => panic!("no fallback is raced before the first attempt"),
+        };
+        assert!(early.block().body().transactions.is_empty());
+        assert!(start.elapsed() >= cutoff * 2, "the fallback is not released before the window");
+        let started = std::time::Instant::now();
         let built = attempt(&w);
         assert_eq!(built.block().body().transactions.len(), 1, "the attempt still speculates");
         let fallback = match w.builder.on_missing_payload(args()) {
             MissingPayloadBehaviour::RacePayload(job) => job().unwrap(),
             _ => panic!("the kept fallback is not offered"),
         };
+        // the kept fallback is released at the job's instant (cutoff plus one window), not at once
+        assert!(started.elapsed() >= cutoff * 2 - Duration::from_millis(20));
+        assert!(started.elapsed() < cutoff * 2 + Duration::from_secs(5));
         assert!(fallback.block().body().transactions.is_empty());
         let recovered = RecoveredBlock::try_new(
             fallback.block().clone().into_block(),
