@@ -43,11 +43,11 @@ pub const SUPPORTED_SPECS: [SpecId; 2] = [SpecId::CANCUN, SpecId::PRAGUE];
 /// be scheduled, observed and refused end to end (see `briefs/vt07-test-rule.md`).
 pub const NOOP_TEST_RULE_NAME: &str = "noop-test-v1";
 
-/// Name of the root-consensus Freeze/Commit expiry rule (bft-core#1398): from its root epoch the old
-/// root set must end an endorsed handoff attempt whose Commit was not ordered within 24 root rounds
-/// of its Freeze. It is enforced by the root chain alone and changes nothing in EVM execution; a
-/// node knows it so that the registry may schedule it without every EVM block refusing with
-/// [`UpgradeRequired`].
+/// Name of the root-consensus Freeze/Commit expiry rule (bft-core#1398): from its root epoch the
+/// old root set must end an endorsed handoff attempt whose Commit was not ordered within 24 root
+/// rounds of its Freeze. It is enforced by the root chain alone and changes nothing in EVM
+/// execution; a node knows it so that the registry may schedule it without every EVM block refusing
+/// with [`UpgradeRequired`].
 pub const FREEZE_COMMIT_EXPIRY_RULE_NAME: &str = "freeze-commit-expiry-v1-n24";
 
 /// The Freeze/Commit expiry rule's id.
