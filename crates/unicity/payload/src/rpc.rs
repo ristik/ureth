@@ -1466,7 +1466,7 @@ pub struct RulesV1 {
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BridgeReceiptsV1 {
-    /// `unicity.rule/bridge-receipt-limit-v1`.
+    /// `unicity.rule/bridge-receipt-limit-v2`.
     pub rule_id: B256,
     /// The latched genesis activation's release digest.
     pub release_digest: B256,

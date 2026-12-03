@@ -471,6 +471,7 @@ impl ConfigureEvm for UnicityNodeEvmConfig {
     fn rpc_check_success<DB: alloy_evm::Database>(
         &self,
         db: &mut DB,
+        state: &revm::state::EvmState,
         block_gas_limit: u64,
         tx_type: u8,
         logs: &[alloy_primitives::Log],
@@ -478,6 +479,7 @@ impl ConfigureEvm for UnicityNodeEvmConfig {
         let (capacity, pins) = self.bridge_projection;
         crate::bridge_receipts::rpc_projection(
             db,
+            state,
             capacity.unwrap_or(block_gas_limit),
             pins,
             tx_type,

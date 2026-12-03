@@ -937,7 +937,17 @@ where
                     .checked_add(tx_gas_used)
                     .ok_or_else(|| BlockExecutionError::msg("cumulative gas overflow"))?;
                 let index = self.inner.receipts.len() as u64;
-                if let Err(violation) = rule.check(tx_type, index, cumulative, logs) {
+                if let Some(violation) = rule
+                    .check(
+                        self.inner.evm.db_mut(),
+                        &result.result().state,
+                        tx_type,
+                        index,
+                        cumulative,
+                        logs,
+                    )
+                    .map_err(BlockExecutionError::other)?
+                {
                     metrics::counter!("unicity_bridge_receipt_refusals_total").increment(1);
                     return Err(BlockValidationError::InvalidTx {
                         hash,

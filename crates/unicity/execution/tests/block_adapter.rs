@@ -1872,14 +1872,16 @@ mod bridge_receipt_limit {
     use alloy_eips::eip2718::Encodable2718;
     use reth_unicity_execution::{
         bridge_receipts::{
-            bridge_receipt_rule_id, BridgeReceiptLimitExceeded, BridgeReceiptPins,
-            BridgeReceiptViolation, EmitterRole, EmitterTable, BRIDGE_EMITTER_TABLE,
-            BRIDGE_EMITTER_TABLE_CODE, MAX_BRIDGE_RECEIPT_BYTES, PAID, SEGMENT_SEALED,
+            bridge_receipt_rule_id, child_role_slot, BridgeReceiptLimitExceeded, BridgeReceiptPins,
+            BridgeReceiptRule, BridgeReceiptViolation, EmitterRole, EmitterTable,
+            BRIDGE_EMITTER_TABLE, BRIDGE_EMITTER_TABLE_CODE, ERC20_ACTIVATED, ERC20_DEPOSITED,
+            MAX_BRIDGE_RECEIPT_BYTES, PAID, SEGMENT_SEALED,
         },
         rules::{next_change_id_storage, schedule_storage, EntryState, ScheduleEntry},
         VALIDATOR_REGISTRY,
     };
 
+    const FACTORY: Address = Address::new([0xf5; 20]);
     const CUSTODY: Address = Address::new([0xc5; 20]);
     /// The pinned vault: emits `Paid` with its calldata as data.
     const VAULT: Address = Address::new([0xa1; 20]);
@@ -1958,8 +1960,17 @@ mod bridge_receipt_limit {
         U256::from(n).to_be_bytes::<32>().to_vec()
     }
 
+    fn table_for(vault: Address) -> EmitterTable {
+        EmitterTable::new(vec![
+            (vault, EmitterRole::NativeVault),
+            (Address::repeat_byte(0xa4), EmitterRole::NativeRecovery),
+            (FACTORY, EmitterRole::Erc20Factory),
+        ])
+        .unwrap()
+    }
+
     fn table() -> EmitterTable {
-        EmitterTable::new(vec![(VAULT, EmitterRole::NativeVault)]).unwrap()
+        table_for(VAULT)
     }
 
     fn pins() -> BridgeReceiptPins {
@@ -2220,12 +2231,148 @@ mod bridge_receipt_limit {
         assert!(!built.outcome.execution_result.receipts[0].success);
     }
 
+    /// Minimal EVM fixture: activate one CREATE2 vault, register it in slot 0's mapping, and
+    /// optionally call its deposit entry point with the activation call's calldata. The vault
+    /// stores the deposit length in slot 0 and emits the deposit log with that calldata.
+    fn activation_fixture(w: &mut HookWorld) -> Address {
+        let mut vault = vec![0x36, 0x5f, 0x55]; // SSTORE(0, calldatasize)
+        vault.extend_from_slice(&emitter_code(&[ERC20_DEPOSITED]));
+        let len = u8::try_from(vault.len()).unwrap();
+        let mut init = vec![0x60, len, 0x60, 10, 0x5f, 0x39, 0x60, len, 0x5f, 0xf3];
+        init.extend(vault);
+        let child = FACTORY.create2_from_code(B256::ZERO, &init);
+        let len = u8::try_from(init.len()).unwrap();
+        let mut factory = vec![
+            0x60, len, 0x60, 0, 0x5f, 0x39, // CODECOPY(0, init_offset, init_len)
+            0x5f, 0x60, len, 0x5f, 0x5f, 0xf5, 0x50, // CREATE2(0, 0, init_len, 0); POP
+            0x60, 3, 0x7f,
+        ];
+        factory.extend_from_slice(&child_role_slot(child).to_be_bytes::<32>());
+        factory.extend_from_slice(&[0x55, 0x7f]); // SSTORE; PUSH32
+        factory.extend_from_slice(ERC20_ACTIVATED.as_slice());
+        factory.extend_from_slice(&[0x5f, 0x5f, 0xa1]); // LOG1(0, 0, ERC20Activated)
+        factory.extend_from_slice(&[0x36, 0x5f, 0x5f, 0x37]); // CALLDATACOPY(0, 0, size)
+        factory.extend_from_slice(&[0x5f, 0x5f, 0x36, 0x5f, 0x5f, 0x73]);
+        factory.extend_from_slice(child.as_slice());
+        factory.extend_from_slice(&[0x5a, 0xf1, 0x50, 0x00]); // GAS; CALL; POP; STOP
+        factory[3] = u8::try_from(factory.len()).unwrap();
+        factory.extend(init);
+        w.provider.insert_contract(FACTORY, factory.into(), U256::ZERO, &[]);
+        child
+    }
+
+    #[test]
+    fn activation_and_deposit_are_checked_before_commit_and_on_replay() {
+        use reth_evm::execute::BlockBuilder;
+
+        let mut on = world(true, None, None);
+        let child = activation_fixture(&mut on);
+        let combined = call(1, 0, FACTORY, vec![7; 5_000], 1_000_000);
+        let err = build(&on, std::slice::from_ref(&combined)).unwrap_err();
+        assert!(refusal(&err).is_some(), "{err}");
+
+        let config = on.config(hook());
+        let mut state =
+            State::builder().with_database(on.provider.clone()).with_bundle_update().build();
+        let mut builder =
+            config.builder_for_next_block(&mut state, &on.parent, on.attributes()).unwrap();
+        builder.apply_pre_execution_changes().unwrap();
+        assert!(refusal(
+            &builder.execute_transaction(recovered(&[combined]).pop().unwrap()).unwrap_err()
+        )
+        .is_some());
+        let before_activation = call(2, 0, child, vec![7; 5_000], 1_000_000);
+        builder.execute_transaction(recovered(&[before_activation]).pop().unwrap()).unwrap();
+        assert!(
+            builder.executor().receipts()[0].logs.is_empty(),
+            "refused child creation rolled back"
+        );
+
+        let activation = call(1, 0, FACTORY, vec![], 500_000);
+        builder
+            .execute_transaction(recovered(std::slice::from_ref(&activation)).pop().unwrap())
+            .unwrap();
+        let oversized = call(2, 1, child, vec![7; 5_000], 1_000_000);
+        let err = builder.execute_transaction(recovered(&[oversized]).pop().unwrap()).unwrap_err();
+        assert!(refusal(&err).is_some(), "{err}");
+        let deposit = call(2, 1, child, vec![7; 32], 500_000);
+        builder.execute_transaction(recovered(&[deposit]).pop().unwrap()).unwrap();
+        assert_eq!(builder.executor().receipts().last().unwrap().logs[0].address, child);
+
+        let ok = build(&on, &[call(1, 0, FACTORY, vec![7; 32], 500_000)]).unwrap();
+        let logs = &ok.outcome.execution_result.receipts[0].logs;
+        assert_eq!(logs.len(), 2);
+        assert_eq!((logs[1].address, logs[1].topics()[0]), (child, ERC20_DEPOSITED));
+        replay(&on, &ok.outcome.block).unwrap();
+
+        let mut off = world(false, None, None);
+        activation_fixture(&mut off);
+        let oversized = call(2, 0, child, vec![7; 5_000], 1_000_000);
+        let bad = build(&off, &[activation, oversized]).unwrap();
+        assert!(replay(&on, &bad.outcome.block)
+            .unwrap_err()
+            .contains("bridge receipt limit exceeded"));
+
+        let committed = build(&on, &[call(1, 0, FACTORY, vec![], 500_000)]).unwrap();
+        let committed = replay_complete(
+            &on.config(hook()),
+            on.provider.clone(),
+            &on.provider,
+            &committed.outcome.block,
+        )
+        .unwrap();
+        let mut restarted = world(true, None, None);
+        activation_fixture(&mut restarted);
+        restarted.provider.apply_bundle(&committed.output.state);
+        let persisted = EmitterTable::read(&mut restarted.provider).unwrap();
+        let rule = BridgeReceiptRule::new(persisted);
+        let receipt = &bad.outcome.execution_result.receipts[1];
+        let violation = rule
+            .check(
+                &mut restarted.provider,
+                &Default::default(),
+                2,
+                1,
+                receipt.cumulative_gas_used,
+                &receipt.logs,
+            )
+            .unwrap();
+        assert!(matches!(violation, Some(BridgeReceiptViolation::Oversize { .. })));
+    }
+
+    #[test]
+    fn many_distinct_candidates_in_a_block() {
+        let mut on = world(true, None, None);
+        let txs: Vec<_> = (0..128)
+            .map(|nonce| {
+                let mut address = [0xda; 20];
+                address[19] = nonce as u8;
+                let address = Address::new(address);
+                on.provider.insert_contract(
+                    address,
+                    emitter_code(&[ERC20_DEPOSITED]),
+                    U256::ZERO,
+                    &[],
+                );
+                call(1, nonce, address, vec![7; 4_000], 130_000)
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        let built = build(&on, &txs).unwrap();
+        let build_time = start.elapsed();
+        let receipts = &built.outcome.execution_result.receipts;
+        assert!(receipts.iter().all(|r| r.success && encoded_len(r) > MAX_BRIDGE_RECEIPT_BYTES));
+        let start = std::time::Instant::now();
+        replay(&on, &built.outcome.block).unwrap();
+        println!("128 candidate receipts: build {build_time:?}, replay {:?}", start.elapsed());
+    }
+
     /// Two protected events in one receipt are both kept at their receipt-local positions and the
     /// cap applies once to the whole receipt.
     #[test]
     fn two_matching_events_are_capped_together() {
         let twin = Address::new([0xa3; 20]);
-        let table = EmitterTable::new(vec![(twin, EmitterRole::NativeVault)]).unwrap();
+        let table = table_for(twin);
         let mut w = world(true, None, Some(table.storage()));
         w.bridge = Some(BridgeReceiptPins { table_digest: table.digest(), ..pins() });
         w.provider.insert_contract(twin, emitter_code(&[PAID, SEGMENT_SEALED]), U256::ZERO, &[]);
@@ -2287,7 +2434,7 @@ mod bridge_receipt_limit {
         let err = build(&wrong, std::slice::from_ref(&small)).unwrap_err().to_string();
         assert!(err.contains("table digest"), "{err}");
         // a table that differs from the pinned one
-        let other = EmitterTable::new(vec![(LOOKALIKE, EmitterRole::NativeVault)]).unwrap();
+        let other = table_for(LOOKALIKE);
         let err = build(&world(true, None, Some(other.storage())), std::slice::from_ref(&small))
             .unwrap_err()
             .to_string();

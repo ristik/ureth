@@ -310,7 +310,7 @@ pub trait EstimateCall: Call {
         let tx_type = declared_type.unwrap_or_else(|| final_tx_env.tx_type());
         let res = evm.transact(final_tx_env).map_err(Self::Error::from_evm_err)?;
         if let ExecutionResult::Success { logs, .. } = &res.result {
-            self.check_simulated_success(evm.db_mut(), block_gas_limit, tx_type, logs)?;
+            self.check_simulated_success(evm.db_mut(), &res.state, block_gas_limit, tx_type, logs)?;
         }
 
         Ok(U256::from(highest_gas_limit))

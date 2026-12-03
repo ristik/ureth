@@ -257,12 +257,14 @@ pub trait ConfigureEvm: Clone + Debug + Send + Sync + Unpin {
 
     /// Checks a successful simulated result (`eth_call`, `eth_estimateGas`) against a
     /// chain-specific execution rule that the block executor enforces on the same result, reading
-    /// the rule from `db`, the snapshot the simulation ran on. `Ok(Some(_))` is a named refusal the
+    /// the rule from `db`, the snapshot the simulation ran on, and applying it to the resulting
+    /// state overlay and logs. `Ok(Some(_))` is a named refusal the
     /// RPC returns in place of the result. `block_gas_limit` bounds the cumulative gas a receipt at
     /// an unknown block position can carry. The default enforces nothing.
     fn rpc_check_success<DB: Database>(
         &self,
         _db: &mut DB,
+        _state: &revm::state::EvmState,
         _block_gas_limit: u64,
         _tx_type: u8,
         _logs: &[alloy_primitives::Log],
