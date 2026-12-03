@@ -22,8 +22,8 @@ use reth_tasks::Runtime;
 use reth_unicity_execution::{
     block::BlockProfile,
     bridge_receipts::{
-        receipt_trie_value_len, BridgeReceiptPins, EmitterRole, EmitterTable, BRIDGE_EMITTER_TABLE,
-        MAX_BRIDGE_RECEIPT_BYTES, PAID,
+        child_role_slot, receipt_trie_value_len, BridgeReceiptPins, EmitterRole, EmitterTable,
+        BRIDGE_EMITTER_TABLE, MAX_BRIDGE_RECEIPT_BYTES, PAID,
     },
     pairing::PairPins,
     rules::schedule_storage,
@@ -37,6 +37,8 @@ use std::sync::Arc;
 const GENESIS: &str = include_str!("../../execution/testdata/signed-beacon-genesis.json");
 const VAULT: Address = address!("3000000000000000000000000000000000000003");
 const RECOVERY: Address = address!("3000000000000000000000000000000000000004");
+const FACTORY: Address = address!("3000000000000000000000000000000000000005");
+const CHILD: Address = address!("3000000000000000000000000000000000000006");
 /// The `SealRegistry` assignment root epoch word (the rule is in force from root epoch 1).
 const ASSIGNMENT_ROOT_EPOCH_SLOT: B256 =
     b256!("52ff97c9251b51e7f509a2b0fc46b23b06051f0336a4c2214c3a1b91f9bd79ad");
@@ -67,6 +69,7 @@ async fn rpc_sizes_the_declared_type_at_the_4083_byte_boundary() -> eyre::Result
     let table = EmitterTable::new(vec![
         (VAULT, EmitterRole::NativeVault),
         (RECOVERY, EmitterRole::NativeRecovery),
+        (FACTORY, EmitterRole::Erc20Factory),
     ])?;
     let pins = BridgeReceiptPins {
         release_digest: B256::repeat_byte(0x55),
@@ -91,6 +94,7 @@ async fn rpc_sizes_the_declared_type_at_the_4083_byte_boundary() -> eyre::Result
     alloc[format!("{BRIDGE_EMITTER_TABLE:#x}")] =
         json!({ "balance": "0x0", "code": "0xfe", "storage": words });
     alloc[format!("{VAULT:#x}")] = json!({ "balance": "0x0", "code": emitter_code() });
+    alloc[format!("{CHILD:#x}")] = json!({ "balance": "0x0", "code": emitter_code() });
     let genesis: Genesis = serde_json::from_value(doc)?;
     let chain_spec = Arc::new(
         ChainSpecBuilder::default()
@@ -152,9 +156,9 @@ async fn rpc_sizes_the_declared_type_at_the_4083_byte_boundary() -> eyre::Result
     assert_eq!(size(0, over), MAX_BRIDGE_RECEIPT_BYTES, "the legacy receipt is one byte shorter");
     assert_eq!(size(2, over - 1), MAX_BRIDGE_RECEIPT_BYTES);
 
-    let request = |n: usize, typed: bool| {
+    let request = |to: Address, n: usize, typed: bool, overrides: Option<Value>| {
         let mut r = json!({
-            "to": format!("{VAULT:#x}"),
+            "to": format!("{to:#x}"),
             "data": format!("0x{}", alloy_primitives::hex::encode(vec![0x5a; n])),
             "gas": "0x1000000",
         });
@@ -164,24 +168,53 @@ async fn rpc_sizes_the_declared_type_at_the_4083_byte_boundary() -> eyre::Result
         let mut p = ArrayParams::new();
         p.insert(r).unwrap();
         p.insert(json!("latest")).unwrap();
+        if let Some(overrides) = overrides {
+            p.insert(overrides).unwrap();
+        }
         p
     };
+    // Override the factory's test code only. It writes role 3 and calls the child without
+    // emitting an activation log, so a refusal requires reading the simulated storage overlay.
+    let mut factory = vec![0x60, 3, 0x7f];
+    factory.extend_from_slice(&child_role_slot(CHILD).to_be_bytes::<32>());
+    factory.extend_from_slice(&[0x55, 0x36, 0x5f, 0x5f, 0x37]);
+    factory.extend_from_slice(&[0x5f, 0x5f, 0x36, 0x5f, 0x5f, 0x73]);
+    factory.extend_from_slice(CHILD.as_slice());
+    factory.extend_from_slice(&[0x5a, 0xf1, 0x50, 0x00]);
+    let overrides = json!({
+        format!("{FACTORY:#x}"): { "code": format!("0x{}", alloy_primitives::hex::encode(factory)) }
+    });
     let refused = |r: Result<Value, ClientError>| match r {
         Err(ClientError::Call(e)) => e.code() == -32055,
         _ => false,
     };
     for method in ["eth_call", "eth_estimateGas"] {
         assert!(
-            refused(client.request::<Value, _>(method, request(over, true)).await),
+            refused(client.request::<Value, _>(method, request(VAULT, over, true, None)).await),
             "{method}: a declared type-2 request one byte over the limit is refused"
         );
         assert!(
-            client.request::<Value, _>(method, request(over - 1, true)).await.is_ok(),
+            client.request::<Value, _>(method, request(VAULT, over - 1, true, None)).await.is_ok(),
             "{method}: a declared type-2 request at the limit passes"
         );
         assert!(
-            client.request::<Value, _>(method, request(over, false)).await.is_ok(),
+            client.request::<Value, _>(method, request(VAULT, over, false, None)).await.is_ok(),
             "{method}: the same request without a declared type is sized as legacy, at the limit"
+        );
+        assert!(
+            refused(
+                client
+                    .request::<Value, _>(
+                        method,
+                        request(FACTORY, over, true, Some(overrides.clone()))
+                    )
+                    .await
+            ),
+            "{method}: the new child role is visible before commit"
+        );
+        assert!(
+            client.request::<Value, _>(method, request(CHILD, over, true, None)).await.is_ok(),
+            "{method}: simulating registration did not change the snapshot"
         );
     }
     Ok(())

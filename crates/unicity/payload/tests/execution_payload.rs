@@ -5821,7 +5821,12 @@ mod bridge_receipt_builder {
         let chain_spec = Arc::new(ChainSpec::from_genesis(genesis));
         let parent =
             Arc::new(SealedHeader::new(chain_spec.genesis_header().clone(), genesis_hash()));
-        let table = EmitterTable::new(vec![(VAULT, EmitterRole::NativeVault)]).unwrap();
+        let table = EmitterTable::new(vec![
+            (VAULT, EmitterRole::NativeVault),
+            (Address::repeat_byte(0xc2), EmitterRole::NativeRecovery),
+            (Address::repeat_byte(0xc3), EmitterRole::Erc20Factory),
+        ])
+        .unwrap();
         let entry = ScheduleEntry {
             rule_id: bridge_receipt_rule_id(),
             release_digest: B256::repeat_byte(0x55),

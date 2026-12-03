@@ -1,4 +1,4 @@
-//! The bridge-receipt limit (bft-core#1355, `briefs/design-1355.md` revision 2).
+//! The bridge-receipt limit (bft-core#1457).
 //!
 //! A successful ordinary transaction whose surviving logs include a proof-bearing event from a
 //! pinned bridge emitter is valid in a block only if its canonical receipt trie value (the EIP-2718
@@ -7,8 +7,9 @@
 //! long, its receipt type is legacy, 1 or 2, and its zero-based block index fits a `u32`.
 //!
 //! - The emitter table is an immutable genesis account ([`BRIDGE_EMITTER_TABLE`]) whose code is a
-//!   single `INVALID` byte and whose storage lists `(role, address)` entries. Its digest is pinned
-//!   by the generation profile and checked whenever the rule is active.
+//!   single `INVALID` byte and whose storage pins the native vault, native recovery and ERC20
+//!   factory. Its digest is checked whenever the rule is active. The factory's slot-zero mapping
+//!   resolves the roles of its children in the transaction's resulting state.
 //! - The rule ([`BRIDGE_RECEIPT_RULE_NAME`]) is activated at genesis in VR slot `activations[0]` as
 //!   a latched epoch-1 entry with change id 1. A node configured with [`BridgeReceiptPins`]
 //!   requires exactly that entry, and the table digest, at every parent it executes on.
@@ -18,11 +19,11 @@
 use crate::rules::{self, EntryState, RuleError, RuleSet, ScheduleEntry};
 use alloy_evm::InvalidTxError;
 use alloy_primitives::{address, b256, keccak256, Address, Log, B256, U256};
-use revm::Database;
-use std::{error::Error, fmt};
+use revm::{state::EvmState, Database};
+use std::{collections::HashMap, error::Error, fmt};
 
-/// Name of the rule (`unicity.rule/bridge-receipt-limit-v1`).
-pub const BRIDGE_RECEIPT_RULE_NAME: &str = "bridge-receipt-limit-v1";
+/// Name of the rule (`unicity.rule/bridge-receipt-limit-v2`).
+pub const BRIDGE_RECEIPT_RULE_NAME: &str = "bridge-receipt-limit-v2";
 
 /// `R`: the most bytes the canonical receipt trie value of a protected transaction may take. A
 /// `u32` index adds at most 13 bytes of trie leaf framing, so the leaf fits 4,096 bytes.
@@ -38,8 +39,7 @@ pub const BRIDGE_EMITTER_TABLE_CODE: [u8; 1] = [0xfe];
 pub const BRIDGE_EMITTER_TABLE_CODE_HASH: B256 =
     b256!("bcc90f2d6dada5b18e155c17a1c0a55920aae94f39857d39d0d8ed07ae8f228b");
 
-/// The most entries the table may hold.
-pub const MAX_EMITTERS: usize = 32;
+const STATIC_EMITTERS: usize = 3;
 
 /// Domain prefix of the table digest.
 pub const EMITTER_TABLE_DOMAIN: &[u8] = b"unicity.bridge-emitters.v1";
@@ -78,8 +78,8 @@ impl EmitterRole {
         })
     }
 
-    /// Whether the table may hold at most one entry of this role.
-    pub const fn singleton(self) -> bool {
+    /// Whether this role is pinned in the immutable genesis table.
+    const fn is_static(self) -> bool {
         matches!(self, Self::NativeVault | Self::NativeRecovery | Self::Erc20Factory)
     }
 
@@ -220,7 +220,7 @@ impl BridgeReceiptPins {
 }
 
 /// The pinned emitters, ascending by address.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmitterTable {
     entries: Vec<(Address, EmitterRole)>,
 }
@@ -234,8 +234,8 @@ impl EmitterTable {
     }
 
     fn validate(entries: &[(Address, EmitterRole)]) -> Result<(), BridgeProfileError> {
-        if entries.is_empty() || entries.len() > MAX_EMITTERS {
-            return Err(BridgeProfileError::Table("entry count outside 1..=32"));
+        if entries.len() != STATIC_EMITTERS {
+            return Err(BridgeProfileError::Table("expected exactly three static emitters"));
         }
         for pair in entries.windows(2) {
             if pair[0].0 >= pair[1].0 {
@@ -246,8 +246,8 @@ impl EmitterTable {
             if address.is_zero() || *address == BRIDGE_EMITTER_TABLE {
                 return Err(BridgeProfileError::Table("zero or reserved emitter address"));
             }
-            if role.singleton() && entries.iter().filter(|(_, r)| r == role).count() > 1 {
-                return Err(BridgeProfileError::Table("duplicate singleton role"));
+            if !role.is_static() || entries.iter().filter(|(_, r)| r == role).count() != 1 {
+                return Err(BridgeProfileError::Table("expected one emitter for each static role"));
             }
         }
         Ok(())
@@ -270,7 +270,8 @@ impl EmitterTable {
 
     /// `keccak256(domain ‖ u8 count ‖ (address ‖ u8 role)*)`, entries ascending by address.
     pub fn digest(&self) -> B256 {
-        let mut preimage = Vec::with_capacity(EMITTER_TABLE_DOMAIN.len() + 1 + 21 * MAX_EMITTERS);
+        let mut preimage =
+            Vec::with_capacity(EMITTER_TABLE_DOMAIN.len() + 1 + 21 * STATIC_EMITTERS);
         preimage.extend_from_slice(EMITTER_TABLE_DOMAIN);
         preimage.push(self.entries.len() as u8);
         for (address, role) in &self.entries {
@@ -291,10 +292,10 @@ impl EmitterTable {
             return Err(BridgeProfileError::TableCode(code_hash));
         }
         let count = db.storage(BRIDGE_EMITTER_TABLE, U256::ZERO).map_err(db_err)?;
-        let count = usize::try_from(count)
-            .ok()
-            .filter(|c| (1..=MAX_EMITTERS).contains(c))
-            .ok_or(BridgeProfileError::Table("entry count outside 1..=32"))?;
+        if count != U256::from(STATIC_EMITTERS) {
+            return Err(BridgeProfileError::Table("expected exactly three static emitters"));
+        }
+        let count = STATIC_EMITTERS;
         let mut entries = Vec::with_capacity(count);
         for i in 0..count {
             let word = db.storage(BRIDGE_EMITTER_TABLE, U256::from(i + 1)).map_err(db_err)?;
@@ -307,14 +308,55 @@ impl EmitterTable {
         Ok(Self { entries })
     }
 
-    /// Whether `log` is a protected event: a pinned emitter and one of its role's topics.
-    pub fn matches(&self, log: &Log) -> bool {
-        let Some(topic0) = log.data.topics().first() else { return false };
-        match self.entries.binary_search_by_key(&log.address, |(a, _)| *a) {
-            Ok(i) => self.entries[i].1.topics().contains(topic0),
-            Err(_) => false,
+    fn role(&self, address: Address) -> Option<EmitterRole> {
+        self.entries.binary_search_by_key(&address, |(a, _)| *a).ok().map(|i| self.entries[i].1)
+    }
+
+    fn factory(&self) -> Address {
+        self.entries
+            .iter()
+            .find(|(_, role)| *role == EmitterRole::Erc20Factory)
+            .expect("validated table has a factory")
+            .0
+    }
+}
+
+/// Factory storage slot for `childRole[child]` at mapping base slot zero.
+pub fn child_role_slot(child: Address) -> U256 {
+    let mut preimage = [0; 64];
+    preimage[12..32].copy_from_slice(child.as_slice());
+    U256::from_be_bytes(keccak256(preimage).0)
+}
+
+fn child_topic_role(topic: &B256) -> Option<EmitterRole> {
+    if ERC20_VAULT_TOPICS.contains(topic) {
+        Some(EmitterRole::Erc20Vault)
+    } else if RECOVERY_TOPICS.contains(topic) {
+        Some(EmitterRole::Erc20Recovery)
+    } else {
+        None
+    }
+}
+
+fn resulting_role<DB: Database>(
+    db: &mut DB,
+    state: &EvmState,
+    factory: Address,
+    child: Address,
+) -> Result<U256, BridgeProfileError> {
+    let slot = child_role_slot(child);
+    if let Some(account) = state.get(&factory) {
+        if account.is_selfdestructed() {
+            return Ok(U256::ZERO);
+        }
+        if let Some(value) = account.storage.get(&slot) {
+            return Ok(value.present_value());
+        }
+        if account.is_created() {
+            return Ok(U256::ZERO);
         }
     }
+    db.storage(factory, slot).map_err(|e| BridgeProfileError::Database(format!("{e:?}")))
 }
 
 fn entry_word(address: Address, role: EmitterRole) -> U256 {
@@ -351,32 +393,58 @@ impl BridgeReceiptRule {
         &self.table
     }
 
-    /// Checks one successful transaction's final logs at its block position. `Ok(None)`: no
-    /// protected event, the rule does not apply. `Ok(Some(len))`: protected and within the limit.
-    pub fn check(
+    /// Returns a violation for a protected receipt. Reads child roles only when the receipt
+    /// would violate the envelope. A state read failure is an execution error.
+    pub fn check<DB: Database>(
         &self,
+        db: &mut DB,
+        state: &EvmState,
         tx_type: u8,
         index: u64,
         cumulative_gas_used: u64,
         logs: &[Log],
-    ) -> Result<Option<usize>, BridgeReceiptViolation> {
-        if !logs.iter().any(|log| self.table.matches(log)) {
+    ) -> Result<Option<BridgeReceiptViolation>, BridgeProfileError> {
+        let candidates = || {
+            logs.iter().filter_map(|log| {
+                let topic = log.data.topics().first()?;
+                let role = self.table.role(log.address);
+                let matching_role = match role {
+                    Some(role) => role.topics().contains(topic).then_some(role),
+                    None => child_topic_role(topic),
+                }?;
+                Some((log.address, matching_role))
+            })
+        };
+        if candidates().next().is_none() {
             return Ok(None);
         }
-        if !matches!(tx_type, 0..=2) {
-            return Err(BridgeReceiptViolation::ReceiptType(tx_type));
+        let violation = if !matches!(tx_type, 0..=2) {
+            BridgeReceiptViolation::ReceiptType(tx_type)
+        } else if index > u64::from(u32::MAX) {
+            BridgeReceiptViolation::Index(index)
+        } else {
+            let length = receipt_trie_value_len(tx_type, true, cumulative_gas_used, logs);
+            if length <= MAX_BRIDGE_RECEIPT_BYTES {
+                return Ok(None);
+            }
+            BridgeReceiptViolation::Oversize { length, limit: MAX_BRIDGE_RECEIPT_BYTES }
+        };
+        if candidates().any(|(_, role)| role.is_static()) {
+            return Ok(Some(violation));
         }
-        if index > u64::from(u32::MAX) {
-            return Err(BridgeReceiptViolation::Index(index));
+        let factory = self.table.factory();
+        let mut roles = HashMap::new();
+        for (address, role) in candidates() {
+            use std::collections::hash_map::Entry;
+            let value = match roles.entry(address) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => *entry.insert(resulting_role(db, state, factory, address)?),
+            };
+            if value == U256::from(role as u8) {
+                return Ok(Some(violation));
+            }
         }
-        let length = receipt_trie_value_len(tx_type, true, cumulative_gas_used, logs);
-        if length > MAX_BRIDGE_RECEIPT_BYTES {
-            return Err(BridgeReceiptViolation::Oversize {
-                length,
-                limit: MAX_BRIDGE_RECEIPT_BYTES,
-            });
-        }
-        Ok(Some(length))
+        Ok(None)
     }
 }
 
@@ -579,6 +647,9 @@ pub fn verify_chain_spec_genesis(
         }
     }
     let table = verify_genesis(&mut db, rules, pins)?;
+    if chain.genesis().alloc.contains_key(&table.factory()) {
+        return Err(BridgeProfileError::Table("the factory must be absent at genesis"));
+    }
     // the table account holds exactly the table: no other storage word, no balance or nonce
     let account = chain
         .genesis()
@@ -609,6 +680,7 @@ pub const RPC_RECEIPT_LIMIT_CODE: i32 = -32_055;
 /// Conservative near the limit; the builder and the importer use the exact prefix.
 pub fn rpc_projection<DB: Database>(
     db: &mut DB,
+    state: &EvmState,
     max_cumulative_gas: u64,
     pins: Option<BridgeReceiptPins>,
     tx_type: u8,
@@ -619,7 +691,7 @@ pub fn rpc_projection<DB: Database>(
         rules::UnicityRules::global().resolve(db, crate::VALIDATOR_REGISTRY, epoch)?;
     // the executor's own resolution: the expected latched tuple and the pinned table, or an error
     let Some(rule) = resolve_for_block(db, &active, pins)? else { return Ok(None) };
-    Ok(rule.check(tx_type, 0, max_cumulative_gas, logs).err().map(|violation| {
+    Ok(rule.check(db, state, tx_type, 0, max_cumulative_gas, logs)?.map(|violation| {
         let mut data = vec![
             ("limit", MAX_BRIDGE_RECEIPT_BYTES as u64),
             ("projectedCumulativeGas", max_cumulative_gas),
@@ -722,6 +794,7 @@ mod tests {
     use alloy_primitives::{Bytes, LogData};
 
     const VAULT: Address = address!("00000000000000000000000000000000000000a1");
+    const FACTORY: Address = Address::new([0xf5; 20]);
     const RECOVERY: Address = address!("00000000000000000000000000000000000000a2");
     const OTHER: Address = address!("00000000000000000000000000000000000000b1");
 
@@ -764,8 +837,27 @@ mod tests {
         EmitterTable::new(vec![
             (VAULT, EmitterRole::NativeVault),
             (RECOVERY, EmitterRole::NativeRecovery),
+            (FACTORY, EmitterRole::Erc20Factory),
         ])
         .unwrap()
+    }
+
+    fn check_static(
+        tx_type: u8,
+        index: u64,
+        gas: u64,
+        logs: &[Log],
+    ) -> Option<BridgeReceiptViolation> {
+        BridgeReceiptRule::new(table())
+            .check(
+                &mut revm::database::EmptyDB::default(),
+                &EvmState::default(),
+                tx_type,
+                index,
+                gas,
+                logs,
+            )
+            .unwrap()
     }
 
     #[test]
@@ -774,7 +866,7 @@ mod tests {
             assert_eq!(keccak256(signature), topic, "{signature}");
         }
         assert_eq!(keccak256(BRIDGE_EMITTER_TABLE_CODE), BRIDGE_EMITTER_TABLE_CODE_HASH);
-        assert_eq!(bridge_receipt_rule_id(), keccak256("unicity.rule/bridge-receipt-limit-v1"));
+        assert_eq!(bridge_receipt_rule_id(), keccak256("unicity.rule/bridge-receipt-limit-v2"));
     }
 
     /// The length function against both receipt-root encoders over every accepted type, the
@@ -844,19 +936,18 @@ mod tests {
 
     #[test]
     fn boundary_widths_4082_4083_4084() {
-        let rule = BridgeReceiptRule::new(table());
         for ty in [0u8, 1, 2] {
             for (target, ok) in [(4082, true), (4083, true), (4084, false)] {
                 let logs = sized(target, ty, 21_000);
                 let tx_type = TxType::try_from(ty).unwrap();
                 assert_eq!(encoded(tx_type, true, 21_000, &logs).len(), target);
-                let result = rule.check(ty, 0, 21_000, &logs);
+                let result = check_static(ty, 0, 21_000, &logs);
                 if ok {
-                    assert_eq!(result, Ok(Some(target)));
+                    assert_eq!(result, None);
                 } else {
                     assert_eq!(
                         result,
-                        Err(BridgeReceiptViolation::Oversize { length: 4084, limit: 4083 })
+                        Some(BridgeReceiptViolation::Oversize { length: 4084, limit: 4083 })
                     );
                 }
             }
@@ -867,7 +958,6 @@ mod tests {
     /// revert): one more RLP byte, 4,083 then 4,084 bytes.
     #[test]
     fn cumulative_gas_width_moves_the_decision() {
-        let rule = BridgeReceiptRule::new(table());
         let low = 16_777_215;
         let high = low + 21_004;
         assert_eq!(high, 16_798_219);
@@ -875,26 +965,25 @@ mod tests {
         let logs = sized(4083, 2, low);
         assert_eq!(encoded(TxType::Eip1559, true, low, &logs).len(), 4083);
         assert_eq!(encoded(TxType::Eip1559, true, high, &logs).len(), 4084);
-        assert_eq!(rule.check(2, 3, low, &logs), Ok(Some(4083)));
+        assert_eq!(check_static(2, 3, low, &logs), None);
         assert_eq!(
-            rule.check(2, 4, high, &logs),
-            Err(BridgeReceiptViolation::Oversize { length: 4084, limit: 4083 })
+            check_static(2, 4, high, &logs),
+            Some(BridgeReceiptViolation::Oversize { length: 4084, limit: 4083 })
         );
     }
 
     #[test]
     fn only_pinned_emitters_with_their_topics_trigger() {
-        let rule = BridgeReceiptRule::new(table());
         let big = vec![7u8; 5000];
         // same topic from an unpinned address
-        assert_eq!(rule.check(2, 0, 1, &[log(OTHER, vec![PAID], big.clone())]), Ok(None));
+        assert_eq!(check_static(2, 0, 1, &[log(OTHER, vec![PAID], big.clone())]), None);
         // a pinned address with an unrelated topic
-        assert_eq!(rule.check(2, 0, 1, &[log(VAULT, vec![B256::ZERO], big.clone())]), Ok(None));
+        assert_eq!(check_static(2, 0, 1, &[log(VAULT, vec![B256::ZERO], big.clone())]), None);
         // a recovery topic from the vault and a vault topic from the recovery
-        assert_eq!(rule.check(2, 0, 1, &[log(VAULT, vec![NB2_GAP11], big.clone())]), Ok(None));
-        assert_eq!(rule.check(2, 0, 1, &[log(RECOVERY, vec![PAID], big.clone())]), Ok(None));
+        assert_eq!(check_static(2, 0, 1, &[log(VAULT, vec![NB2_GAP11], big.clone())]), None);
+        assert_eq!(check_static(2, 0, 1, &[log(RECOVERY, vec![PAID], big.clone())]), None);
         // no topics
-        assert_eq!(rule.check(2, 0, 1, &[log(VAULT, vec![], big)]), Ok(None));
+        assert_eq!(check_static(2, 0, 1, &[log(VAULT, vec![], big)]), None);
         // unrelated logs before and after a match all count, once, against the whole receipt
         let logs = vec![
             log(OTHER, vec![], vec![1; 2000]),
@@ -905,28 +994,98 @@ mod tests {
         let length = receipt_trie_value_len(2, true, 1, &logs);
         assert!(length > MAX_BRIDGE_RECEIPT_BYTES);
         assert_eq!(
-            rule.check(2, 0, 1, &logs),
-            Err(BridgeReceiptViolation::Oversize { length, limit: MAX_BRIDGE_RECEIPT_BYTES })
+            check_static(2, 0, 1, &logs),
+            Some(BridgeReceiptViolation::Oversize { length, limit: MAX_BRIDGE_RECEIPT_BYTES })
         );
-        assert_eq!(
-            rule.check(2, 0, 1, &logs[1..3]),
-            Ok(Some(receipt_trie_value_len(2, true, 1, &logs[1..3])))
-        );
+        assert_eq!(check_static(2, 0, 1, &logs[1..3]), None);
     }
 
     #[test]
     fn receipt_type_and_index_bounds() {
-        let rule = BridgeReceiptRule::new(table());
         let logs = [log(VAULT, vec![DEPOSITED], vec![])];
-        assert_eq!(rule.check(4, 0, 1, &logs), Err(BridgeReceiptViolation::ReceiptType(4)));
-        assert_eq!(rule.check(3, 0, 1, &logs), Err(BridgeReceiptViolation::ReceiptType(3)));
+        assert_eq!(check_static(4, 0, 1, &logs), Some(BridgeReceiptViolation::ReceiptType(4)));
+        assert_eq!(check_static(3, 0, 1, &logs), Some(BridgeReceiptViolation::ReceiptType(3)));
         // a small type-4 receipt without a bridge event is untouched
-        assert_eq!(rule.check(4, 0, 1, &[log(OTHER, vec![PAID], vec![])]), Ok(None));
-        assert!(rule.check(0, u64::from(u32::MAX), 1, &logs).unwrap().is_some());
+        assert_eq!(check_static(4, 0, 1, &[log(OTHER, vec![PAID], vec![])]), None);
+        assert!(check_static(0, u64::from(u32::MAX), 1, &logs).is_none());
         assert_eq!(
-            rule.check(0, u64::from(u32::MAX) + 1, 1, &logs),
-            Err(BridgeReceiptViolation::Index(u64::from(u32::MAX) + 1))
+            check_static(0, u64::from(u32::MAX) + 1, 1, &logs),
+            Some(BridgeReceiptViolation::Index(u64::from(u32::MAX) + 1))
         );
+    }
+
+    #[test]
+    fn child_role_uses_the_resulting_word_and_reads_only_needed_slots() {
+        use revm::{
+            database_interface::ErasedError,
+            state::{AccountInfo, Bytecode, EvmStorageSlot},
+        };
+
+        struct Slots {
+            role: U256,
+            reads: usize,
+            fail: bool,
+        }
+
+        impl Database for Slots {
+            type Error = ErasedError;
+
+            fn storage(&mut self, address: Address, slot: U256) -> Result<U256, Self::Error> {
+                assert_eq!(address, FACTORY);
+                assert_eq!(slot, child_role_slot(OTHER));
+                self.reads += 1;
+                if self.fail {
+                    return Err(ErasedError::new(std::io::Error::other("factory role unavailable")));
+                }
+                Ok(self.role)
+            }
+
+            fn basic(&mut self, _: Address) -> Result<Option<AccountInfo>, Self::Error> {
+                unreachable!()
+            }
+
+            fn code_by_hash(&mut self, _: B256) -> Result<Bytecode, Self::Error> {
+                unreachable!()
+            }
+
+            fn block_hash(&mut self, _: u64) -> Result<B256, Self::Error> {
+                unreachable!()
+            }
+        }
+
+        assert_eq!(
+            child_role_slot(Address::with_last_byte(1)).to_be_bytes::<32>(),
+            b256!("ada5013122d395ba3c54772283fb069b10426056ef8ca54750cb9bb552a59e7d").0
+        );
+        let rule = BridgeReceiptRule::new(table());
+        let logs =
+            [log(OTHER, vec![ERC20_DEPOSITED], vec![1; 5000]), log(OTHER, vec![PAID], vec![])];
+        let empty = EvmState::default();
+        let mut db = Slots { role: U256::ZERO, reads: 0, fail: false };
+        assert_eq!(rule.check(&mut db, &empty, 2, 0, 1, &logs), Ok(None));
+        assert_eq!(db.reads, 1, "both candidate logs share one factory lookup");
+        db.role = U256::from(4);
+        assert_eq!(rule.check(&mut db, &empty, 2, 0, 1, &logs), Ok(None));
+        db.role = U256::from(3) | (U256::from(1) << 255);
+        assert_eq!(rule.check(&mut db, &empty, 2, 0, 1, &logs), Ok(None));
+        db.role = U256::from(3);
+        assert!(rule.check(&mut db, &empty, 2, 0, 1, &logs).unwrap().is_some());
+
+        let mut post = EvmState::default();
+        db.role = U256::ZERO;
+        post.entry(FACTORY).or_default().storage.insert(
+            child_role_slot(OTHER),
+            EvmStorageSlot::new_changed(U256::ZERO, U256::from(3), Default::default()),
+        );
+        db.fail = true;
+        assert!(rule.check(&mut db, &post, 2, 0, 1, &logs).unwrap().is_some());
+        assert!(matches!(
+            rule.check(&mut db, &empty, 2, 0, 1, &logs),
+            Err(BridgeProfileError::Database(_))
+        ));
+        let reads = db.reads;
+        assert_eq!(rule.check(&mut db, &empty, 2, 0, 1, &logs[1..]), Ok(None));
+        assert_eq!(db.reads, reads, "a receipt within the envelope never reads child roles");
     }
 
     #[test]
@@ -935,26 +1094,26 @@ mod tests {
             database::{CacheDB, EmptyDB},
             state::{AccountInfo, Bytecode},
         };
-        assert!(EmitterTable::new(vec![]).is_err());
-        assert!(EmitterTable::new(vec![
-            (VAULT, EmitterRole::NativeVault),
-            (VAULT, EmitterRole::Erc20Vault)
-        ])
-        .is_err());
-        assert!(EmitterTable::new(vec![
-            (VAULT, EmitterRole::NativeVault),
-            (OTHER, EmitterRole::NativeVault)
-        ])
-        .is_err());
-        assert!(EmitterTable::new(vec![(Address::ZERO, EmitterRole::NativeVault)]).is_err());
-        assert!(EmitterTable::new(vec![
-            (VAULT, EmitterRole::Erc20Vault),
-            (OTHER, EmitterRole::Erc20Vault)
-        ])
-        .is_ok());
-        let too_many: Vec<_> =
-            (1..=33u8).map(|i| (Address::repeat_byte(i), EmitterRole::Erc20Vault)).collect();
-        assert!(EmitterTable::new(too_many).is_err());
+        let valid = table();
+        let mut entries = valid.entries().to_vec();
+        entries.pop();
+        assert!(EmitterTable::new(entries.clone()).is_err());
+        entries.push((VAULT, EmitterRole::Erc20Factory));
+        assert!(EmitterTable::new(entries).is_err());
+        for (addr, role) in [
+            (Address::ZERO, EmitterRole::Erc20Factory),
+            (BRIDGE_EMITTER_TABLE, EmitterRole::Erc20Factory),
+            (FACTORY, EmitterRole::NativeVault),
+            (FACTORY, EmitterRole::Erc20Vault),
+            (FACTORY, EmitterRole::Erc20Recovery),
+        ] {
+            let entries = valid
+                .entries()
+                .iter()
+                .map(|(a, r)| if *r == EmitterRole::Erc20Factory { (addr, role) } else { (*a, *r) })
+                .collect();
+            assert!(EmitterTable::new(entries).is_err());
+        }
 
         let t = table();
         let mut db = CacheDB::new(EmptyDB::default());
@@ -971,7 +1130,7 @@ mod tests {
         assert_eq!(EmitterTable::read(&mut db).unwrap(), t);
         // a trailing word, a bad role and reserved bytes are refused
         let mut bad = db.clone();
-        bad.insert_account_storage(BRIDGE_EMITTER_TABLE, U256::from(3), U256::from(1)).unwrap();
+        bad.insert_account_storage(BRIDGE_EMITTER_TABLE, U256::from(4), U256::from(1)).unwrap();
         assert!(EmitterTable::read(&mut bad).is_err());
         let mut bad = db.clone();
         bad.insert_account_storage(BRIDGE_EMITTER_TABLE, U256::from(1), U256::from(9) << 160)
@@ -988,7 +1147,8 @@ mod tests {
         // the digest is order-independent input but binds every entry and role
         let other = EmitterTable::new(vec![
             (VAULT, EmitterRole::NativeVault),
-            (RECOVERY, EmitterRole::Erc20Recovery),
+            (RECOVERY, EmitterRole::NativeRecovery),
+            (Address::repeat_byte(0xb4), EmitterRole::Erc20Factory),
         ])
         .unwrap();
         assert_ne!(t.digest(), other.digest());
@@ -1021,33 +1181,52 @@ mod tests {
         // before the assignment reaches epoch 1 the rule is not in force (and the pins then
         // fail closed, as the executor does)
         let big = [log(VAULT, vec![PAID], vec![1; 4_000])];
-        assert!(rpc_projection(&mut db, 30_000_000, None, 2, &big).unwrap().is_none());
-        assert!(rpc_projection(&mut db, 30_000_000, p, 2, &big).is_err());
+        assert!(rpc_projection(&mut db, &EvmState::default(), 30_000_000, None, 2, &big)
+            .unwrap()
+            .is_none());
+        assert!(rpc_projection(&mut db, &EvmState::default(), 30_000_000, p, 2, &big).is_err());
         db.insert_account_storage(
             crate::SEAL_REGISTRY,
             U256::from_be_bytes(crate::ASSIGNMENT_ROOT_EPOCH_SLOT.0),
             U256::from(1),
         )
         .unwrap();
-        let refusal = rpc_projection(&mut db, 30_000_000, p, 2, &big).unwrap().unwrap();
+        let refusal =
+            rpc_projection(&mut db, &EvmState::default(), 30_000_000, p, 2, &big).unwrap().unwrap();
         assert_eq!(refusal.code, RPC_RECEIPT_LIMIT_CODE);
         assert!(refusal.message.contains("bridge receipt limit exceeded"));
         assert!(refusal.data.contains(&("limit", 4083)));
         assert!(refusal.data.iter().any(|(k, v)| *k == "length" && *v > 4083));
-        assert!(rpc_projection(&mut db, 30_000_000, p, 2, &[log(VAULT, vec![PAID], vec![1; 100])])
-            .unwrap()
-            .is_none());
+        assert!(rpc_projection(
+            &mut db,
+            &EvmState::default(),
+            30_000_000,
+            p,
+            2,
+            &[log(VAULT, vec![PAID], vec![1; 100])]
+        )
+        .unwrap()
+        .is_none());
         // a type-4 receipt with a bridge event is named too
-        assert!(rpc_projection(&mut db, 30_000_000, p, 4, &[log(VAULT, vec![PAID], vec![])])
-            .unwrap()
-            .is_some());
+        assert!(rpc_projection(
+            &mut db,
+            &EvmState::default(),
+            30_000_000,
+            p,
+            4,
+            &[log(VAULT, vec![PAID], vec![])]
+        )
+        .unwrap()
+        .is_some());
         // the projection holds the snapshot to the node's expected profile: no pins, a wrong
         // release or a wrong table digest is an error, not a pass
-        assert!(rpc_projection(&mut db, 30_000_000, None, 2, &big).is_err());
+        assert!(rpc_projection(&mut db, &EvmState::default(), 30_000_000, None, 2, &big).is_err());
         let wrong = BridgeReceiptPins { release_digest: B256::repeat_byte(2), ..pins };
-        assert!(rpc_projection(&mut db, 30_000_000, Some(wrong), 2, &big).is_err());
+        assert!(rpc_projection(&mut db, &EvmState::default(), 30_000_000, Some(wrong), 2, &big)
+            .is_err());
         let wrong = BridgeReceiptPins { table_digest: B256::repeat_byte(2), ..pins };
-        assert!(rpc_projection(&mut db, 30_000_000, Some(wrong), 2, &big).is_err());
+        assert!(rpc_projection(&mut db, &EvmState::default(), 30_000_000, Some(wrong), 2, &big)
+            .is_err());
         // a snapshot without the expected activation (empty schedule) is an error, not a pass
         let mut bare = CacheDB::new(EmptyDB::default());
         bare.insert_account_info(
@@ -1064,17 +1243,21 @@ mod tests {
             U256::from(1),
         )
         .unwrap();
-        assert!(rpc_projection(&mut bare, 30_000_000, p, 2, &big).is_err());
+        assert!(rpc_projection(&mut bare, &EvmState::default(), 30_000_000, p, 2, &big).is_err());
         // each one-byte width boundary of the projected ordinary cumulative gas decides the same
         // receipt as the executor would at that cumulative gas
         for boundary in [0x80u64, 0x100, 0x1_0000, 0x100_0000, 0x1_0000_0000] {
             let logs = sized(4083, 2, boundary - 1);
             assert!(
-                rpc_projection(&mut db, boundary - 1, p, 2, &logs).unwrap().is_none(),
+                rpc_projection(&mut db, &EvmState::default(), boundary - 1, p, 2, &logs)
+                    .unwrap()
+                    .is_none(),
                 "{boundary}"
             );
             assert!(
-                rpc_projection(&mut db, boundary, p, 2, &logs).unwrap().is_some(),
+                rpc_projection(&mut db, &EvmState::default(), boundary, p, 2, &logs)
+                    .unwrap()
+                    .is_some(),
                 "{boundary}"
             );
         }
@@ -1231,15 +1414,16 @@ mod tests {
         let t = EmitterTable::new(vec![
             (Address::repeat_byte(0xa2), EmitterRole::NativeRecovery),
             (Address::repeat_byte(0xa1), EmitterRole::NativeVault),
+            (Address::repeat_byte(0xa3), EmitterRole::Erc20Factory),
         ])
         .unwrap();
         assert_eq!(
             t.digest(),
-            b256!("41984ee4a0cd883ec55e15ea55472ba505a47f5208de29b349459751750819b3")
+            b256!("86fe3403a2430cb07d95dfec7a0ed21c4df9dc1140c41382f41813794e825d92")
         );
         assert_eq!(
             bridge_receipt_rule_id(),
-            b256!("56165c67754f0de35029df351bf50c2138ba2007bddfeb14004e265297773420")
+            b256!("2d85a60da0b677fda77ca9bb382151be671ebc1cded123ab901e7d64d0670b94")
         );
     }
 

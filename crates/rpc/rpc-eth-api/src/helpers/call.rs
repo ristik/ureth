@@ -309,7 +309,13 @@ pub trait EthCall: EstimateCall + Call + LoadPendingBlock + LoadBlock + FullEthA
                         if let revm::context::result::ExecutionResult::Success { logs, .. } =
                             &res.result
                         {
-                            this.check_simulated_success(db, block_gas_limit, tx_type, logs)?;
+                            this.check_simulated_success(
+                                db,
+                                &res.state,
+                                block_gas_limit,
+                                tx_type,
+                                logs,
+                            )?;
                         }
                         Ok(res)
                     },
@@ -558,11 +564,12 @@ pub trait Call:
     fn check_simulated_success<DB: reth_evm::Database>(
         &self,
         db: &mut DB,
+        state: &revm::state::EvmState,
         block_gas_limit: u64,
         tx_type: u8,
         logs: &[alloy_primitives::Log],
     ) -> Result<(), Self::Error> {
-        match self.evm_config().rpc_check_success(db, block_gas_limit, tx_type, logs) {
+        match self.evm_config().rpc_check_success(db, state, block_gas_limit, tx_type, logs) {
             Ok(None) => Ok(()),
             Ok(Some(refusal)) => {
                 let data: serde_json::Map<String, serde_json::Value> =
