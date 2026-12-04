@@ -37,6 +37,8 @@ enum Request {
     #[serde(rename_all = "camelCase")]
     Next {
         round: u64,
+        #[serde(default)]
+        attempt: u8,
         root_epoch: u64,
         parent_hash: B256,
         parent_number: u64,
@@ -88,6 +90,7 @@ fn answer(request: Request) -> serde_json::Value {
         }
         Request::Next {
             round,
+            attempt,
             root_epoch,
             parent_hash,
             parent_number,
@@ -124,7 +127,8 @@ fn answer(request: Request) -> serde_json::Value {
                     root_round: round,
                     root_epoch,
                     reference_time: UC_TIME + round,
-                    tree_root: B256::repeat_byte(0xc0),
+                    // Give a retried synthetic build its own commitment and payload ID.
+                    tree_root: B256::repeat_byte(0xc0u8.saturating_add(attempt)),
                     input_record_version: 1,
                     input_record: InputRecordV2 {
                         round: round.saturating_sub(1),

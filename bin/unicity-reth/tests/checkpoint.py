@@ -220,6 +220,7 @@ class Producer:
 
     def __init__(self, cfg, node):
         self.cfg, self.node, self.nonce = cfg, node, 0
+        self.pending = []
         genesis = node.block(0)
         self.genesis = self.parent = genesis["hash"]
         self.timestamp, self.number = int(genesis["timestamp"], 16), 0
@@ -227,18 +228,25 @@ class Producer:
 
     def send(self, to, data="", value=0, gas=200_000, price=20_000_000_000):
         raw = H("tx", nonce=self.nonce, to=to, value=hex(value), data="0x" + data, gas=gas, gasPrice=price)["raw"]
+        tx_hash = self.node.rpc("eth_sendRawTransaction", raw)
         self.nonce += 1
-        return self.node.rpc("eth_sendRawTransaction", raw)
+        self.pending.append((tx_hash, raw))
+        return tx_hash
 
     def produce(self, txs=0, rotate=False, wait=0.06):
         n = self.number + 1
         if rotate:
             self.epoch += 1
-        job = H("next", round=n, rootEpoch=self.epoch, parentHash=self.parent, parentNumber=self.number,
-                parentTimestamp=self.timestamp, genesisHash=self.genesis, collector=self.cfg.collector,
-                maxGas=self.cfg.max_gas, state=self.state)
         choice = {"headBlockHash": self.parent, "safeBlockHash": self.parent, "finalizedBlockHash": self.parent}
         for attempt in range(5):
+            if attempt:
+                # The pool can finish processing the previous canonical head after submission.
+                for tx_hash, raw in self.pending:
+                    if self.node.rpc("eth_getTransactionByHash", tx_hash) is None:
+                        assert self.node.rpc("eth_sendRawTransaction", raw) == tx_hash
+            job = H("next", round=n, attempt=attempt, rootEpoch=self.epoch, parentHash=self.parent,
+                    parentNumber=self.number, parentTimestamp=self.timestamp, genesisHash=self.genesis,
+                    collector=self.cfg.collector, maxGas=self.cfg.max_gas, state=self.state)
             answer = self.node.engine("engine_forkchoiceUpdatedWithSealV1", choice, job["attributes"], job["input"])
             if not answer["payloadId"]:
                 raise RuntimeError(f"block {n}: {answer}")
@@ -257,6 +265,7 @@ class Producer:
         admission = {"pairBinding": bound["companion"]["pairBinding"], "witnesses": ["0x01", "0x02"]}
         (self.cfg.admissions / block["hash"]).write_text(json.dumps(admission))
         self.node.import_block(block)
+        self.pending.clear()
         self.blocks.append(block)
         self.parent, self.number = block["hash"], n
         self.timestamp, self.state = int(payload["timestamp"], 16), job["state"]
