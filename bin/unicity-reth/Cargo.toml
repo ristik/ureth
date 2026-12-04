@@ -70,6 +70,7 @@ no-test-rule = ["reth-unicity-execution/no-test-rule"]
 jemalloc = [
     "reth-cli-util/jemalloc",
     "reth-ethereum-cli/jemalloc",
+    "reth-provider/jemalloc",
 ]
 jemalloc-prof = [
     "jemalloc",

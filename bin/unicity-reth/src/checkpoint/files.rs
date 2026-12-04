@@ -213,7 +213,7 @@ pub(super) struct ChunkWriter<'a> {
 }
 
 impl<'a> ChunkWriter<'a> {
-    pub(super) fn new(path: &'a Path, stream: Stream) -> Self {
+    pub(super) const fn new(path: &'a Path, stream: Stream) -> Self {
         Self { path, stream, buffer: Vec::new(), chunks: Vec::new() }
     }
 
@@ -294,7 +294,7 @@ impl Staging {
             Err(err) => return Err(err.into()),
         }
         let parent =
-            target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
         let owner = tempfile::Builder::new().prefix(STAGING_PREFIX).tempdir_in(parent)?;
         let path = owner.path().join("data");
