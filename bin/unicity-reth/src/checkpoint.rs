@@ -150,8 +150,8 @@ impl From<Account> for AccountJson {
     }
 }
 
-impl From<AccountJson> for Account {
-    fn from(a: AccountJson) -> Self {
+impl From<&AccountJson> for Account {
+    fn from(a: &AccountJson) -> Self {
         Self { nonce: a.nonce, balance: a.balance, bytecode_hash: a.code_hash }
     }
 }
@@ -517,7 +517,7 @@ fn phase(name: &str, started: Instant) {
 #[cfg(feature = "checkpoint-test-hooks")]
 fn test_pause(pause: &Option<String>, name: &str) {
     if pause.as_deref() == Some(name) {
-        std::thread::sleep(std::time::Duration::from_secs(60));
+        std::thread::sleep(std::time::Duration::from_secs(15));
     }
 }
 
@@ -627,6 +627,7 @@ impl ImportArgs {
                 pending = 0;
             }
         }
+        drop(code);
         rw.commit()?;
         ensure!(codes == manifest.codes, "incorrect code object count");
         self.phase("code", started);
@@ -689,6 +690,7 @@ impl ImportArgs {
                 pending = 0;
             }
         }
+        drop(state);
         rw.commit()?;
         ensure!(accounts == manifest.accounts && slots == manifest.slots, "account or slot count");
         self.phase("state", started);
@@ -747,11 +749,7 @@ impl ImportArgs {
         let at_n = BlockNumberList::new([n])?;
         let mut changes = Vec::with_capacity(base.account_changes.len());
         for (address, before) in &base.account_changes {
-            let info = before.as_ref().map(|a| Account {
-                nonce: a.nonce,
-                balance: a.balance,
-                bytecode_hash: a.code_hash,
-            });
+            let info = before.as_ref().map(Account::from);
             if let Some(hash) = info.as_ref().and_then(code_hash) {
                 ensure!(
                     rw.tx_ref().get::<tables::Bytecodes>(hash)?.is_some(),

@@ -169,7 +169,7 @@ impl Input {
         file.take(digest.bytes + 1).read_to_end(&mut bytes)?;
         ensure!(bytes.len() as u64 == digest.bytes, "incorrect length for {name}");
         ensure!(
-            B256::from(Sha256::digest(&bytes).as_ref()) == digest.sha256,
+            B256::from_slice(&Sha256::digest(&bytes)) == digest.sha256,
             "SHA-256 mismatch for {name}"
         );
         Ok(bytes)
@@ -230,10 +230,23 @@ impl<'a> ChunkWriter<'a> {
             index: index as u32,
             file: FileDigest {
                 bytes: self.buffer.len() as u64,
-                sha256: B256::from(Sha256::digest(&self.buffer).as_ref()),
+                sha256: B256::from_slice(&Sha256::digest(&self.buffer)),
             },
         });
         self.buffer.clear();
+        Ok(())
+    }
+
+    pub fn write_all(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            let count = bytes.len().min(CHUNK_BYTES - self.buffer.len());
+            let (part, remaining) = bytes.split_at(count);
+            self.buffer.extend_from_slice(part);
+            bytes = remaining;
+            if self.buffer.len() == CHUNK_BYTES {
+                self.write_chunk()?;
+            }
+        }
         Ok(())
     }
 
@@ -245,28 +258,13 @@ impl<'a> ChunkWriter<'a> {
     }
 }
 
-impl Write for ChunkWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.buffer.len() == CHUNK_BYTES {
-            self.write_chunk()?;
-        }
-        let count = bytes.len().min(CHUNK_BYTES - self.buffer.len());
-        self.buffer.extend_from_slice(&bytes[..count]);
-        Ok(count)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 pub(super) fn write_base(path: &Path, base: &impl Serialize) -> eyre::Result<FileDigest> {
     let path = path.join(BASE);
     write_json(&path, base, MAX_BASE_BYTES)?;
     let mut file = File::open(path)?;
     let mut hash = Sha256::new();
     let bytes = io::copy(&mut file, &mut hash)?;
-    Ok(FileDigest { bytes, sha256: B256::from(hash.finalize().as_ref()) })
+    Ok(FileDigest { bytes, sha256: B256::from_slice(&hash.finalize()) })
 }
 
 pub(super) fn write_manifest(path: &Path, manifest: &Manifest) -> eyre::Result<()> {
@@ -283,7 +281,7 @@ fn write_json(path: &Path, value: &impl Serialize, limit: u64) -> eyre::Result<(
 }
 
 pub(super) struct Staging {
-    _owner: TempDir,
+    owner: TempDir,
     pub path: PathBuf,
     parent: PathBuf,
 }
@@ -301,13 +299,16 @@ impl Staging {
         let owner = tempfile::Builder::new().prefix(STAGING_PREFIX).tempdir_in(parent)?;
         let path = owner.path().join("data");
         fs::create_dir(&path)?;
-        Ok(Self { _owner: owner, path, parent: parent.into() })
+        Ok(Self { owner, path, parent: parent.into() })
     }
 
     pub fn publish(&self, target: &Path) -> eyre::Result<()> {
         sync_tree(&self.path)?;
+        let source_parent = File::open(self.owner.path())?;
+        source_parent.sync_all()?;
         rename_exclusive(&self.path, target)
             .wrap_err_with(|| format!("publish checkpoint at {}", target.display()))?;
+        source_parent.sync_all()?;
         File::open(&self.parent)?.sync_all()?;
         Ok(())
     }
@@ -338,4 +339,35 @@ fn rename_exclusive(_source: &Path, _target: &Path) -> io::Result<()> {
         io::ErrorKind::Unsupported,
         "checkpoint publication requires Linux or macOS",
     ))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::{Seek, SeekFrom};
+
+    #[test]
+    fn streams_split_and_check_each_chunk() -> eyre::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut writer = ChunkWriter::new(root.path(), Stream::State);
+        writer.write_all(&vec![42; CHUNK_BYTES - 2])?;
+        writer.write_all(b"across the boundary")?;
+        let chunks = writer.finish()?;
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].file.bytes, CHUNK_BYTES as u64);
+        assert_eq!(chunks[1].file.bytes, 17);
+
+        let input = Input::open(root.path())?;
+        let mut actual = Vec::new();
+        input.stream(Stream::State, &chunks).read_to_end(&mut actual)?;
+        assert_eq!(&actual[CHUNK_BYTES - 2..], b"across the boundary");
+
+        let path = root.path().join(Stream::State.name(1));
+        let mut second = File::options().write(true).open(path)?;
+        second.seek(SeekFrom::Start(0))?;
+        second.write_all(b"X")?;
+        let err = input.stream(Stream::State, &chunks).read_to_end(&mut Vec::new()).unwrap_err();
+        assert!(err.to_string().contains("SHA-256 mismatch for state-00000001.bin"));
+        Ok(())
+    }
 }

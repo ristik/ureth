@@ -578,14 +578,17 @@ def kills(cfg, datadir, source, trusted, block, following):
         assert "holds a staged checkpoint" in refusal, refusal[-2000:]
         log("killed import at", phase, "and refused to start a node in the staging directory")
 
-    # Publish an already initialized target through the normal importer while another owns
-    # a stage. The first process must be unable to overwrite the destination when it resumes.
+    # Create an empty competing directory after the importer checked for an existing target.
+    # A plain rename would replace this empty directory.
     process = start_paused(cfg, command, "filled")
+    target.mkdir()
+    assert process.wait(timeout=25) != 0
+    assert target.is_dir() and not list(target.iterdir())
+    refused, _ = tool(command, check=False)
+    assert refused.returncode and "already exists" in refused.stderr, refused.stderr
+    target.rmdir()
     tool(command)
-    refusal, _ = tool(command, check=False)
-    assert refusal.returncode and "already exists" in refusal.stderr, refusal.stderr
-    assert process.wait(timeout=70) != 0
-    log("two importers targeting one directory preserved the first published data")
+    log("atomic publication preserved a competing destination")
     node = Node(cfg, "killed", target)
     node.start()
     node.admit(block)
