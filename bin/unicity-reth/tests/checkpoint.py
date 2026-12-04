@@ -2,7 +2,7 @@
 """Start from a checkpoint and compare with a full replay.
 
   checkpoint.py small WORKDIR   # 400 blocks, export at 307, negative and kill tests
-  checkpoint.py large WORKDIR   # measurement with two million accounts and two million slots
+  checkpoint.py large WORKDIR   # measurement with two million accounts and four million slots
 
 UNICITY_RETH and CHECKPOINT_CHAIN name the node binary and the `checkpoint_chain` example.
 UNICITY_RETH_STOCK, if set, is the unmodified node that builds and replays the chain.
@@ -79,6 +79,7 @@ class Config:
 
     def __init__(self, work, ordinary_gas, synthetic_accounts=0):
         self.work = work
+        self.start_timeout = 600 if synthetic_accounts else 120
         self.world = H("world")
         fixture = json.loads((DATA / "vr-hook.json").read_text())
         scenario = fixture["scenarios"]["poa-elect"]
@@ -99,7 +100,12 @@ class Config:
         alloc[BH] = {"balance": "0x0", "nonce": "0x1", "code": "0x" + BH_CODE}
         for i in range(synthetic_accounts):
             address = f"0x{0x10000000 + i:040x}"
-            alloc[address] = {"balance": "0x1", "storage": {"0x" + word(1): "0x" + word(i + 1)}}
+            alloc[address] = {
+                "balance": "0x1",
+                "nonce": "0x1",
+                "code": "0x00",
+                "storage": {"0x" + word(key): "0x" + word(i + key) for key in (1, 2)},
+            }
         base = int("2015195c564edf8b5942ad7bb1fe48e96d190815eb762db2ddff1d85ce73f90b", 16)
         fees = scenario["pre"][VR]
         packed = int(fees["0x" + word(base)], 16)
@@ -151,7 +157,7 @@ class Node:
         self.proc = subprocess.Popen(command, stdout=self.logfile.open("w"), stderr=subprocess.STDOUT)
         RUNNING.append(self.proc)
         began = time.time()
-        while time.time() - began < 120:
+        while time.time() - began < self.cfg.start_timeout:
             if self.proc.poll() is not None:
                 if expect_refusal:
                     return self.logfile.read_text()
@@ -759,9 +765,9 @@ def small(work, n=307, total=400):
 
 # ---- large state ------------------------------------------------------------------------------
 
-def large(work, rows=4_200_000):
-    """Measure a checkpoint with one genesis slot per synthetic account."""
-    synthetic_accounts = rows // 2
+def large(work, rows=6_300_000):
+    """Measure a checkpoint with two genesis slots per synthetic account."""
+    synthetic_accounts = rows // 3
     cfg = Config(work, 47_000_000, synthetic_accounts)
     original = Node(cfg, "original", binary=STOCK)
     original.start()
@@ -777,7 +783,7 @@ def large(work, rows=4_200_000):
     measure(export_args(cfg, original.datadir, n, source), export_output)
     info = json.loads(export_output.read_text().strip().splitlines()[-1])
     log("export", info, "bytes", sum(f.stat().st_size for f in source.iterdir()))
-    assert info["accounts"] >= synthetic_accounts and info["slots"] >= synthetic_accounts, info
+    assert info["accounts"] >= synthetic_accounts and info["slots"] >= 2 * synthetic_accounts, info
 
     target = cfg.work / "checkpoint"
     output = cfg.work / "import.log"
@@ -785,12 +791,10 @@ def large(work, rows=4_200_000):
     log([line for line in output.read_text().splitlines() if line.startswith(("phase", "{"))])
     log("disk after import", size(target), "original", size(original.datadir))
     node = Node(cfg, "checkpoint", binary=FOLLOW)
-    follow(cfg, node, p.blocks, n, total, {n + 1: signal.SIGKILL})
-    original.start()
-    same_head([original, node], total)
+    follow(cfg, node, p.blocks, n, total, {})
+    assert node.block(total)["stateRoot"] == p.blocks[total]["payload"]["stateRoot"]
     assert slot(node, KV, 3000 + total) == total
     node.stop()
-    original.stop()
     log("LARGE PASSED")
 
 
