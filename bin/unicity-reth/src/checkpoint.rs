@@ -649,7 +649,7 @@ fn normalize_undo(base: &mut Base, state: &impl HashedCursorFactory) -> eyre::Re
     for (address, before) in &base.account_changes {
         if before.is_none() {
             let hash = keccak256(address);
-            if accounts.seek(hash)?.is_some_and(|(key, _)| key == hash) {
+            if contains_hashed_key(&mut accounts, hash)? {
                 created.insert(*address, 0);
             } else {
                 redundant_accounts.push(*address);
@@ -663,7 +663,7 @@ fn normalize_undo(base: &mut Base, state: &impl HashedCursorFactory) -> eyre::Re
         let hash = keccak256(address);
         let parent_exists = match base.account_changes.binary_search_by_key(&address, |row| row.0) {
             Ok(index) => base.account_changes[index].1.is_some(),
-            Err(_) => accounts.seek(hash)?.is_some_and(|(key, _)| key == hash),
+            Err(_) => contains_hashed_key(&mut accounts, hash)?,
         };
         if parent_exists {
             canonical.extend_from_slice(changes);
@@ -677,7 +677,7 @@ fn normalize_undo(base: &mut Base, state: &impl HashedCursorFactory) -> eyre::Re
             let mut storage = state.hashed_storage_cursor(hash)?;
             for &row in changes {
                 let key = keccak256(row.1);
-                if storage.seek(key)?.is_some_and(|(found, _)| found == key) {
+                if contains_hashed_key(&mut storage, key)? {
                     canonical.push(row);
                     *covered += 1;
                 }
@@ -696,6 +696,13 @@ fn normalize_undo(base: &mut Base, state: &impl HashedCursorFactory) -> eyre::Re
     base.account_changes.retain(|(address, _)| redundant_accounts.binary_search(address).is_err());
     base.storage_changes = canonical;
     Ok(())
+}
+
+fn contains_hashed_key(cursor: &mut impl HashedCursor, key: B256) -> eyre::Result<bool> {
+    // Undo rows are sorted by plain keys. A historical overlay cursor only seeks forward
+    // until reset, and hashing those keys changes the order.
+    cursor.reset();
+    Ok(cursor.seek(key)?.is_some_and(|(found, _)| found == key))
 }
 
 fn write_ancestor_headers(
