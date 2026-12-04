@@ -799,11 +799,24 @@ def large(work, rows=6_300_000):
 
 
 def measure(command, output):
-    # GNU time reports the checkpoint subprocess's peak RSS. The timeout also bounds a failed
-    # large-state run on a heavily loaded development host.
-    p, seconds = tool(["/usr/bin/time", "-f", "%M KiB peak RSS, %U s user", *command])
-    output.write_text(p.stdout)
-    log(command[1], f"{seconds:.2f} s wall,", p.stderr.strip().splitlines()[-1])
+    began = time.monotonic()
+    with output.open("w") as file:
+        process = subprocess.Popen(command, stdout=file, stderr=subprocess.STDOUT)
+        RUNNING.append(process)
+        while True:
+            pid, status, usage = os.wait4(process.pid, os.WNOHANG)
+            if pid:
+                process.returncode = os.waitstatus_to_exitcode(status)
+                break
+            if time.monotonic() - began >= 600:
+                process.kill()
+                process.wait(timeout=15)
+                raise TimeoutError(f"{command[1]} exceeded the benchmark deadline")
+            time.sleep(0.05)
+    if process.returncode:
+        raise RuntimeError(f"{command[1]} failed:\n{output.read_text()[-3000:]}")
+    rss_kib = usage.ru_maxrss // 1024 if sys.platform == "darwin" else usage.ru_maxrss
+    log(command[1], f"{time.monotonic() - began:.2f} s wall, {rss_kib} KiB peak RSS, {usage.ru_utime:.2f} s user")
 
 
 if __name__ == "__main__":
