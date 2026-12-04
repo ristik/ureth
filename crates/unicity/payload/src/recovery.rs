@@ -287,7 +287,7 @@ fn rpc_accounting_from_receipts(
     })
 }
 
-/// PROTOTYPE (bft-core#1483): the accounting record of an imported base block.
+/// Derives the accounting record of an imported checkpoint block.
 ///
 /// The base arrived with its state, so nothing about it is taken from the companion alone: the
 /// retained binding is re-checked exactly as after a restart, and the base is executed again on the

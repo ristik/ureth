@@ -31,10 +31,10 @@ use reth_primitives_traits::{
 use reth_provider::{
     providers::{BlockchainProvider, RocksDBProvider},
     BlockHashReader, BlockNumReader, BlockReader, BlockWriter, ChainSpecProvider,
-    ChainStateBlockReader, ChainStateBlockWriter, ChangeSetReader, DBProvider,
-    DatabaseProviderFactory, HeaderProvider, PruneCheckpointReader, PruneCheckpointWriter,
-    ReceiptProvider, RocksDBProviderFactory, StageCheckpointWriter, StaticFileProviderFactory,
-    StaticFileWriter, StorageChangeSetReader, StorageSettingsCache, TrieWriter,
+    ChainStateBlockWriter, ChangeSetReader, DBProvider, DatabaseProviderFactory, HeaderProvider,
+    PruneCheckpointReader, PruneCheckpointWriter, ReceiptProvider, RocksDBProviderFactory,
+    StageCheckpointWriter, StaticFileProviderFactory, StaticFileWriter, StorageChangeSetReader,
+    StorageSettingsCache, TrieWriter,
 };
 use reth_prune_types::{PruneCheckpoint, PruneMode, PruneSegment};
 use reth_stages_types::{StageCheckpoint, StageId};
@@ -202,7 +202,8 @@ impl ExportArgs {
             provider_factory.database_provider_ro()?.disable_long_read_transaction_safety();
         let tip = provider.last_block_number()?;
         let finalized = provider
-            .last_finalized_block_number()?
+            .tx_ref()
+            .get::<tables::ChainState>(tables::ChainStateKey::LastFinalizedBlock)?
             .ok_or_else(|| eyre!("no persisted finality"))?;
         ensure!(
             n <= tip && n <= finalized,
