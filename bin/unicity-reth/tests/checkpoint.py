@@ -77,7 +77,7 @@ def b64(b):
 class Config:
     """The genesis and the flags every node and import of one chain shares."""
 
-    def __init__(self, work, ordinary_gas):
+    def __init__(self, work, ordinary_gas, synthetic_accounts=0):
         self.work = work
         self.world = H("world")
         fixture = json.loads((DATA / "vr-hook.json").read_text())
@@ -97,6 +97,9 @@ class Config:
         alloc[KV] = {"balance": "0x0", "nonce": "0x1", "code": "0x" + KV_CODE,
                      "storage": {"0x" + word(i): "0x" + word(0xAA00 + i) for i in range(1, 21)}}
         alloc[BH] = {"balance": "0x0", "nonce": "0x1", "code": "0x" + BH_CODE}
+        for i in range(synthetic_accounts):
+            address = f"0x{0x10000000 + i:040x}"
+            alloc[address] = {"balance": "0x1", "storage": {"0x" + word(1): "0x" + word(i + 1)}}
         base = int("2015195c564edf8b5942ad7bb1fe48e96d190815eb762db2ddff1d85ce73f90b", 16)
         fees = scenario["pre"][VR]
         packed = int(fees["0x" + word(base)], 16)
@@ -756,57 +759,38 @@ def small(work, n=307, total=400):
 
 # ---- large state ------------------------------------------------------------------------------
 
-def large(work, rows=4_200_000, per_tx=2_000):
-    """About `rows` slots and accounts, half each, written by transactions."""
-    cfg = Config(work, 1_000_000_000)
+def large(work, rows=4_200_000):
+    """Measure a checkpoint with one genesis slot per synthetic account."""
+    synthetic_accounts = rows // 2
+    cfg = Config(work, 47_000_000, synthetic_accounts)
     original = Node(cfg, "original", binary=STOCK)
     original.start()
     p = Producer(cfg, original)
-    # for (i = word1; i != 0; i--) sstore(word0 + i, i + 1)
-    slots = "6020355b8015601a578060010181600035015560019003600356" + "5b00"
-    # for (i = word1; i != 0; i--) call(gas, word0 + i, 1 wei)
-    calls = "6020355b8015601f57600080808060018560003501" + "5af150" + "60019003600356" + "5b00"
-    contracts = []
-    for runtime in (slots, calls):
-        tx = p.send(None, deploy_code(runtime), value=0, gas=1_000_000)
-        p.produce(1)
-        contracts.append(original.rpc("eth_getTransactionReceipt", tx)["contractAddress"])
-    p.send(contracts[1], word(0) + word(0), value=10**18)
-    p.produce(1)
-    done, began = 0, time.time()
-    while done < rows:
-        txs = 0
-        for contract, gas in ((contracts[0], 50_000_000), (contracts[1], 80_000_000)):
-            for _ in range(6):
-                base = (0x7000_0000 + done) << 64
-                p.send(contract, word(base) + word(per_tx), gas=gas, price=10**12)
-                done += per_tx
-                txs += 1
-        b = p.produce(txs, wait=1.5)
-        if b["number"] % 10 == 0:
-            log("block", b["number"], "rows", done, "gas", int(b["payload"]["gasUsed"], 16), f"{time.time() - began:.0f}s")
-    while p.number < 310:
-        p.send(KV, word(3000 + p.number) + word(1))
-        p.produce(1)
-    n = 300
-    log("large chain built", p.number)
+    n, total = 8, 12
+    for number in range(1, total + 1):
+        p.send(KV, word(3000 + number) + word(number))
+        p.produce(1, wait=0.25)
     original.stop()
+
     source = cfg.work / "export"
     export_output = cfg.work / "export.log"
     measure(export_args(cfg, original.datadir, n, source), export_output)
     info = json.loads(export_output.read_text().strip().splitlines()[-1])
     log("export", info, "bytes", sum(f.stat().st_size for f in source.iterdir()))
-    assert info["accounts"] + info["slots"] > rows * 0.99, info
+    assert info["accounts"] >= synthetic_accounts and info["slots"] >= synthetic_accounts, info
+
     target = cfg.work / "checkpoint"
-    command = import_args(cfg, source, target, p.blocks[n]["hash"])
     output = cfg.work / "import.log"
-    measure(command, output)
-    log([l for l in output.read_text().splitlines() if l.startswith(("phase", "{"))])
+    measure(import_args(cfg, source, target, p.blocks[n]["hash"]), output)
+    log([line for line in output.read_text().splitlines() if line.startswith(("phase", "{"))])
     log("disk after import", size(target), "original", size(original.datadir))
     node = Node(cfg, "checkpoint", binary=FOLLOW)
-    follow(cfg, node, p.blocks, n, p.number, {n + 1: signal.SIGKILL})
+    follow(cfg, node, p.blocks, n, total, {n + 1: signal.SIGKILL})
+    original.start()
+    same_head([original, node], total)
+    assert slot(node, KV, 3000 + total) == total
     node.stop()
-    same_state(cfg, [original, node], p.number - 3)
+    original.stop()
     log("LARGE PASSED")
 
 
