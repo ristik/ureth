@@ -2,7 +2,7 @@
 """Start from a checkpoint and compare with a full replay.
 
   checkpoint.py small WORKDIR   # 400 blocks, export at 307, negative and kill tests
-  checkpoint.py large WORKDIR   # measurement with one million accounts and one million slots
+  checkpoint.py large WORKDIR   # measurement with two million accounts and two million slots
 
 UNICITY_RETH and CHECKPOINT_CHAIN name the node binary and the `checkpoint_chain` example.
 UNICITY_RETH_STOCK, if set, is the unmodified node that builds and replays the chain.
@@ -756,7 +756,7 @@ def small(work, n=307, total=400):
 
 # ---- large state ------------------------------------------------------------------------------
 
-def large(work, rows=2_100_000, per_tx=2_000):
+def large(work, rows=4_200_000, per_tx=2_000):
     """About `rows` slots and accounts, half each, written by transactions."""
     cfg = Config(work, 1_000_000_000)
     original = Node(cfg, "original", binary=STOCK)

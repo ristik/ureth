@@ -7,7 +7,7 @@ use alloy_consensus::{Header, TxReceipt};
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use alloy_rlp::Decodable;
 use clap::{Parser, Subcommand};
-use eyre::{bail, ensure, eyre, WrapErr};
+use eyre::{ensure, eyre, WrapErr};
 use files::{ChunkWriter, Input, Manifest, Staging, Stream, FORMAT, STAGING_PREFIX};
 use reth_chainspec::EthChainSpec;
 use reth_cli_commands::common::{AccessRights, Environment, EnvironmentArgs};
@@ -30,9 +30,9 @@ use reth_primitives_traits::{
 };
 use reth_provider::{
     providers::{BlockchainProvider, RocksDBProvider},
-    BlockHashReader, BlockNumReader, BlockReader, BlockWriter, ChainSpecProvider,
-    ChainStateBlockWriter, ChangeSetReader, DBProvider, DatabaseProviderFactory, HeaderProvider,
-    PruneCheckpointReader, PruneCheckpointWriter, ReceiptProvider, RocksDBProviderFactory,
+    BlockHashReader, BlockReader, BlockWriter, ChainSpecProvider, ChainStateBlockWriter,
+    ChangeSetReader, DBProvider, DatabaseProviderFactory, HeaderProvider, PruneCheckpointReader,
+    PruneCheckpointWriter, ReceiptProvider, RocksDBProviderFactory, StageCheckpointReader,
     StageCheckpointWriter, StaticFileProviderFactory, StaticFileWriter, StorageChangeSetReader,
     StorageSettingsCache, TrieWriter,
 };
@@ -200,7 +200,14 @@ impl ExportArgs {
 
         let provider =
             provider_factory.database_provider_ro()?.disable_long_read_transaction_safety();
-        let tip = provider.last_block_number()?;
+        let checkpoint = provider
+            .get_stage_checkpoint(StageId::Finish)?
+            .ok_or_else(|| eyre!("no persisted execution checkpoint"))?;
+        let tip = checkpoint.block_number;
+        let state_tip = checkpoint
+            .finish_stage_checkpoint()
+            .and_then(|finish| finish.partial_state_trie())
+            .unwrap_or(tip);
         let finalized = provider
             .tx_ref()
             .get::<tables::ChainState>(tables::ChainStateKey::LastFinalizedBlock)?
@@ -208,6 +215,10 @@ impl ExportArgs {
         ensure!(
             n <= tip && n <= finalized,
             "block {n} is not persisted and finalized (tip {tip}, finalized {finalized})"
+        );
+        ensure!(
+            state_tip == tip,
+            "replica state is partially persisted through {state_tip} (execution tip {tip}); retry after a full state flush"
         );
         ensure!(
             tip - n <= MAX_ROLLBACK_BLOCKS,
@@ -244,9 +255,11 @@ impl ExportArgs {
         let companion = match store.get(hash)? {
             Lookup::Found(companion) => companion,
             Lookup::Unavailable { horizon } => {
-                bail!("companion for block {n} is missing (retention horizon {horizon})")
+                return Err(eyre!(
+                    "companion for block {n} is missing (retention horizon {horizon})"
+                ));
             }
-            Lookup::Unknown => bail!("companion for block {n} is missing"),
+            Lookup::Unknown => return Err(eyre!("companion for block {n} is missing")),
         };
         let mut ancestors = Vec::new();
         for number in n.saturating_sub(ANCESTORS).max(1)..n - 1 {
@@ -347,7 +360,7 @@ impl ExportArgs {
         let state_chunks = state.finish()?;
         phase("state", started);
         #[cfg(feature = "checkpoint-test-hooks")]
-        test_pause(&self.test_pause, "state");
+        test_pause(self.test_pause.as_deref(), "state");
 
         for hash in base.account_changes.iter().filter_map(|(_, a)| a.as_ref()?.code_hash) {
             record_code(&mut references, hash)?;
@@ -515,8 +528,8 @@ fn phase(name: &str, started: Instant) {
 }
 
 #[cfg(feature = "checkpoint-test-hooks")]
-fn test_pause(pause: &Option<String>, name: &str) {
-    if pause.as_deref() == Some(name) {
+fn test_pause(pause: Option<&str>, name: &str) {
+    if pause == Some(name) {
         std::thread::sleep(std::time::Duration::from_secs(15));
     }
 }
@@ -525,7 +538,7 @@ impl ImportArgs {
     fn phase(&self, name: &str, started: Instant) {
         phase(name, started);
         #[cfg(feature = "checkpoint-test-hooks")]
-        test_pause(&self.test_pause, name);
+        test_pause(self.test_pause.as_deref(), name);
     }
 
     fn run(mut self, runtime: reth_tasks::Runtime) -> eyre::Result<()> {
@@ -664,7 +677,7 @@ impl ImportArgs {
                 match read::<1>(&mut state)? {
                     [0] => break,
                     [1] => {}
-                    [tag] => bail!("slot tag {tag}"),
+                    [tag] => return Err(eyre!("slot tag {tag}")),
                 }
                 let key = B256::from(read::<32>(&mut state)?);
                 let value = U256::from_be_bytes(read::<32>(&mut state)?);

@@ -4,7 +4,7 @@ A checkpoint starts a fresh Unicity node at an execution block N. It contains th
 
 ## Export and import
 
-Export from a storage v2 replica of the execution chain. N must be at or below both its persisted tip and its persisted finalized height. Export reads the hashed state and its undo from one MDBX snapshot. It verifies block and receipt commitments, the ancestor chain and the state roots at N and N−1 before publishing. Use a stopped replica if concurrent persistence or pruning prevents a consistent read. A replica that has dropped required history, receipts, headers or companions refuses the export. Use a replica with the necessary retention.
+Export from a storage v2 replica of the execution chain. N must be at or below its persisted execution and finalized heights. If the replica reports partial state persistence, retry after a full state flush. Export reads the hashed state and its undo from one MDBX snapshot. It verifies block and receipt commitments, the ancestor chain and the state roots at N and N−1 before publishing. Use a stopped replica if concurrent persistence or pruning prevents a consistent read. A replica that has dropped required history, receipts, headers or companions refuses the export. Use a replica with the necessary retention.
 
 ```sh
 unicity-reth checkpoint-export --chain genesis.json --datadir replica --block "$height" --output seed/state

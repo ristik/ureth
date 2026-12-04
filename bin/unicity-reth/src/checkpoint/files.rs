@@ -81,7 +81,7 @@ fn bytes_in(chunks: &[Chunk]) -> eyre::Result<u64> {
 }
 
 impl Manifest {
-    pub fn validate(&self) -> eyre::Result<()> {
+    fn validate(&self) -> eyre::Result<()> {
         ensure!(self.format == FORMAT, "unsupported checkpoint format");
         let state = bytes_in(&self.state_chunks)?;
         let code = bytes_in(&self.code_chunks)?;
@@ -105,7 +105,7 @@ pub(super) struct Input {
 }
 
 impl Input {
-    pub fn open(path: &Path) -> eyre::Result<Self> {
+    pub(super) fn open(path: &Path) -> eyre::Result<Self> {
         #[cfg(unix)]
         {
             use rustix::fs::{open, Mode, OFlags};
@@ -137,7 +137,7 @@ impl Input {
         eyre::bail!("checkpoint import is unsupported on this platform")
     }
 
-    pub fn manifest(&self) -> eyre::Result<Manifest> {
+    pub(super) fn manifest(&self) -> eyre::Result<Manifest> {
         let file = self.file(MANIFEST)?;
         let len = file.metadata()?.len();
         ensure!((1..=MAX_MANIFEST_BYTES).contains(&len), "invalid manifest length");
@@ -157,7 +157,7 @@ impl Input {
         Ok(manifest)
     }
 
-    pub fn base<T: DeserializeOwned>(&self, manifest: &Manifest) -> eyre::Result<T> {
+    pub(super) fn base<T: DeserializeOwned>(&self, manifest: &Manifest) -> eyre::Result<T> {
         let bytes = self.checked_bytes(BASE, &manifest.base)?;
         serde_json::from_slice(&bytes).wrap_err("decode base")
     }
@@ -175,7 +175,7 @@ impl Input {
         Ok(bytes)
     }
 
-    pub fn stream<'a>(&'a self, stream: Stream, chunks: &'a [Chunk]) -> ChunkReader<'a> {
+    pub(super) fn stream<'a>(&'a self, stream: Stream, chunks: &'a [Chunk]) -> ChunkReader<'a> {
         ChunkReader { input: self, stream, chunks: chunks.iter(), current: Cursor::new(Vec::new()) }
     }
 }
@@ -213,7 +213,7 @@ pub(super) struct ChunkWriter<'a> {
 }
 
 impl<'a> ChunkWriter<'a> {
-    pub fn new(path: &'a Path, stream: Stream) -> Self {
+    pub(super) fn new(path: &'a Path, stream: Stream) -> Self {
         Self { path, stream, buffer: Vec::new(), chunks: Vec::new() }
     }
 
@@ -237,7 +237,7 @@ impl<'a> ChunkWriter<'a> {
         Ok(())
     }
 
-    pub fn write_all(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+    pub(super) fn write_all(&mut self, mut bytes: &[u8]) -> io::Result<()> {
         while !bytes.is_empty() {
             let count = bytes.len().min(CHUNK_BYTES - self.buffer.len());
             let (part, remaining) = bytes.split_at(count);
@@ -250,7 +250,7 @@ impl<'a> ChunkWriter<'a> {
         Ok(())
     }
 
-    pub fn finish(mut self) -> io::Result<Vec<Chunk>> {
+    pub(super) fn finish(mut self) -> io::Result<Vec<Chunk>> {
         if !self.buffer.is_empty() {
             self.write_chunk()?;
         }
@@ -287,7 +287,7 @@ pub(super) struct Staging {
 }
 
 impl Staging {
-    pub fn new(target: &Path) -> eyre::Result<Self> {
+    pub(super) fn new(target: &Path) -> eyre::Result<Self> {
         match fs::symlink_metadata(target) {
             Ok(_) => return Err(eyre!("{} already exists", target.display())),
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -302,7 +302,7 @@ impl Staging {
         Ok(Self { owner, path, parent: parent.into() })
     }
 
-    pub fn publish(&self, target: &Path) -> eyre::Result<()> {
+    pub(super) fn publish(&self, target: &Path) -> eyre::Result<()> {
         sync_tree(&self.path)?;
         let source_parent = File::open(self.owner.path())?;
         source_parent.sync_all()?;
