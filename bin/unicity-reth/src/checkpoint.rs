@@ -1055,42 +1055,6 @@ impl ImportArgs {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use reth_provider::StaticFileProviderBuilder;
-
-    #[test]
-    fn sparse_headers_reopen_at_ten_billion() -> eyre::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let genesis = SealedHeader::seal_slow(Header::default());
-        let checkpoint =
-            SealedHeader::seal_slow(Header { number: MAX_BLOCK, ..Default::default() });
-        check_number(checkpoint.number)?;
-        let files = StaticFileProviderBuilder::read_write(dir.path())
-            .with_blocks_per_file(1024)
-            .build::<EthPrimitives>()?;
-        write_ancestor_headers(&files, 0, std::slice::from_ref(&genesis))?;
-        files.commit()?;
-        drop(files);
-
-        let files = StaticFileProviderBuilder::read_write(dir.path())
-            .with_blocks_per_file(1024)
-            .build::<EthPrimitives>()?;
-        write_ancestor_headers(&files, checkpoint.number, std::slice::from_ref(&checkpoint))?;
-        files.commit()?;
-        drop(files);
-
-        let files = StaticFileProviderBuilder::read_only(dir.path())
-            .with_blocks_per_file(1024)
-            .build::<EthPrimitives>()?;
-        assert_eq!(files.block_hash(0)?, Some(genesis.hash()));
-        assert_eq!(files.block_hash(checkpoint.number)?, Some(checkpoint.hash()));
-        assert_eq!(files.block_hash(checkpoint.number / 2)?, None);
-        Ok(())
-    }
-}
-
 fn read<const L: usize>(input: &mut impl Read) -> eyre::Result<[u8; L]> {
     let mut bytes = [0; L];
     input.read_exact(&mut bytes).wrap_err("the file is cut short")?;
@@ -1144,5 +1108,41 @@ where
                 return Ok(root)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reth_provider::StaticFileProviderBuilder;
+
+    #[test]
+    fn sparse_headers_reopen_at_ten_billion() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let genesis = SealedHeader::seal_slow(Header::default());
+        let checkpoint =
+            SealedHeader::seal_slow(Header { number: MAX_BLOCK, ..Default::default() });
+        check_number(checkpoint.number)?;
+        let files = StaticFileProviderBuilder::read_write(dir.path())
+            .with_blocks_per_file(1024)
+            .build::<EthPrimitives>()?;
+        write_ancestor_headers(&files, 0, std::slice::from_ref(&genesis))?;
+        files.commit()?;
+        drop(files);
+
+        let files = StaticFileProviderBuilder::read_write(dir.path())
+            .with_blocks_per_file(1024)
+            .build::<EthPrimitives>()?;
+        write_ancestor_headers(&files, checkpoint.number, std::slice::from_ref(&checkpoint))?;
+        files.commit()?;
+        drop(files);
+
+        let files = StaticFileProviderBuilder::read_only(dir.path())
+            .with_blocks_per_file(1024)
+            .build::<EthPrimitives>()?;
+        assert_eq!(files.block_hash(0)?, Some(genesis.hash()));
+        assert_eq!(files.block_hash(checkpoint.number)?, Some(checkpoint.hash()));
+        assert_eq!(files.block_hash(checkpoint.number / 2)?, None);
+        Ok(())
     }
 }
