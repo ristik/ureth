@@ -3,12 +3,15 @@
 mod files;
 
 use crate::{UnicityArgs, UnicityChainSpecParser};
-use alloy_consensus::{Header, TxReceipt};
+use alloy_consensus::{Header, ReceiptWithBloom, TxReceipt};
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use alloy_rlp::Decodable;
 use clap::{Parser, Subcommand};
 use eyre::{ensure, eyre, WrapErr};
-use files::{ChunkWriter, Input, Manifest, Staging, Stream, FORMAT, STAGING_PREFIX};
+use files::{
+    bounded_bytes, bounded_vec, ChunkWriter, Input, Manifest, Staging, Stream, DEFAULT_INPUT_BYTES,
+    FORMAT, MAX_HEADER_BYTES, STAGING_PREFIX,
+};
 use reth_chainspec::EthChainSpec;
 use reth_cli_commands::common::{AccessRights, Environment, EnvironmentArgs};
 use reth_cli_runner::CliRunner;
@@ -22,14 +25,14 @@ use reth_db_api::{
 };
 use reth_db_models::StorageBeforeTx;
 use reth_ethereum_cli::ExtendedCommand;
-use reth_ethereum_primitives::{calculate_receipt_root_no_memo, Block, Receipt};
+use reth_ethereum_primitives::{calculate_receipt_root_no_memo, Block, EthPrimitives, Receipt};
 use reth_etl::Collector;
 use reth_node_ethereum::EthereumNode;
 use reth_primitives_traits::{
     Account, Block as _, Bytecode, SealedBlock, SealedHeader, StorageEntry,
 };
 use reth_provider::{
-    providers::{BlockchainProvider, RocksDBProvider},
+    providers::{BlockchainProvider, RocksDBProvider, StaticFileProvider},
     BlockHashReader, BlockReader, BlockWriter, ChainSpecProvider, ChainStateBlockWriter,
     ChangeSetReader, DBProvider, DatabaseProviderFactory, HeaderProvider, PruneCheckpointReader,
     PruneCheckpointWriter, ReceiptProvider, RocksDBProviderFactory, StageCheckpointReader,
@@ -53,17 +56,18 @@ use reth_unicity_payload::{recovery::derive_base_accounting, UnicitySealConfig};
 use reth_unicity_store::{Lookup, StoredAccounting};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
     time::Instant,
 };
 
-const MAX_BLOCK: u64 = 10_000_000;
+const MAX_BLOCK: u64 = 10_000_000_000;
 const MAX_ROLLBACK_BLOCKS: u64 = 8192;
 const MAX_UNDO_ROWS: usize = 1_000_000;
 const MAX_BLOCK_BYTES: usize = 16 * 1024 * 1024;
-const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_WITNESS_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RECEIPTS: usize = 131_072;
 const MAX_CODE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CODE_REFERENCES: usize = 250_000_000;
@@ -110,6 +114,12 @@ pub(crate) struct ImportArgs {
     /// Hash of block N, taken from a certificate the caller verified.
     #[arg(long)]
     trusted_hash: B256,
+    /// Local file with the caller-verified binding and witnesses for N.
+    #[arg(long)]
+    admission: PathBuf,
+    /// Maximum total bytes accepted from the checkpoint directory.
+    #[arg(long, default_value_t = DEFAULT_INPUT_BYTES)]
+    max_input_bytes: u64,
     #[cfg(feature = "checkpoint-test-hooks")]
     #[arg(long, hide = true)]
     test_pause: Option<String>,
@@ -119,21 +129,111 @@ pub(crate) struct ImportArgs {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Base {
     /// RLP headers of `max(1, N-256)..N-1`, ascending.
+    #[serde(deserialize_with = "ancestors")]
     ancestors: Vec<Bytes>,
     /// Blocks N-1 and N. The shard node reads N-1 with `eth_getBlockByHash`, which answers only
     /// for a block whose body is stored.
     blocks: [BlockData; 2],
-    companion: SealCompanion,
+    companion: ReplayInput,
     /// Values before block N of everything N changed: the state at N-1 as a difference.
+    #[serde(deserialize_with = "undo_rows")]
     account_changes: Vec<(Address, Option<AccountJson>)>,
+    #[serde(deserialize_with = "undo_rows")]
     storage_changes: Vec<(Address, B256, U256)>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct BlockData {
+    #[serde(deserialize_with = "bounded_bytes::<_, MAX_BLOCK_BYTES>")]
     rlp: Bytes,
-    receipts: Vec<Receipt>,
+    #[serde(deserialize_with = "receipts")]
+    receipts: Vec<Bytes>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReplayInput {
+    #[serde(
+        deserialize_with = "bounded_bytes::<_, { reth_unicity_execution::wire::MAX_ROOT_INPUT_BYTES }>"
+    )]
+    root_input: Bytes,
+    #[serde(deserialize_with = "bounded_bytes::<_, { 4 * 1024 * 1024 }>")]
+    b1_update: Bytes,
+    #[serde(
+        deserialize_with = "bounded_bytes::<_, { reth_unicity_execution::records::MAX_IMPORT_BYTES }>"
+    )]
+    records: Bytes,
+}
+
+impl From<SealCompanion> for ReplayInput {
+    fn from(value: SealCompanion) -> Self {
+        Self { root_input: value.root_input, b1_update: value.b1_update, records: value.records }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Admission {
+    #[serde(
+        deserialize_with = "bounded_bytes::<_, { reth_unicity_execution::pairing::MAX_PAIR_BINDING_BYTES }>"
+    )]
+    pair_binding: Bytes,
+    witnesses: [Witness; 2],
+}
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct Witness(#[serde(deserialize_with = "bounded_bytes::<_, MAX_WITNESS_BYTES>")] Bytes);
+
+impl Admission {
+    fn companion(self, input: &ReplayInput, block_hash: B256) -> eyre::Result<SealCompanion> {
+        use reth_unicity_execution::pairing::{PairBinding, PairSubject};
+        let binding = PairBinding::from_canonical_cbor(&self.pair_binding)?;
+        ensure!(
+            binding.subject == (PairSubject::Import { block_hash }),
+            "local admission binding does not name the checkpoint block"
+        );
+        let witnesses = self.witnesses.map(|witness| witness.0);
+        ensure!(
+            witnesses.iter().all(|witness| !witness.is_empty()),
+            "local admission needs two nonempty witnesses"
+        );
+        ensure!(
+            witnesses.iter().map(|witness| witness.len()).sum::<usize>() <= MAX_WITNESS_BYTES,
+            "local admission witnesses exceed their byte limit"
+        );
+        Ok(SealCompanion {
+            root_input: input.root_input.clone(),
+            b1_update: input.b1_update.clone(),
+            records: input.records.clone(),
+            pair_binding: self.pair_binding,
+            witnesses: witnesses.into(),
+            provenance: "reexec".into(),
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct HeaderBytes(#[serde(deserialize_with = "files::header_bytes")] Bytes);
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct ReceiptBytes(#[serde(deserialize_with = "bounded_bytes::<_, MAX_BLOCK_BYTES>")] Bytes);
+
+fn ancestors<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Bytes>, D::Error> {
+    Ok(bounded_vec::<_, HeaderBytes, { ANCESTORS as usize }>(d)?.into_iter().map(|b| b.0).collect())
+}
+
+fn receipts<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Bytes>, D::Error> {
+    Ok(bounded_vec::<_, ReceiptBytes, MAX_RECEIPTS>(d)?.into_iter().map(|b| b.0).collect())
+}
+
+fn undo_rows<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Vec<T>, D::Error> {
+    bounded_vec::<_, T, MAX_UNDO_ROWS>(d)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -247,13 +347,16 @@ impl ExportArgs {
                 .ok_or_else(|| eyre!("block {number} body is missing or pruned"))?;
             let receipts = provider
                 .receipts_by_block(number.into())?
-                .ok_or_else(|| eyre!("block {number} receipts are missing or pruned"))?;
+                .ok_or_else(|| eyre!("block {number} receipts are missing or pruned"))?
+                .into_iter()
+                .map(|receipt| alloy_rlp::encode(receipt.into_with_bloom()).into())
+                .collect();
             Ok(BlockData { rlp: alloy_rlp::encode(block).into(), receipts })
         };
         let blocks = [whole(n - 1)?, whole(n)?];
         let store = reth_unicity_store::open_read_only(sidecar(data_dir.data_dir()))?;
         let companion = match store.get(hash)? {
-            Lookup::Found(companion) => companion,
+            Lookup::Found(companion) => companion.into(),
             Lookup::Unavailable { horizon } => {
                 return Err(eyre!(
                     "companion for block {n} is missing (retention horizon {horizon})"
@@ -292,8 +395,8 @@ impl ExportArgs {
             .map(|(key, entry)| (key.address(), entry.key, entry.value))
             .collect();
         storage_changes.sort_unstable_by_key(|(address, key, _)| (*address, *key));
-        let base = Base { ancestors, blocks, companion, account_changes, storage_changes };
-        let (parent, block, _) = check_base(&base, &chain, n, hash)?;
+        let mut base = Base { ancestors, blocks, companion, account_changes, storage_changes };
+        let VerifiedBase { parent, block, .. } = check_base(&base, &chain, n, hash)?;
         let parent_reverts = HashedPostStateSorted::from_reverts(&provider, n..=tip)?;
         let parent_root = reth_trie_db::with_adapter!(&provider, |A| {
             type S<'a, TX, A> = StateRoot<
@@ -317,6 +420,7 @@ impl ExportArgs {
             DatabaseHashedCursorFactory::new(provider.tx_ref()),
             &reverts,
         );
+        normalize_undo(&mut base, &cursors)?;
         let mut references = Collector::<B256, u64>::new(ETL_BYTES, Some(staging.path.clone()));
         let mut state = ChunkWriter::new(&staging.path, Stream::State);
         let mut root = HashBuilder::default();
@@ -396,6 +500,7 @@ impl ExportArgs {
             chain_id: chain.chain().id(),
             genesis_hash: chain.genesis_hash(),
             number: n,
+            anchor: alloy_rlp::encode(block.header()).into(),
             accounts,
             slots,
             codes,
@@ -432,6 +537,8 @@ fn sidecar(datadir: &Path) -> PathBuf {
 struct Checked {
     manifest: Manifest,
     base: Base,
+    companion: SealCompanion,
+    receipts: [Vec<Receipt>; 2],
     ancestors: Vec<SealedHeader<Header>>,
     parent: SealedBlock<Block>,
     block: SealedBlock<Block>,
@@ -439,7 +546,11 @@ struct Checked {
 
 /// Decodes a whole block that must have this hash and number, with its body and receipts checked
 /// against its header.
-fn check_block(data: &BlockData, number: u64, hash: B256) -> eyre::Result<SealedBlock<Block>> {
+fn check_block(
+    data: &BlockData,
+    number: u64,
+    hash: B256,
+) -> eyre::Result<(SealedBlock<Block>, Vec<Receipt>)> {
     ensure!(data.rlp.len() <= MAX_BLOCK_BYTES, "block {number} RLP exceeds its size limit");
     ensure!(data.receipts.len() <= MAX_RECEIPTS, "too many receipts for block {number}");
     let mut rlp = data.rlp.as_ref();
@@ -450,21 +561,39 @@ fn check_block(data: &BlockData, number: u64, hash: B256) -> eyre::Result<Sealed
     validate_body_against_header(block.body(), block.header())
         .map_err(|err| eyre!("body of block {number}: {err}"))?;
     ensure!(
-        data.receipts.len() == block.body().transactions.len() &&
-            calculate_receipt_root_no_memo(&data.receipts) == block.header().receipts_root,
+        data.receipts.len() == block.body().transactions.len(),
+        "receipt count of block {number} does not match the body"
+    );
+    let receipts = data
+        .receipts
+        .iter()
+        .map(|encoded| {
+            let mut bytes = encoded.as_ref();
+            let receipt = ReceiptWithBloom::<Receipt>::decode(&mut bytes)?.receipt;
+            ensure!(bytes.is_empty(), "trailing bytes in a receipt of block {number}");
+            Ok(receipt)
+        })
+        .collect::<eyre::Result<Vec<_>>>()?;
+    ensure!(
+        calculate_receipt_root_no_memo(&receipts) == block.header().receipts_root,
         "receipts of block {number} do not match its header"
     );
-    Ok(block)
+    Ok((block, receipts))
 }
 
-type VerifiedBlocks = (SealedBlock<Block>, SealedBlock<Block>, Vec<SealedHeader<Header>>);
+struct VerifiedBase {
+    parent: SealedBlock<Block>,
+    block: SealedBlock<Block>,
+    ancestors: Vec<SealedHeader<Header>>,
+    receipts: [Vec<Receipt>; 2],
+}
 
 fn check_base(
     base: &Base,
     chain: &reth_chainspec::ChainSpec,
     n: u64,
     trusted: B256,
-) -> eyre::Result<VerifiedBlocks> {
+) -> eyre::Result<VerifiedBase> {
     ensure!(
         base.account_changes.len() + base.storage_changes.len() <= MAX_UNDO_ROWS,
         "too many undo rows"
@@ -477,21 +606,9 @@ fn check_base(
         base.storage_changes.windows(2).all(|pair| (pair[0].0, pair[0].1) < (pair[1].0, pair[1].1)),
         "duplicate or out-of-order storage undo rows"
     );
-    let companion = &base.companion;
-    ensure!(
-        companion.root_input.len() <= reth_unicity_execution::wire::MAX_ROOT_INPUT_BYTES &&
-            companion.pair_binding.len() <=
-                reth_unicity_execution::pairing::MAX_PAIR_BINDING_BYTES &&
-            companion.records.len() <= reth_unicity_execution::records::MAX_IMPORT_BYTES &&
-            companion.b1_update.len() <= 4 * 1024 * 1024 &&
-            companion.witnesses.len() <= 4096 &&
-            companion.witnesses.iter().map(|witness| witness.len()).sum::<usize>() <=
-                4 * 1024 * 1024 &&
-            companion.provenance.len() <= 256,
-        "companion exceeds its size limits"
-    );
-    let block = check_block(&base.blocks[1], n, trusted)?;
-    let parent = check_block(&base.blocks[0], n - 1, block.header().parent_hash)?;
+    let (block, receipts) = check_block(&base.blocks[1], n, trusted)?;
+    let (parent, parent_receipts) =
+        check_block(&base.blocks[0], n - 1, block.header().parent_hash)?;
 
     // Every ancestor is proven by the parent hash of the one after it, starting from N.
     let first = n.saturating_sub(ANCESTORS).max(1);
@@ -519,7 +636,81 @@ fn check_base(
         ensure!(expected == chain.genesis_hash(), "the ancestors do not reach genesis");
     }
     ancestors.reverse();
-    Ok((parent, block, ancestors))
+    Ok(VerifiedBase { parent, block, ancestors, receipts: [parent_receipts, receipts] })
+}
+
+/// The parent trie authenticates storage only for accounts present in the parent. The historical
+/// storage provider can also be queried directly, so zero changes for a newly created account must
+/// cover exactly the slots present at N. Drop changes for slots absent in both states.
+fn normalize_undo(base: &mut Base, state: &impl HashedCursorFactory) -> eyre::Result<()> {
+    let mut accounts = state.hashed_account_cursor()?;
+    let mut created = BTreeMap::new();
+    let mut redundant_accounts = Vec::new();
+    for (address, before) in &base.account_changes {
+        if before.is_none() {
+            let hash = keccak256(address);
+            if accounts.seek(hash)?.is_some_and(|(key, _)| key == hash) {
+                created.insert(*address, 0);
+            } else {
+                redundant_accounts.push(*address);
+            }
+        }
+    }
+
+    let mut canonical = Vec::with_capacity(base.storage_changes.len());
+    for changes in base.storage_changes.chunk_by(|a, b| a.0 == b.0) {
+        let address = changes[0].0;
+        let hash = keccak256(address);
+        let parent_exists = match base.account_changes.binary_search_by_key(&address, |row| row.0) {
+            Ok(index) => base.account_changes[index].1.is_some(),
+            Err(_) => accounts.seek(hash)?.is_some_and(|(key, _)| key == hash),
+        };
+        if parent_exists {
+            canonical.extend_from_slice(changes);
+            continue;
+        }
+        ensure!(
+            changes.iter().all(|(_, _, value)| value.is_zero()),
+            "nonzero storage undo for {address}, absent from the parent"
+        );
+        if let Some(covered) = created.get_mut(&address) {
+            let mut storage = state.hashed_storage_cursor(hash)?;
+            for &row in changes {
+                let key = keccak256(row.1);
+                if storage.seek(key)?.is_some_and(|(found, _)| found == key) {
+                    canonical.push(row);
+                    *covered += 1;
+                }
+            }
+        }
+    }
+    for (address, covered) in created {
+        let mut storage = state.hashed_storage_cursor(keccak256(address))?;
+        let mut entry = storage.seek(B256::ZERO)?;
+        for _ in 0..covered {
+            ensure!(entry.is_some(), "duplicate storage undo coverage for {address}");
+            entry = storage.next()?;
+        }
+        ensure!(entry.is_none(), "missing zero storage undo for new account {address}");
+    }
+    base.account_changes.retain(|(address, _)| redundant_accounts.binary_search(address).is_err());
+    base.storage_changes = canonical;
+    Ok(())
+}
+
+fn write_ancestor_headers(
+    files: &StaticFileProvider<EthPrimitives>,
+    first: u64,
+    ancestors: &[SealedHeader<Header>],
+) -> eyre::Result<()> {
+    let mut headers = files.get_writer(first, StaticFileSegment::Headers)?;
+    for number in headers.next_block_number()..first {
+        headers.append_header(&Header { number, ..Default::default() }, &B256::ZERO)?;
+    }
+    for header in ancestors {
+        headers.append_header(header.header(), &header.hash())?;
+    }
+    Ok(())
 }
 
 fn phase(name: &str, started: Instant) {
@@ -558,24 +749,34 @@ impl ImportArgs {
         let chain = self.env.chain.clone();
         let target =
             self.env.datadir.clone().resolve_datadir(chain.chain()).data_dir().to_path_buf();
-        let staging = Staging::new(&target)?;
         let input = Input::open(&self.input)?;
-        let manifest = input.manifest()?;
+        let manifest = input.manifest(self.max_input_bytes)?;
         ensure!(
             manifest.chain_id == chain.chain().id() &&
                 manifest.genesis_hash == chain.genesis_hash(),
             "the export is of another chain"
         );
         check_number(manifest.number)?;
-        let base = input.base(&manifest)?;
-        let (parent, block, ancestors) =
+        let mut encoded = manifest.anchor.as_ref();
+        let header = SealedHeader::seal_slow(Header::decode(&mut encoded)?);
+        ensure!(
+            encoded.is_empty() &&
+                header.number == manifest.number &&
+                header.hash() == self.trusted_hash,
+            "manifest header does not match the trusted block"
+        );
+        let base: Base = input.base(&manifest)?;
+        let VerifiedBase { parent, block, ancestors, receipts } =
             check_base(&base, &chain, manifest.number, self.trusted_hash)?;
-        let checked = Checked { manifest, base, parent, block, ancestors };
+        let admission: Admission = files::read_admission(&self.admission)?;
+        let companion = admission.companion(&base.companion, self.trusted_hash)?;
+        let mut checked = Checked { manifest, base, companion, receipts, parent, block, ancestors };
+        let staging = Staging::new(&target)?;
         self.phase("manifest", started);
 
         File::create_new(staging.path.join(INCOMPLETE))?.sync_all()?;
         self.env.datadir.datadir = staging.path.clone().into();
-        self.fill(&input, &checked, seal, &staging.path, runtime, started)?;
+        self.fill(&input, &mut checked, seal, &staging.path, runtime, started)?;
         self.phase("filled", started);
 
         std::fs::remove_file(staging.path.join(INCOMPLETE))?;
@@ -591,16 +792,19 @@ impl ImportArgs {
     fn fill(
         &self,
         input: &Input,
-        checked: &Checked,
+        checked: &mut Checked,
         seal: UnicitySealConfig,
         staging: &Path,
         runtime: reth_tasks::Runtime,
         started: Instant,
     ) -> eyre::Result<()> {
-        let Checked { manifest, base, ancestors, parent, block } = checked;
+        let Checked { manifest, base, companion, receipts, ancestors, parent, block } = checked;
         let n = manifest.number;
+        // Initialize genesis, then reopen the unpublished database to pick writer ranges near N.
+        // Genesis initialization leaves the first-range writers cached in its provider.
+        drop(self.env.init::<EthereumNode>(AccessRights::RW, runtime.clone())?);
         let Environment { provider_factory: factory, .. } =
-            self.env.init::<EthereumNode>(AccessRights::RW, runtime)?;
+            self.env.init::<EthereumNode>(AccessRights::RwInconsistent, runtime)?;
         ensure!(factory.cached_storage_settings().is_v2(), "only storage v2 is supported");
 
         // Opening an empty directory writes the genesis state. Drop it: a slot that genesis set
@@ -716,33 +920,31 @@ impl ImportArgs {
         );
         self.phase("root", started);
 
-        // The chain: unknown headers below the window are the placeholders stock `init-state
-        // --without-evm` writes, the window is real, block N is whole.
+        let provider = factory.database_provider_ro()?.disable_long_read_transaction_safety();
+        normalize_undo(base, &DatabaseHashedCursorFactory::new(provider.tx_ref()))?;
+        drop(provider);
+
+        // Keep genesis and the ranges that contain the checkpoint window. A partially occupied
+        // range needs its own prefix, but complete unknown ranges are left absent.
         let files = factory.static_file_provider();
         let rw = factory.database_provider_rw()?;
-        {
-            let mut headers = files.latest_writer(StaticFileSegment::Headers)?;
-            for number in 1..n - 1 - ancestors.len() as u64 {
-                headers.append_header(&Header { number, ..Default::default() }, &B256::ZERO)?;
-            }
-            for header in ancestors {
-                headers.append_header(header.header(), &header.hash())?;
-                rw.tx_ref().put::<tables::HeaderNumbers>(header.hash(), header.number)?;
-            }
+        write_ancestor_headers(&files, n - 1 - ancestors.len() as u64, ancestors)?;
+        for header in ancestors {
+            rw.tx_ref().put::<tables::HeaderNumbers>(header.hash(), header.number)?;
         }
-        for (segment, whole) in [
-            (StaticFileSegment::Transactions, 2),
-            (StaticFileSegment::Receipts, 2),
-            (StaticFileSegment::TransactionSenders, 2),
-            (StaticFileSegment::AccountChangeSets, 1),
-            (StaticFileSegment::StorageChangeSets, 1),
+        for (segment, first) in [
+            (StaticFileSegment::Transactions, n - 1),
+            (StaticFileSegment::Receipts, n - 1),
+            (StaticFileSegment::TransactionSenders, n - 1),
+            (StaticFileSegment::AccountChangeSets, n),
+            (StaticFileSegment::StorageChangeSets, n),
         ] {
-            let mut writer = files.latest_writer(segment)?;
-            for number in 1..=n - whole {
+            let mut writer = files.get_writer(first, segment)?;
+            for number in writer.next_block_number()..first {
                 writer.increment_block(number)?;
             }
         }
-        for (block, data) in [parent, block].into_iter().zip(&base.blocks) {
+        for (block, data) in [&*parent, &*block].into_iter().zip(receipts.iter()) {
             let number = block.header().number;
             let recovered = block
                 .clone()
@@ -752,9 +954,7 @@ impl ImportArgs {
             let mut receipts = files.latest_writer(StaticFileSegment::Receipts)?;
             receipts.increment_block(number)?;
             receipts.append_receipts(
-                (indices.first_tx_num..)
-                    .zip(&data.receipts)
-                    .map(Ok::<_, reth_provider::ProviderError>),
+                (indices.first_tx_num..).zip(data).map(Ok::<_, reth_provider::ProviderError>),
             )?;
         }
 
@@ -833,17 +1033,53 @@ impl ImportArgs {
 
         // Our own records, derived and checked through the code that admits a head after a restart.
         let store = reth_unicity_store::open(sidecar(staging))?;
-        store.put(block.hash(), n, &base.companion)?;
+        store.put(block.hash(), n, companion)?;
         store.set_horizon(n)?;
         let chain = BlockchainProvider::new(factory)?;
         let accounting: StoredAccounting = derive_base_accounting(&chain, &store, seal, n)?;
         ensure!(
             accounting.accounting.ordinary_gas ==
-                base.blocks[1].receipts.last().map_or(0, TxReceipt::cumulative_gas_used),
+                receipts[1].last().map_or(0, TxReceipt::cumulative_gas_used),
             "ordinary gas of block {n}"
         );
         store.put_accounting(accounting)?;
         println!("accounting {:?}", accounting.accounting);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reth_provider::StaticFileProviderBuilder;
+
+    #[test]
+    fn sparse_headers_reopen_at_ten_billion() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let genesis = SealedHeader::seal_slow(Header::default());
+        let checkpoint =
+            SealedHeader::seal_slow(Header { number: MAX_BLOCK, ..Default::default() });
+        check_number(checkpoint.number)?;
+        let files = StaticFileProviderBuilder::read_write(dir.path())
+            .with_blocks_per_file(1024)
+            .build::<EthPrimitives>()?;
+        write_ancestor_headers(&files, 0, std::slice::from_ref(&genesis))?;
+        files.commit()?;
+        drop(files);
+
+        let files = StaticFileProviderBuilder::read_write(dir.path())
+            .with_blocks_per_file(1024)
+            .build::<EthPrimitives>()?;
+        write_ancestor_headers(&files, checkpoint.number, std::slice::from_ref(&checkpoint))?;
+        files.commit()?;
+        drop(files);
+
+        let files = StaticFileProviderBuilder::read_only(dir.path())
+            .with_blocks_per_file(1024)
+            .build::<EthPrimitives>()?;
+        assert_eq!(files.block_hash(0)?, Some(genesis.hash()));
+        assert_eq!(files.block_hash(checkpoint.number)?, Some(checkpoint.hash()));
+        assert_eq!(files.block_hash(checkpoint.number / 2)?, None);
         Ok(())
     }
 }

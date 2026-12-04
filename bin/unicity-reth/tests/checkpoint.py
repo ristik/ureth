@@ -2,6 +2,7 @@
 """Start from a checkpoint and compare with a full replay.
 
   checkpoint.py small WORKDIR   # 400 blocks, export at 307, negative and kill tests
+  checkpoint.py ci WORKDIR      # 24 blocks, export at 18, negative and kill tests
   checkpoint.py large WORKDIR   # measurement with two million accounts and four million slots
 
 UNICITY_RETH and CHECKPOINT_CHAIN name the node binary and the `checkpoint_chain` example.
@@ -79,6 +80,8 @@ class Config:
 
     def __init__(self, work, ordinary_gas, synthetic_accounts=0):
         self.work = work
+        self.admissions = work / "admissions"
+        self.admissions.mkdir()
         self.start_timeout = 600 if synthetic_accounts else 120
         self.world = H("world")
         fixture = json.loads((DATA / "vr-hook.json").read_text())
@@ -235,17 +238,24 @@ class Producer:
                 parentTimestamp=self.timestamp, genesisHash=self.genesis, collector=self.cfg.collector,
                 maxGas=self.cfg.max_gas, state=self.state)
         choice = {"headBlockHash": self.parent, "safeBlockHash": self.parent, "finalizedBlockHash": self.parent}
-        answer = self.node.engine("engine_forkchoiceUpdatedWithSealV1", choice, job["attributes"], job["input"])
-        if not answer["payloadId"]:
-            raise RuntimeError(f"block {n}: {answer}")
-        time.sleep(wait)
-        built = self.node.engine("engine_getPayloadWithSealV1", answer["payloadId"])
-        payload = built["executionPayload"]
-        if len(payload["transactions"]) != txs:
+        for attempt in range(5):
+            answer = self.node.engine("engine_forkchoiceUpdatedWithSealV1", choice, job["attributes"], job["input"])
+            if not answer["payloadId"]:
+                raise RuntimeError(f"block {n}: {answer}")
+            time.sleep(wait * (2**attempt))
+            built = self.node.engine("engine_getPayloadWithSealV1", answer["payloadId"])
+            payload = built["executionPayload"]
+            if len(payload["transactions"]) == txs:
+                break
+            log(f"block {n}: attempt {attempt + 1} built {len(payload['transactions'])} transactions, want {txs}")
+        else:
             raise RuntimeError(f"block {n}: {len(payload['transactions'])} transactions, want {txs}")
         bound = H("bind", companion=built["sealCompanion"], blockHash=payload["blockHash"])
         block = {"number": n, "hash": payload["blockHash"], "payload": payload, "txs": txs, "rotate": rotate,
                  "beaconRoot": job["attributes"]["parentBeaconBlockRoot"], "companion": bound["companion"]}
+        # The local file stands in for the Go caller's verified admission evidence.
+        admission = {"pairBinding": bound["companion"]["pairBinding"], "witnesses": ["0x01", "0x02"]}
+        (self.cfg.admissions / block["hash"]).write_text(json.dumps(admission))
         self.node.import_block(block)
         self.blocks.append(block)
         self.parent, self.number = block["hash"], n
@@ -253,8 +263,10 @@ class Producer:
         return block
 
 
-def deploy_code(runtime):
-    return f"60{len(runtime) // 2:02x}80600b6000396000f3" + runtime
+def deploy_code(runtime, init=""):
+    length = len(runtime) // 2
+    offset = 11 + len(init) // 2
+    return f"{init}60{length:02x}8060{offset:02x}6000396000f3{runtime}"
 
 
 def tool(args, cwd=None, check=True):
@@ -275,9 +287,11 @@ def export(cfg, datadir, block, output):
     return json.loads(p.stdout.strip().splitlines()[-1])
 
 
-def import_args(cfg, source, datadir, trusted, *extra):
+def import_args(cfg, source, datadir, trusted, *extra, admission=None):
+    admission = admission if admission is not None else cfg.admissions / trusted
     return [BIN, "checkpoint-import", "--chain", str(cfg.path), "--datadir", str(datadir),
-            "--log.file.max-files", "0", "--color", "never", "--input", str(source), "--trusted-hash", trusted, *cfg.unicity, *extra]
+            "--log.file.max-files", "0", "--color", "never", "--input", str(source), "--trusted-hash", trusted,
+            "--admission", str(admission), *cfg.unicity, *extra]
 
 
 def size(path):
@@ -343,7 +357,7 @@ def small_chain(cfg, total):
             p.send("0x" + f"{0xE0000 + n:040x}", value=n)
             txs = 6
             if n % 9 == 0:
-                p.send(None, deploy_code(KV_CODE + f"{n:08x}"), gas=400_000)
+                p.send(None, deploy_code(KV_CODE + f"{n:08x}", init="602a600155"), gas=400_000)
                 txs += 1
             p.produce(txs)
         if n in (1, 2, 49, 50, 51, 100, 306, 307, 308, total):
@@ -442,9 +456,10 @@ def negatives(cfg, source, trusted, blocks, n):
         return state[:at] + b"\1" + (key - 1).to_bytes(32, "big") + bytes(32) + state[at:], code
 
     def wrong_ancestor(m, state, code):
-        header = bytearray.fromhex(m["ancestors"][100][2:])
+        i = len(m["ancestors"]) // 2
+        header = bytearray.fromhex(m["ancestors"][i][2:])
         header[-40] ^= 1
-        m["ancestors"][100] = "0x" + header.hex()
+        m["ancestors"][i] = "0x" + header.hex()
 
     def short_ancestors(m, state, code):
         m["ancestors"] = m["ancestors"][1:]
@@ -456,10 +471,9 @@ def negatives(cfg, source, trusted, blocks, n):
     def parent_state_dropped(m, state, code):
         m["storageChanges"] = m["storageChanges"][1:]
 
-    def receipt_gas(m, state, code):
-        last = m["blocks"][1]["receipts"][-1]
-        key = "cumulative_gas_used" if "cumulative_gas_used" in last else "cumulativeGasUsed"
-        last[key] = hex(int(last[key], 16) - 1) if isinstance(last[key], str) else last[key] - 1
+    def receipt_root(m, state, code):
+        receipts = m["blocks"][1]["receipts"]
+        receipts[-1] = receipts[0]
 
     def parent_body(m, state, code):
         m["blocks"][0]["rlp"] = m["blocks"][1]["rlp"]
@@ -469,18 +483,23 @@ def negatives(cfg, source, trusted, blocks, n):
         m["storageChanges"].append([address, key, hex(int(value, 16) ^ 1)])
 
     def other_companion(m, state, code):
-        m["companion"] = blocks[n - 1]["companion"]
+        m["companion"] = {key: blocks[n - 1]["companion"][key] for key in m["companion"]}
 
-    def forged_companion(m, state, code):
-        m["companion"] = H("forge", companion=m["companion"])["companion"]
+    def other_records(m, state, code):
+        m["companion"]["records"] = blocks[n - 1]["companion"]["records"]
+
+    def seed_admission(m, state, code):
+        m["companion"]["pairBinding"] = blocks[n]["companion"]["pairBinding"]
+
+    def seed_witnesses(m, state, code):
+        m["companion"]["witnesses"] = ["0x01", "0x02"]
 
     def truncated(m, state, code):
         return state[:-70], code
 
     cases = [account, missing_code, changed_code, missing_slot, changed_slot, extra_zero_slot, wrong_ancestor,
-             short_ancestors, parent_state, parent_state_dropped, receipt_gas, parent_body,
-             doubled_change, other_companion,
-             forged_companion, truncated]
+             short_ancestors, parent_state, parent_state_dropped, receipt_root, parent_body,
+             doubled_change, other_companion, other_records, seed_admission, seed_witnesses, truncated]
     target = cfg.work / "negative"
     for case in cases + [None]:
         if case:
@@ -491,6 +510,8 @@ def negatives(cfg, source, trusted, blocks, n):
         why = [line for line in p.stderr.splitlines() if line.strip()]
         assert p.returncode != 0, f"{name} was accepted"
         assert "panicked" not in p.stderr, p.stderr
+        if case in (seed_admission, seed_witnesses):
+            assert "unknown field" in p.stderr, p.stderr
         assert not target.exists(), f"{name} left a data directory"
         log("refused", name, "|", " / ".join(line.strip() for line in why if "stack" not in line.lower())[:260])
         if case:
@@ -545,6 +566,13 @@ def negatives(cfg, source, trusted, blocks, n):
         path.unlink()
         path.symlink_to(source / path.name)
     disposition("symlink-chunk", link, "open checkpoint file state-00000000.bin")
+
+    declared = sum(path.stat().st_size for path in source.iterdir())
+    p, _ = tool(import_args(cfg, source, target, trusted, "--max-input-bytes", str(declared - 1)), check=False)
+    assert p.returncode and "byte import budget" in p.stderr and not target.exists(), p.stderr
+    wrong_admission = cfg.admissions / blocks[n - 1]["hash"]
+    p, _ = tool(import_args(cfg, source, target, trusted, admission=wrong_admission), check=False)
+    assert p.returncode and "does not name the checkpoint block" in p.stderr and not target.exists(), p.stderr
 
 
 def start_paused(cfg, command, phase):
@@ -763,6 +791,44 @@ def small(work, n=307, total=400):
     log("SMALL PASSED")
 
 
+def ci(work):
+    cfg = Config(work, 47_000_000)
+    n, total = 18, 24
+    original, producer = small_chain(cfg, total)
+    blocks = producer.blocks
+    trusted = blocks[n]["hash"]
+    source = work / "export"
+    assert export(cfg, original.datadir, n, source)["hash"] == trusted
+    base = json.loads((source / "base.json").read_text())
+    assert set(base["companion"]) == {"rootInput", "b1Update", "records"}
+    negatives(cfg, source, trusted, blocks, n)
+    kills(cfg, original.datadir, source, trusted, blocks[n], blocks[n + 1:])
+
+    replay = Node(cfg, "replay", binary=STOCK)
+    replay.start()
+    for block in blocks[1:]:
+        replay.import_block(block)
+    target = work / "checkpoint"
+    tool(import_args(cfg, source, target, trusted))
+    node = Node(cfg, "checkpoint", target, binary=FOLLOW)
+    follow(cfg, node, blocks, n, total, {n + 1: signal.SIGKILL})
+    same_head([replay, node], total)
+    companion = node.rpc("unicity_getSealCompanionV1", trusted)["companion"]
+    assert companion["witnesses"] == ["0x01", "0x02"]
+    assert companion["pairBinding"] == blocks[n]["companion"]["pairBinding"]
+    receipts = replay.rpc("eth_getBlockReceipts", trusted)
+    assert node.rpc("eth_getBlockReceipts", trusted) == receipts
+    contract = receipts[-1]["contractAddress"]
+    assert contract is not None, receipts[-1]
+    for height, value in [(n - 1, 0), (n, 42)]:
+        for who in (replay, node):
+            assert int(who.rpc("eth_getStorageAt", contract, "0x" + word(1), hex(height)), 16) == value
+    node.stop()
+    replay.stop()
+    same_state(cfg, [replay, node], total)
+    log("CI PASSED")
+
+
 # ---- large state ------------------------------------------------------------------------------
 
 def large(work, rows=6_300_000):
@@ -826,4 +892,4 @@ if __name__ == "__main__":
     if mode == "large" and len(sys.argv) > 3:
         large(work, rows=int(sys.argv[3]))
     else:
-        {"small": small, "large": large}[mode](work)
+        {"small": small, "ci": ci, "large": large}[mode](work)

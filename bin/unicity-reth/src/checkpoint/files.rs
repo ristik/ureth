@@ -1,23 +1,31 @@
 //! Checkpoint framing and atomic publication.
 
-use alloy_primitives::B256;
+use alloy_primitives::{Bytes, B256};
 use eyre::{ensure, eyre, WrapErr};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{
+    de::{DeserializeOwned, Error, IgnoredAny, SeqAccess, Visitor},
+    Deserialize, Deserializer, Serialize,
+};
 use sha2::{Digest, Sha256};
 use std::{
+    fmt,
     fs::{self, File},
     io::{self, BufReader, BufWriter, Cursor, Read, Write},
+    marker::PhantomData,
     path::{Path, PathBuf},
 };
 use tempfile::TempDir;
 
-pub(super) const FORMAT: &str = "unicity-checkpoint-1";
+pub(super) const FORMAT: &str = "unicity-checkpoint-2";
 const MANIFEST: &str = "manifest.json";
 const BASE: &str = "base.json";
 const CHUNK_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CHUNKS: usize = 65_536;
 const MAX_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_BASE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_ADMISSION_BYTES: u64 = 9 * 1024 * 1024;
+pub(super) const MAX_HEADER_BYTES: usize = 64 * 1024;
+pub(super) const DEFAULT_INPUT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 pub(super) const STAGING_PREFIX: &str = ".unicity-checkpoint-staging-";
 
 #[derive(Serialize, Deserialize)]
@@ -27,11 +35,15 @@ pub(super) struct Manifest {
     pub chain_id: u64,
     pub genesis_hash: B256,
     pub number: u64,
+    #[serde(deserialize_with = "header_bytes")]
+    pub anchor: Bytes,
     pub accounts: u64,
     pub slots: u64,
     pub codes: u64,
     pub base: FileDigest,
+    #[serde(deserialize_with = "chunk_list")]
     pub state_chunks: Vec<Chunk>,
+    #[serde(deserialize_with = "chunk_list")]
     pub code_chunks: Vec<Chunk>,
 }
 
@@ -63,6 +75,93 @@ impl Stream {
         };
         format!("{prefix}-{index:08}.bin")
     }
+}
+
+fn chunk_list<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Chunk>, D::Error> {
+    bounded_vec::<_, _, MAX_CHUNKS>(d)
+}
+
+pub(super) fn header_bytes<'de, D: Deserializer<'de>>(d: D) -> Result<Bytes, D::Error> {
+    bounded_bytes::<_, MAX_HEADER_BYTES>(d)
+}
+
+pub(super) fn bounded_bytes<'de, D: Deserializer<'de>, const MAX: usize>(
+    d: D,
+) -> Result<Bytes, D::Error> {
+    struct HexBytes<const MAX: usize>;
+
+    impl<const MAX: usize> Visitor<'_> for HexBytes<MAX> {
+        type Value = Bytes;
+
+        fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(out, "prefixed hex of at most {MAX} bytes")
+        }
+
+        fn visit_str<E: Error>(self, value: &str) -> Result<Bytes, E> {
+            if !value.starts_with("0x") || value.len() > MAX * 2 + 2 {
+                return Err(E::invalid_value(
+                    serde::de::Unexpected::Str("invalid hex length"),
+                    &self,
+                ));
+            }
+            value.parse().map_err(E::custom)
+        }
+    }
+
+    d.deserialize_str(HexBytes::<MAX>)
+}
+
+pub(super) fn bounded_vec<'de, D, T, const MAX: usize>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Bounded<T, const MAX: usize>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>, const MAX: usize> Visitor<'de> for Bounded<T, MAX> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(out, "an array with at most {MAX} elements")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+            let mut rows = Vec::new();
+            while rows.len() < MAX {
+                let Some(row) = seq.next_element()? else { return Ok(rows) };
+                rows.push(row);
+            }
+            if seq.next_element::<IgnoredAny>()?.is_some() {
+                return Err(A::Error::invalid_length(MAX + 1, &self));
+            }
+            Ok(rows)
+        }
+    }
+
+    d.deserialize_seq(Bounded::<T, MAX>(PhantomData))
+}
+
+pub(super) fn read_admission<T: DeserializeOwned>(path: &Path) -> eyre::Result<T> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{open, Mode, OFlags};
+        File::from(open(path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK, Mode::empty())?)
+    };
+    #[cfg(not(unix))]
+    let file = File::open(path)?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && (1..=MAX_ADMISSION_BYTES).contains(&metadata.len()),
+        "invalid local admission file length or type"
+    );
+    let mut reader = BufReader::new(file.take(MAX_ADMISSION_BYTES + 1));
+    let admission =
+        serde_json::from_reader(&mut reader).wrap_err("decode local checkpoint admission")?;
+    ensure!(
+        reader.get_ref().limit() == MAX_ADMISSION_BYTES + 1 - metadata.len(),
+        "admission file length changed"
+    );
+    Ok(admission)
 }
 
 fn bytes_in(chunks: &[Chunk]) -> eyre::Result<u64> {
@@ -137,18 +236,24 @@ impl Input {
         eyre::bail!("checkpoint import is unsupported on this platform")
     }
 
-    pub(super) fn manifest(&self) -> eyre::Result<Manifest> {
+    pub(super) fn manifest(&self, max_input_bytes: u64) -> eyre::Result<Manifest> {
         let file = self.file(MANIFEST)?;
         let len = file.metadata()?.len();
-        ensure!((1..=MAX_MANIFEST_BYTES).contains(&len), "invalid manifest length");
-        let mut reader = BufReader::new(file.take(MAX_MANIFEST_BYTES + 1));
+        let max_manifest = MAX_MANIFEST_BYTES.min(max_input_bytes);
+        ensure!((1..=max_manifest).contains(&len), "invalid manifest length");
+        let mut reader = BufReader::new(file.take(max_manifest + 1));
         let manifest: Manifest =
             serde_json::from_reader(&mut reader).wrap_err("decode manifest")?;
-        ensure!(
-            reader.get_ref().limit() == MAX_MANIFEST_BYTES + 1 - len,
-            "manifest length changed"
-        );
+        ensure!(reader.get_ref().limit() == max_manifest + 1 - len, "manifest length changed");
         manifest.validate()?;
+        let total = len +
+            manifest.base.bytes +
+            bytes_in(&manifest.state_chunks)? +
+            bytes_in(&manifest.code_chunks)?;
+        ensure!(
+            total <= max_input_bytes,
+            "checkpoint declares {total} bytes, above the {max_input_bytes} byte import budget"
+        );
         let expected = 2 + manifest.state_chunks.len() + manifest.code_chunks.len();
         let actual = fs::read_dir(&self.path)?
             .take(expected + 1)
