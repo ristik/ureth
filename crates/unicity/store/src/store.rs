@@ -63,9 +63,9 @@ const NAMED_DATABASES: usize = 5;
 
 /// Upper bound of the memory map this store's environment may grow to.
 ///
-/// The companion set is small next to reth's own databases, so four gibibytes is a generous
-/// ceiling that still keeps the environment from trying to reserve an enormous address range.
-const MAX_MAP_SIZE: usize = 4 * 1024 * 1024 * 1024;
+/// MDBX grows the file as pages are used. Retaining full companions over a
+/// long epoch needs room for their witnesses and both companion indexes.
+const MAX_MAP_SIZE: usize = 64 * 1024 * 1024 * 1024;
 
 /// The three outcomes of a companion lookup.
 ///
@@ -123,12 +123,15 @@ pub struct CompanionStore {
 /// environment is touched. Dropping the returned value closes it, and a later [`open`] on the same
 /// path observes every write that returned successfully.
 pub fn open(path: impl AsRef<Path>) -> Result<CompanionStore, StoreError> {
-    let path = path.as_ref();
+    open_with_map_size(path.as_ref(), MAX_MAP_SIZE)
+}
+
+fn open_with_map_size(path: &Path, max_map_size: usize) -> Result<CompanionStore, StoreError> {
     std::fs::create_dir_all(path)?;
 
     let mut builder = Environment::builder();
     builder.set_max_dbs(NAMED_DATABASES);
-    builder.set_geometry(Geometry { size: Some(0..MAX_MAP_SIZE), ..Default::default() });
+    builder.set_geometry(Geometry { size: Some(0..max_map_size), ..Default::default() });
     let env = builder.open(path)?;
 
     let txn = env.begin_rw_txn()?;
@@ -452,5 +455,47 @@ fn read_meta_number<K: TransactionKind>(
                 .map_err(|_| StoreError::Corrupt("metadata number is not eight bytes"))?;
             Ok(Some(u64::from_be_bytes(raw)))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::{keccak256, Bytes};
+
+    #[test]
+    fn a_full_store_resumes_writing_after_its_map_grows() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let companion = SealCompanion {
+            root_input: Bytes::new(),
+            b1_update: Bytes::new(),
+            records: Bytes::new(),
+            pair_binding: Bytes::new(),
+            witnesses: vec![Bytes::from(vec![1; 64 * 1024])],
+            provenance: "test".into(),
+        };
+        let store = open_with_map_size(dir.path(), 1024 * 1024)?;
+        let hash = |height: u64| keccak256(height.to_be_bytes());
+        let refused = (1..=128)
+            .find_map(|height| match store.put(hash(height), height, &companion) {
+                Ok(()) => None,
+                Err(StoreError::Mdbx(reth_libmdbx::Error::MapFull)) => Some(height),
+                Err(error) => panic!("unexpected write error at {height}: {error}"),
+            })
+            .expect("the small map must fill");
+        assert!(refused > 1);
+        assert_eq!(store.get(hash(refused))?, Lookup::Unknown);
+        drop(store);
+
+        let store = open(dir.path())?;
+        assert_eq!(store.get(hash(1))?, Lookup::Found(companion.clone()));
+        assert_eq!(store.get(hash(refused - 1))?, Lookup::Found(companion.clone()));
+        store.put(hash(refused), refused, &companion)?;
+        assert_eq!(store.get(hash(refused))?, Lookup::Found(companion));
+        assert_eq!(
+            store.entries_in_range(refused - 1, refused + 1)?,
+            vec![(hash(refused - 1), refused - 1), (hash(refused), refused)]
+        );
+        Ok(())
     }
 }
