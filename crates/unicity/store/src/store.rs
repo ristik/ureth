@@ -477,9 +477,9 @@ mod tests {
         let store = open_with_map_size(dir.path(), 1024 * 1024)?;
         let hash = |height: u64| keccak256(height.to_be_bytes());
         let refused = (1..=128)
-            .find_map(|height| match store.put(hash(height), height, &companion) {
-                Ok(()) => None,
-                Err(StoreError::Mdbx(reth_libmdbx::Error::MapFull)) => Some(height),
+            .find(|&height| match store.put(hash(height), height, &companion) {
+                Ok(()) => false,
+                Err(StoreError::Mdbx(reth_libmdbx::Error::MapFull)) => true,
                 Err(error) => panic!("unexpected write error at {height}: {error}"),
             })
             .expect("the small map must fill");
