@@ -62,7 +62,7 @@ pub(crate) fn check_history(
         provider.block_body_indices(first).map_err(read_error)?.is_none()
     {
         return Err(ErrorObjectOwned::owned(
-            -32000,
+            4444,
             format!("log history is unavailable at block {first}; query a full archive node"),
             None::<()>,
         ));

@@ -826,7 +826,7 @@ def assert_missing_log_history(call, method, query, first):
         call(method, query)
     except RuntimeError as err:
         expected = f"log history is unavailable at block {first}; query a full archive node"
-        assert "'code': -32000" in str(err) and expected in str(err), err
+        assert "'code': 4444" in str(err) and expected in str(err), err
     else:
         raise AssertionError(f"{method} answered despite missing history: {query}")
 
