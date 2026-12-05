@@ -8,6 +8,10 @@ use alloy_consensus::{transaction::SignableTransaction, TxLegacy};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_primitives::{hex, Address, Bytes, TxKind, B256, U256};
 use alloy_rpc_types_engine::PayloadAttributes;
+use jsonrpsee::{
+    core::{client::ClientT, params::ArrayParams, ClientError},
+    ws_client::WsClientBuilder,
+};
 use reth_ethereum_primitives::{Transaction, TransactionSigned};
 use reth_primitives_traits::crypto::secp256k1::sign_message;
 use reth_unicity_execution::{
@@ -22,7 +26,10 @@ use reth_unicity_execution::{
 use reth_unicity_payload::UnicityPayloadAttributes;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::io::{BufRead, Write};
+use std::{
+    io::{BufRead, Write},
+    time::Duration,
+};
 
 /// Root progress and UC time of the `poa-elect` fixture (`testdata/vr-hook.json`), less one.
 const PROGRESS: u64 = 3_100;
@@ -33,6 +40,8 @@ const UC_TIME: u64 = 1_700_003_601;
 enum Request {
     /// The pins of the world.
     World,
+    /// Call the test node over WebSocket.
+    WsRpc { url: String, method: String, params: Vec<serde_json::Value> },
     /// The build request for the child of `parent`.
     #[serde(rename_all = "camelCase")]
     Next {
@@ -256,7 +265,29 @@ fn answer(request: Request) -> serde_json::Value {
             let signed = TransactionSigned::new_unhashed(tx, signature);
             serde_json::json!({"raw": hex::encode_prefixed(signed.encoded_2718())})
         }
+        Request::WsRpc { url, method, params } => ws_rpc(&url, &method, params),
     }
+}
+
+fn ws_rpc(url: &str, method: &str, params: Vec<serde_json::Value>) -> serde_json::Value {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let client = WsClientBuilder::default()
+            .connection_timeout(Duration::from_secs(30))
+            .request_timeout(Duration::from_secs(30))
+            .build(url)
+            .await
+            .expect("connect to the test node over WebSocket");
+        let mut args = ArrayParams::new();
+        for value in params {
+            args.insert(value).unwrap();
+        }
+        match client.request::<serde_json::Value, _>(method, args).await {
+            Ok(result) => serde_json::json!({"result": result}),
+            Err(ClientError::Call(error)) => serde_json::json!({"error": error}),
+            Err(error) => panic!("WebSocket request {method}: {error}"),
+        }
+    })
 }
 
 fn main() {

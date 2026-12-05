@@ -17,7 +17,6 @@ use std::sync::{Arc, OnceLock};
 
 use alloy_primitives::Address;
 use alloy_rpc_types_engine::{ExecutionData, PayloadError};
-use alloy_rpc_types_eth::Filter;
 use jsonrpsee::RpcModule;
 use reth_chainspec::{ChainSpec, ChainSpecProvider, EthereumHardforks};
 use reth_engine_primitives::{EngineApiValidator, PayloadValidator};
@@ -314,24 +313,31 @@ where
                 let provider = ctx.provider().clone();
                 let filter = ctx.registry.eth_handlers().filter.clone();
                 let genesis = ctx.config().chain.genesis().number.unwrap_or_default();
-                #[derive(serde::Deserialize)]
-                struct LogParams {
-                    filter: Filter,
-                }
-                let log_module = |engine| -> eyre::Result<_> {
+                let log_module = |engine: bool| -> eyre::Result<_> {
+                    use crate::logs::{check_history, parse_filter, LogQuery};
+
+                    let mut logs = RpcModule::new(());
+                    if !engine {
+                        let filter = filter.clone();
+                        let provider = provider.clone();
+                        logs.register_async_method("eth_newFilter", move |params, _, _| {
+                            let filter = filter.clone();
+                            let provider = provider.clone();
+                            async move {
+                                let query = parse_filter(params)?;
+                                check_history(&provider, genesis, &query, LogQuery::Installed)?;
+                                EthFilterApiServer::new_filter(&filter, query).await
+                            }
+                        })?;
+                    }
                     let filter = filter.clone();
                     let provider = provider.clone();
-                    let mut logs = RpcModule::new(());
                     logs.register_async_method("eth_getLogs", move |params, _, _| {
                         let filter = filter.clone();
                         let provider = provider.clone();
                         async move {
-                            let query = if params.is_object() {
-                                params.parse::<LogParams>()?.filter
-                            } else {
-                                params.sequence().next()?
-                            };
-                            crate::logs::check_history(&provider, genesis, &query)?;
+                            let query = parse_filter(params)?;
+                            check_history(&provider, genesis, &query, LogQuery::Direct)?;
                             if engine {
                                 EngineEthFilter::logs(&filter, query, QueryLimits::no_limits())
                                     .await

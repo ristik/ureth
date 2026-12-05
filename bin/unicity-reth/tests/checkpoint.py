@@ -136,8 +136,9 @@ class Config:
 
 
 class Node:
-    def __init__(self, cfg, name, datadir=None, extra=(), binary=BIN):
+    def __init__(self, cfg, name, datadir=None, extra=(), binary=BIN, websocket=False):
         self.cfg, self.name, self.extra, self.binary = cfg, name, list(extra), binary
+        self.websocket = websocket
         self.datadir = Path(datadir or cfg.work / name)
         self.proc = None
         self.secret = os.urandom(32)
@@ -158,6 +159,9 @@ class Node:
             "--rpc.txfeecap", "0", "--txpool.gas-limit", str(self.cfg.max_gas),
             "--log.file.max-files", "0", "--color", "never", *self.cfg.unicity, *self.extra,
         ]
+        if self.websocket:
+            self.ws_port = free_port()
+            command += ["--ws", "--ws.addr", "127.0.0.1", "--ws.port", str(self.ws_port), "--ws.api", "eth"]
         self.proc = subprocess.Popen(command, stdout=self.logfile.open("w"), stderr=subprocess.STDOUT)
         RUNNING.append(self.proc)
         began = time.time()
@@ -187,6 +191,13 @@ class Node:
                                          {"Content-Type": "application/json", **(headers or {})})
         with urllib.request.urlopen(request, timeout=120) as response:
             result = json.load(response)
+        return self.rpc_result(method, result)
+
+    def ws_rpc(self, method, *params):
+        result = H("wsRpc", url=f"ws://127.0.0.1:{self.ws_port}", method=method, params=list(params))
+        return self.rpc_result(method, result)
+
+    def rpc_result(self, method, result):
         if "error" in result:
             raise RuntimeError(f"{self.name} {method}: {result['error']}")
         return result["result"]
@@ -803,6 +814,23 @@ def small(work, n=307, total=400):
     log("SMALL PASSED")
 
 
+def assert_installed_events(call, query, expected):
+    filter_id = call("eth_newFilter", query)
+    assert call("eth_getFilterLogs", filter_id) == expected
+    assert call("eth_getFilterChanges", filter_id) == expected
+    assert call("eth_uninstallFilter", filter_id)
+
+
+def assert_missing_log_history(call, method, query, first):
+    try:
+        call(method, query)
+    except RuntimeError as err:
+        expected = f"log history is unavailable at block {first}; query a full archive node"
+        assert "'code': -32000" in str(err) and expected in str(err), err
+    else:
+        raise AssertionError(f"{method} answered despite missing history: {query}")
+
+
 def sparse(work):
     work.mkdir(exist_ok=True)
     cfg = Config(work, 47_000_000)
@@ -811,7 +839,7 @@ def sparse(work):
     genesis = json.loads(cfg.path.read_text())
     genesis["alloc"][logger] = {"balance": "0x0", "nonce": "0x1", "code": "0x60006000a000"}
     cfg.path.write_text(json.dumps(genesis))
-    original = Node(cfg, "original", binary=STOCK)
+    original = Node(cfg, "original", binary=STOCK, websocket=True)
     original.start()
     p = Producer(cfg, original)
     for height in range(1, total + 1):
@@ -820,9 +848,12 @@ def sparse(work):
             p.send(logger)
         p.produce(int(produces_log))
     retained = {"address": logger, "fromBlock": hex(n - 1), "toBlock": hex(total)}
-    expected = original.rpc("eth_getLogs", retained)
-    assert [int(event["blockNumber"], 16) for event in expected] == list(range(n - 1, total + 1)), expected
-    assert len(original.rpc("eth_getLogs", {"address": logger, "fromBlock": "0x1", "toBlock": "0x1"})) == 1
+    spanning = {**retained, "fromBlock": "0x1"}
+    all_events = original.rpc("eth_getLogs", spanning)
+    assert [int(event["blockNumber"], 16) for event in all_events] == [1, 40, *range(n - 1, total + 1)], all_events
+    for call in (original.rpc, original.ws_rpc):
+        assert_installed_events(call, spanning, all_events)
+    expected = all_events[2:]
     original.stop()
 
     source, target = work / "export", work / "checkpoint"
@@ -839,20 +870,23 @@ def sparse(work):
     log("sparse static files verified in all six segments")
 
     small_ranges = [arg for segment in segments for arg in (f"--static-files.blocks-per-file.{segment}", "16")]
-    node = Node(cfg, "checkpoint", target, extra=small_ranges, binary=FOLLOW)
+    node = Node(cfg, "checkpoint", target, extra=small_ranges, binary=FOLLOW, websocket=True)
     follow(cfg, node, p.blocks, n, total, {n + 1: signal.SIGKILL})
     assert node.block(total)["stateRoot"] == p.blocks[total]["payload"]["stateRoot"]
+    missing = [
+        (spanning, 1), ({"fromBlock": "earliest"}, 1), ({"fromBlock": hex(n - 2)}, n - 2),
+        ({"blockHash": p.blocks[40]["hash"]}, 40),
+    ]
     for call in (node.rpc, node.engine):
         assert call("eth_getLogs", retained) == expected
         assert call("eth_getLogs", named={"filter": {"blockHash": p.blocks[n]["hash"]}}) == [expected[1]]
-        for query in ({"fromBlock": "0x1"}, {"fromBlock": "earliest"}, {"fromBlock": hex(n - 2)},
-                      {"blockHash": p.blocks[40]["hash"]}):
-            try:
-                call("eth_getLogs", {"address": logger, **query})
-            except RuntimeError as err:
-                assert "log history is unavailable" in str(err), err
-            else:
-                raise AssertionError(f"eth_getLogs answered despite missing history: {query}")
+        for query, first in missing:
+            assert_missing_log_history(call, "eth_getLogs", {"address": logger, **query}, first)
+    for call in (node.rpc, node.ws_rpc):
+        assert_installed_events(call, retained, expected)
+        for query, first in [*missing, ({**spanning, "toBlock": hex(total + 1)}, 1)]:
+            assert_missing_log_history(call, "eth_newFilter", {"address": logger, **query}, first)
+    log("HTTP and WebSocket installed filters verified against full replay and checkpoint history")
     node.stop()
     log("SPARSE PASSED")
 

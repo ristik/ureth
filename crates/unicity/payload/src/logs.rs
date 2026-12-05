@@ -1,6 +1,26 @@
 use alloy_rpc_types_eth::{Filter, FilterBlockOption};
-use jsonrpsee::{core::RpcResult, types::ErrorObjectOwned};
+use jsonrpsee::{
+    core::RpcResult,
+    types::{ErrorObjectOwned, Params},
+};
 use reth_storage_api::{BlockBodyIndicesProvider, BlockIdReader};
+
+pub(crate) fn parse_filter(params: Params<'_>) -> RpcResult<Filter> {
+    #[derive(serde::Deserialize)]
+    struct LogParams {
+        filter: Filter,
+    }
+    Ok(if params.is_object() {
+        params.parse::<LogParams>()?.filter
+    } else {
+        params.sequence().next()?
+    })
+}
+
+pub(crate) enum LogQuery {
+    Direct,
+    Installed,
+}
 
 /// A checkpoint keeps genesis and the bodies of N-1 and N. The upstream
 /// earliest-block check can see genesis even when the intervening bodies are absent.
@@ -8,6 +28,7 @@ pub(crate) fn check_history(
     provider: &(impl BlockIdReader + BlockBodyIndicesProvider),
     genesis: u64,
     filter: &Filter,
+    query: LogQuery,
 ) -> RpcResult<()> {
     let first = match filter.block_option {
         FilterBlockOption::AtBlockHash(hash) => provider.block_number(hash).map_err(read_error)?,
@@ -22,8 +43,15 @@ pub(crate) fn check_history(
                 return Ok(());
             };
             let last = last.flatten().unwrap_or(head);
-            if first > last || last > head {
-                return Ok(()); // the stock handler owns invalid and future range semantics
+            let last = match query {
+                // A direct query beyond the head is rejected by the stock handler.
+                LogQuery::Direct if last > head => return Ok(()),
+                LogQuery::Direct => last,
+                // Installation can succeed before toBlock arrives. Check the existing prefix.
+                LogQuery::Installed => last.min(head),
+            };
+            if first > last {
+                return Ok(());
             }
             Some(if first == genesis && last > genesis { genesis + 1 } else { first })
         }
