@@ -10,6 +10,9 @@ register a table in reth's environment and does not touch reth's databases. A `p
 own transaction and syncs the environment before returning, so a reopen in a fresh process observes
 the write.
 
+The map can grow to 64 GiB. MDBX grows the file as needed. A store created by an earlier release
+can use the higher ceiling on reopen with the new binary.
+
 `get` has three outcomes. `Found` carries the companion, byte-identical to what was stored.
 `Unavailable` says the node cannot produce the companion and has published a retention horizon,
 which accompanies the answer. The horizon is the node's retention boundary, not a claim about the
