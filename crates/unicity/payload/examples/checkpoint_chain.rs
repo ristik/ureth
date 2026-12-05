@@ -40,7 +40,7 @@ const UC_TIME: u64 = 1_700_003_601;
 enum Request {
     /// The pins of the world.
     World,
-    /// Call the test node over WebSocket.
+    /// Call the test node over `WebSocket`.
     WsRpc { url: String, method: String, params: Vec<serde_json::Value> },
     /// The build request for the child of `parent`.
     #[serde(rename_all = "camelCase")]
