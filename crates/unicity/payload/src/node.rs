@@ -17,6 +17,8 @@ use std::sync::{Arc, OnceLock};
 
 use alloy_primitives::Address;
 use alloy_rpc_types_engine::{ExecutionData, PayloadError};
+use alloy_rpc_types_eth::Filter;
+use jsonrpsee::RpcModule;
 use reth_chainspec::{ChainSpec, ChainSpecProvider, EthereumHardforks};
 use reth_engine_primitives::{EngineApiValidator, PayloadValidator};
 use reth_ethereum_payload_builder::{EthereumBuilderConfig, EthereumExecutionPayloadValidator};
@@ -39,6 +41,7 @@ use reth_payload_primitives::{
 use reth_payload_validator::{cancun, prague, shanghai};
 use reth_primitives_traits::{Block as _, SealedBlock};
 use reth_provider::{CanonStateSubscriptions, EthStorage};
+use reth_rpc_eth_api::{EngineEthFilter, EthFilterApiServer, QueryLimits};
 use reth_rpc_server_types::RethRpcModule;
 use reth_storage_api::{
     BlockIdReader, BlockNumReader, BlockReader, HeaderProvider, StateProviderFactory,
@@ -309,6 +312,47 @@ where
                 // reachable without naming the eth-api trait. The store cell is the same one the
                 // engine API add-on resolved.
                 let provider = ctx.provider().clone();
+                let filter = ctx.registry.eth_handlers().filter.clone();
+                let genesis = ctx.config().chain.genesis().number.unwrap_or_default();
+                #[derive(serde::Deserialize)]
+                struct LogParams {
+                    filter: Filter,
+                }
+                let log_module = |engine| -> eyre::Result<_> {
+                    let filter = filter.clone();
+                    let provider = provider.clone();
+                    let mut logs = RpcModule::new(());
+                    logs.register_async_method("eth_getLogs", move |params, _, _| {
+                        let filter = filter.clone();
+                        let provider = provider.clone();
+                        async move {
+                            let query = if params.is_object() {
+                                params.parse::<LogParams>()?.filter
+                            } else {
+                                params.sequence().next()?
+                            };
+                            crate::logs::check_history(&provider, genesis, &query)?;
+                            if engine {
+                                EngineEthFilter::logs(&filter, query, QueryLimits::no_limits())
+                                    .await
+                            } else {
+                                EthFilterApiServer::logs(&filter, query).await
+                            }
+                        }
+                    })?;
+                    Ok(logs)
+                };
+                ctx.auth_module.replace_auth_methods(log_module(true)?)?;
+                let logs = log_module(false)?;
+                if ctx.modules.module_config().contains_http(&RethRpcModule::Eth) {
+                    ctx.modules.replace_http(logs.clone())?;
+                }
+                if ctx.modules.module_config().contains_ws(&RethRpcModule::Eth) {
+                    ctx.modules.replace_ws(logs.clone())?;
+                }
+                if ctx.modules.module_config().contains_ipc(&RethRpcModule::Eth) {
+                    ctx.modules.replace_ipc(logs)?;
+                }
                 let store = companion_store(&store, ctx.config().datadir().data_dir())?;
                 ctx.modules.merge_configured(unicity_rpc_module(
                     provider.clone(),
