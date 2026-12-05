@@ -21,7 +21,7 @@ use std::path::Path;
 
 use alloy_primitives::B256;
 use reth_libmdbx::{
-    Database, DatabaseFlags, Environment, Geometry, Transaction, TransactionKind, WriteFlags,
+    Database, DatabaseFlags, Environment, Geometry, Mode, Transaction, TransactionKind, WriteFlags,
 };
 use reth_unicity_execution::wire::SealCompanion;
 
@@ -139,6 +139,22 @@ pub fn open(path: impl AsRef<Path>) -> Result<CompanionStore, StoreError> {
     let accounting_by_number = txn.create_db(Some(ACCOUNTING_BY_NUMBER), DatabaseFlags::empty())?;
     txn.commit()?;
 
+    Ok(CompanionStore { companions, by_number, accounting, accounting_by_number, meta, env })
+}
+
+/// Opens an existing companion store without creating or changing any records.
+pub fn open_read_only(path: impl AsRef<Path>) -> Result<CompanionStore, StoreError> {
+    let mut builder = Environment::builder();
+    builder.set_max_dbs(NAMED_DATABASES);
+    builder.set_flags(Mode::ReadOnly.into());
+    let env = builder.open(path.as_ref())?;
+    let txn = env.begin_ro_txn()?;
+    let companions = txn.open_db(Some(COMPANIONS))?;
+    let by_number = txn.open_db(Some(BY_NUMBER))?;
+    let meta = txn.open_db(Some(META))?;
+    let accounting = txn.open_db(Some(ACCOUNTING))?;
+    let accounting_by_number = txn.open_db(Some(ACCOUNTING_BY_NUMBER))?;
+    txn.commit()?;
     Ok(CompanionStore { companions, by_number, accounting, accounting_by_number, meta, env })
 }
 

@@ -46,4 +46,4 @@ mod store;
 
 pub use accounting::{StoredAccounting, RULE_VERSION};
 pub use error::StoreError;
-pub use store::{open, CompanionStore, Lookup};
+pub use store::{open, open_read_only, CompanionStore, Lookup};

@@ -287,6 +287,60 @@ fn rpc_accounting_from_receipts(
     })
 }
 
+/// Derives the accounting record of an imported checkpoint block.
+///
+/// The base arrived with its state, so nothing about it is taken from the companion alone: the
+/// retained binding is re-checked exactly as after a restart, and the base is executed again on the
+/// state at its parent, which must reproduce its header. That is what ties the root input, the
+/// update and the record import to the block. The gas split of the execution must also be the one
+/// its receipts give. Needs the parent's receipts for the parent's own gas split. The caller stores
+/// the record; it still becomes usable only through [`admit_recovered_head`].
+pub fn derive_base_accounting<P>(
+    provider: &P,
+    store: &CompanionStore,
+    seal: UnicitySealConfig,
+    number: u64,
+) -> eyre::Result<reth_unicity_store::StoredAccounting>
+where
+    P: BlockReader<
+            Block = Block,
+            Header = Header,
+            Transaction = TransactionSigned,
+            Receipt = Receipt,
+        > + ChainSpecProvider<ChainSpec = ChainSpec>
+        + StateProviderFactory,
+{
+    let chain = provider.chain_spec();
+    let genesis = chain.genesis_hash();
+    let base = check_retained(provider, store, seal, genesis, number)?;
+    let profile = block_profile(provider, &chain, &base.header, seal.profile)?;
+    let accounting = rpc_accounting_from_receipts(provider, &base.header, profile)?;
+    CompletedParent::from_local_storage(accounting, &base.header, profile)
+        .map_err(|error| eyre::eyre!("base accounting refused: {error:?}"))?;
+    let block = provider
+        .block_by_hash(base.hash)?
+        .ok_or_else(|| eyre::eyre!("body missing for base block {number}"))?
+        .try_into_recovered()
+        .map_err(|error| eyre::eyre!("sender recovery failed at {number}: {error:?}"))?;
+    let bound = retained_rpc_input(provider, store, seal, block.sealed_block())?;
+    let state = provider.state_by_block_hash(base.parent.hash())?;
+    let config =
+        UnicityEvmConfig::new(unicity_eth_config(chain.clone(), &seal.b1), Arc::new(bound));
+    let replay =
+        replay_complete(&config, StateProviderDatabase::new(state.as_ref()), &state, &block)
+            .map_err(|error| eyre::eyre!("base block {number} does not re-execute: {error}"))?;
+    eyre::ensure!(
+        replay.parent.for_local_storage() == accounting,
+        "executing base block {number} gives another gas split than its receipts"
+    );
+    Ok(reth_unicity_store::StoredAccounting {
+        chain_id: chain.chain().id(),
+        genesis_hash: genesis,
+        block_number: number,
+        accounting,
+    })
+}
+
 /// Recovery admission of the canonical head, the only way a token read back from the sidecar
 /// becomes usable.
 ///

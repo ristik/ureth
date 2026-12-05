@@ -17,11 +17,14 @@ use reth_cli_util::allocator::tikv_jemalloc_sys as _;
 #[unsafe(export_name = "malloc_conf")]
 static MALLOC_CONF: &[u8] = b"prof:true,prof_active:true,lg_prof_sample:19\0";
 
+mod checkpoint;
+
 use alloy_primitives::{Address, B256};
 use clap::{Args, Parser};
 use reth_cli::chainspec::ChainSpecParser;
 use reth_config::Config as RethConfig;
 use reth_ethereum_cli::{chainspec::EthereumChainSpecParser, interface::Cli};
+use reth_rpc_server_types::DefaultRpcModuleValidator;
 use reth_unicity_execution::{
     block::BlockProfile,
     bridge_receipts::{genesis_bears_rule, verify_chain_spec_genesis, BridgeReceiptPins},
@@ -228,6 +231,11 @@ impl UnicityArgs {
         Ok(context)
     }
 
+    /// The pair pins every binding must name.
+    const fn pins(&self) -> PairPins {
+        PairPins { network_id: self.network_id, root_genesis_id: self.root_genesis_id }
+    }
+
     /// The bridge-receipt pins: all three flags or none.
     fn bridge_receipts(&self) -> eyre::Result<Option<BridgeReceiptPins>> {
         match (
@@ -318,8 +326,15 @@ fn main() {
         unsafe { std::env::set_var("RUST_BACKTRACE", "1") };
     }
 
-    if let Err(err) = Cli::<UnicityChainSpecParser, UnicityArgs>::parse().run(
+    if let Err(err) = Cli::<
+        UnicityChainSpecParser,
+        UnicityArgs,
+        DefaultRpcModuleValidator,
+        checkpoint::CheckpointCommand,
+    >::parse()
+    .run(
         async move |mut builder, args: UnicityArgs| {
+            checkpoint::refuse_incomplete(builder.config().datadir().data_dir())?;
             let profile = args.profile()?;
             let b1 = args.b1(&profile)?;
             // The genesis tuple and emitter table are verified before any service starts, so the
@@ -373,10 +388,7 @@ fn main() {
             let seal = UnicitySealConfig {
                 profile,
                 fee_collector: args.fee_collector,
-                pins: PairPins {
-                    network_id: args.network_id,
-                    root_genesis_id: args.root_genesis_id,
-                },
+                pins: args.pins(),
                 b1,
             };
 
