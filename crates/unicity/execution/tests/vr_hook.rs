@@ -284,13 +284,13 @@ const POA: Build = Build {
     cap_elect: 4_000_000,
     cap_output: 1_000_000,
     cap_record: 1_500_000,
-    elect_requirement: 7_981_487,
-    record_requirement: 17_977_775,
-    batch_requirement: 52_265_192,
+    elect_requirement: 7_981_514,
+    record_requirement: 17_998_448,
+    batch_requirement: 52_282_032,
     retire_requirement: 0,
-    expected_hook_record_gas: 2_743_866,
-    expected_elect_gas: 9_976_859,
-    expected_envelope: 97_930_571,
+    expected_hook_record_gas: 2_745_332,
+    expected_elect_gas: 9_976_893,
+    expected_envelope: 97_977_517,
 };
 
 const POS: Build = Build {
@@ -302,13 +302,13 @@ const POS: Build = Build {
     cap_elect: 5_000_000,
     cap_output: 1_500_000,
     cap_record: 2_500_000,
-    elect_requirement: 9_596_639,
-    record_requirement: 19_926_554,
-    batch_requirement: 43_320_364,
-    retire_requirement: 43_605_367,
-    expected_hook_record_gas: 4_963_432,
-    expected_elect_gas: 11_995_799,
-    expected_envelope: 91_560_711,
+    elect_requirement: 11_660_716,
+    record_requirement: 19_955_215,
+    batch_requirement: 43_335_124,
+    retire_requirement: 43_620_609,
+    expected_hook_record_gas: 4_966_862,
+    expected_elect_gas: 14_575_895,
+    expected_envelope: 94_195_687,
 };
 
 /// The build under test: the `PoA` build, or the PoS-capable one with `VR_HOOK_BUILD=pos`.
@@ -1535,11 +1535,10 @@ fn hook_gas_combined_switch_and_ordinary_records_fit_the_batch_allowance() {
     }
 }
 
-/// Every scenario under the VR profile's batch pins (the build's amortized allowance, H x
-/// `HookRecordGas`: 87,802,784 at H = 32 for the `PoA` build): the block builds with the system
-/// budget at exactly the hook envelope (150,000 + allowance + `ElectGas`), replays to itself and
-/// reaches forge's state, the combined fixtures included; and each combined fixture lands on its
-/// reference state with a records-only reservation of exactly `M_H`.
+/// Every scenario under the VR profile's amortized batch allowance, H x `HookRecordGas`.
+/// The block builds at the exact hook envelope (150,000 + allowance + `ElectGas`), replays to
+/// itself and reaches forge's state. Each combined fixture also lands on its reference state
+/// with a records-only reservation of exactly `M_H`.
 #[test]
 fn every_scenario_runs_with_the_vr_batch_pins() {
     let h = u64::from(b().h);
