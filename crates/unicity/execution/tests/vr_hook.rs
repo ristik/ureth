@@ -76,16 +76,16 @@ const FIXTURE_POS: &str = include_str!("../testdata/vr-hook-pos.json");
 /// `test/vr/fixtures/vr-hook.json` at `FIXTURE_SOURCE`, whose CI regenerates that file and compares
 /// it byte for byte. A changed copy here, or a regenerated file there, shows as a mismatch.
 const FIXTURE_SHA256_POA: B256 =
-    alloy_primitives::b256!("f14727d0acf130d050eb141f70cfadee3163d6a04a3dde2e1b7cc95715171d29");
+    alloy_primitives::b256!("5232b1f0b6847cc4a1f111edb3cf418e6fd33744ea51311bbf6b13316fc79942");
 /// SHA-256 of `testdata/vr-hook-pos.json`, the copy of `test/vr/fixtures/vr-hook-pos.json` (the
 /// generator under `VR_BUILD=pos`: the PoS-capable VR build, H = 16).
 const FIXTURE_SHA256_POS: B256 =
-    alloy_primitives::b256!("a7b8d74e39eaefd20ee3076de567ab359ce018bb7287c1b068c154cfdf145759");
+    alloy_primitives::b256!("e481d0ec4a30b39243fcff90db41a350fa47d78da99645ee57d170482507e7b4");
 /// The unicity-pos-contracts commit the fixture was copied from.
 const FIXTURE_SOURCE: &str =
-    "unicity-pos-contracts 85950b44 (bft-core#1319: record kind 9 PoPMissed; the origin of its registry genesis)";
+    "unicity-pos-contracts cc87667342d8fbfabe694b678fde6712775e560a (PR #120, PoA)";
 const FIXTURE_SOURCE_POS: &str =
-    "unicity-pos-contracts 85950b44 (bft-core#1319: record kind 9 PoPMissed; ElectionPolicy, PosElectionAdapter, the PoS-capable build, H = 16)";
+    "unicity-pos-contracts cc87667342d8fbfabe694b678fde6712775e560a (PR #120, PoS, H = 16)";
 /// Every scenario the generator (`test/vr/VRHookState.t.sol`) dumps, exactly.
 const SCENARIOS: [&str; 36] = [
     "attach-revert",
@@ -284,13 +284,13 @@ const POA: Build = Build {
     cap_elect: 4_000_000,
     cap_output: 1_000_000,
     cap_record: 1_500_000,
-    elect_requirement: 7_981_487,
-    record_requirement: 17_977_775,
-    batch_requirement: 52_265_192,
+    elect_requirement: 7_981_514,
+    record_requirement: 17_998_448,
+    batch_requirement: 52_282_032,
     retire_requirement: 0,
-    expected_hook_record_gas: 2_743_866,
-    expected_elect_gas: 9_976_859,
-    expected_envelope: 97_930_571,
+    expected_hook_record_gas: 2_745_332,
+    expected_elect_gas: 9_976_893,
+    expected_envelope: 97_977_517,
 };
 
 const POS: Build = Build {
@@ -302,13 +302,13 @@ const POS: Build = Build {
     cap_elect: 5_000_000,
     cap_output: 1_500_000,
     cap_record: 2_500_000,
-    elect_requirement: 9_596_639,
-    record_requirement: 19_926_554,
-    batch_requirement: 43_320_364,
-    retire_requirement: 43_605_367,
-    expected_hook_record_gas: 4_963_432,
-    expected_elect_gas: 11_995_799,
-    expected_envelope: 91_560_711,
+    elect_requirement: 11_660_716,
+    record_requirement: 19_955_215,
+    batch_requirement: 43_335_124,
+    retire_requirement: 43_620_609,
+    expected_hook_record_gas: 4_966_862,
+    expected_elect_gas: 14_575_895,
+    expected_envelope: 94_195_687,
 };
 
 /// The build under test: the `PoA` build, or the PoS-capable one with `VR_HOOK_BUILD=pos`.
@@ -1535,11 +1535,10 @@ fn hook_gas_combined_switch_and_ordinary_records_fit_the_batch_allowance() {
     }
 }
 
-/// Every scenario under the VR profile's batch pins (the build's amortized allowance, H x
-/// `HookRecordGas`: 87,802,784 at H = 32 for the `PoA` build): the block builds with the system
-/// budget at exactly the hook envelope (150,000 + allowance + `ElectGas`), replays to itself and
-/// reaches forge's state, the combined fixtures included; and each combined fixture lands on its
-/// reference state with a records-only reservation of exactly `M_H`.
+/// Every scenario under the VR profile's amortized batch allowance, H x `HookRecordGas`.
+/// The block builds at the exact hook envelope (150,000 + allowance + `ElectGas`), replays to
+/// itself and reaches forge's state. Each combined fixture also lands on its reference state
+/// with a records-only reservation of exactly `M_H`.
 #[test]
 fn every_scenario_runs_with_the_vr_batch_pins() {
     let h = u64::from(b().h);
