@@ -76,16 +76,16 @@ const FIXTURE_POS: &str = include_str!("../testdata/vr-hook-pos.json");
 /// `test/vr/fixtures/vr-hook.json` at `FIXTURE_SOURCE`, whose CI regenerates that file and compares
 /// it byte for byte. A changed copy here, or a regenerated file there, shows as a mismatch.
 const FIXTURE_SHA256_POA: B256 =
-    alloy_primitives::b256!("f14727d0acf130d050eb141f70cfadee3163d6a04a3dde2e1b7cc95715171d29");
+    alloy_primitives::b256!("5232b1f0b6847cc4a1f111edb3cf418e6fd33744ea51311bbf6b13316fc79942");
 /// SHA-256 of `testdata/vr-hook-pos.json`, the copy of `test/vr/fixtures/vr-hook-pos.json` (the
 /// generator under `VR_BUILD=pos`: the PoS-capable VR build, H = 16).
 const FIXTURE_SHA256_POS: B256 =
-    alloy_primitives::b256!("a7b8d74e39eaefd20ee3076de567ab359ce018bb7287c1b068c154cfdf145759");
+    alloy_primitives::b256!("e481d0ec4a30b39243fcff90db41a350fa47d78da99645ee57d170482507e7b4");
 /// The unicity-pos-contracts commit the fixture was copied from.
 const FIXTURE_SOURCE: &str =
-    "unicity-pos-contracts 85950b44 (bft-core#1319: record kind 9 PoPMissed; the origin of its registry genesis)";
+    "unicity-pos-contracts cc87667342d8fbfabe694b678fde6712775e560a (PR #120, PoA)";
 const FIXTURE_SOURCE_POS: &str =
-    "unicity-pos-contracts 85950b44 (bft-core#1319: record kind 9 PoPMissed; ElectionPolicy, PosElectionAdapter, the PoS-capable build, H = 16)";
+    "unicity-pos-contracts cc87667342d8fbfabe694b678fde6712775e560a (PR #120, PoS, H = 16)";
 /// Every scenario the generator (`test/vr/VRHookState.t.sol`) dumps, exactly.
 const SCENARIOS: [&str; 36] = [
     "attach-revert",
