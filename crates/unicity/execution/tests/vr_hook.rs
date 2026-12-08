@@ -77,25 +77,25 @@ const FIXTURE_POS_STANDING: &str = include_str!("../testdata/vr-hook-pos-standin
 /// `test/vr/fixtures/vr-hook.json` at `FIXTURE_SOURCE`, whose CI regenerates that file and compares
 /// it byte for byte. A changed copy here, or a regenerated file there, shows as a mismatch.
 const FIXTURE_SHA256_POA: B256 =
-    alloy_primitives::b256!("4f652a0a1d9e7ed6c5dfe14687a132f335815d54c348b6286d7137de2891d4da");
+    alloy_primitives::b256!("a2f3b96289ec7d6f6cb16b8f1eb99d935af65576dcd65ebcca3e92add9f84ac0");
 /// SHA-256 of `testdata/vr-hook-pos.json`, the copy of `test/vr/fixtures/vr-hook-pos.json` (the
 /// generator under `VR_BUILD=pos`: the PoS-capable VR build, H = 16).
 const FIXTURE_SHA256_POS: B256 =
-    alloy_primitives::b256!("0bbd178e3329411de1162cd41a790362e3301b6c588f8391e70c4c2d78a45e0d");
+    alloy_primitives::b256!("3bd7e03c51abe0e547d10650cc1cfb82da18fd8fe4223d12ade4cddb3f925dc3");
 /// SHA-256 of `testdata/vr-hook-pos-standing.json`, the copy of
 /// `test/vr/fixtures/vr-hook-pos-standing.json` (`VR_BUILD=pos VR_STANDING=1`: the `PoS16` build
 /// with a standing facet and a custody, the custody being holder 0).
 const FIXTURE_SHA256_POS_STANDING: B256 =
-    alloy_primitives::b256!("b29f12701785b282b67dd60eeb87313e3da5a5d8366e2004adf085af90f2bdb8");
+    alloy_primitives::b256!("ab76fb064c00fd2ef58529f4007ebd3dd4c7e0dcd01096bed2477de91f38b74c");
 /// The unicity-pos-contracts commit the fixture was copied from.
 const FIXTURE_SOURCE: &str =
-    "unicity-pos-contracts da355e841bef347a992cd75f9ece0b4289017119 (PR #124, PoA)";
+    "unicity-pos-contracts 40897069dc592e81c1e5b0e2475d6039d0e23c4d (PR #126 merge, PoA)";
 const FIXTURE_SOURCE_POS: &str =
-    "unicity-pos-contracts da355e841bef347a992cd75f9ece0b4289017119 (PR #124, PoS, H = 16)";
+    "unicity-pos-contracts 40897069dc592e81c1e5b0e2475d6039d0e23c4d (PR #126 merge, PoS, H = 16)";
 const FIXTURE_SOURCE_POS_STANDING: &str =
-    "unicity-pos-contracts da355e841bef347a992cd75f9ece0b4289017119 (PR #124, PoS standing, H = 16)";
+    "unicity-pos-contracts 40897069dc592e81c1e5b0e2475d6039d0e23c4d (PR #126 merge, PoS standing, H = 16)";
 /// Every scenario the generator (`test/vr/VRHookState.t.sol`) dumps, exactly.
-const SCENARIOS: [&str; 38] = [
+const SCENARIOS: [&str; 39] = [
     "attach-revert",
     "batch32-exhausted",
     "batch32-max",
@@ -114,6 +114,7 @@ const SCENARIOS: [&str; 38] = [
     "mixed-last",
     "mixed-middle",
     "native-stall",
+    "native-stall-tail",
     "native-worst",
     "output-huge",
     "output-invalid",
@@ -137,11 +138,12 @@ const SCENARIOS: [&str; 38] = [
 ];
 /// The scenarios only the standing fixture declares (the foreign-switch batches, the custody repair
 /// path and the full Ready boundary), in the fixture's (sorted) order.
-const STANDING_SCENARIOS: [&str; 8] = [
+const STANDING_SCENARIOS: [&str; 9] = [
     "standing-foreign-first",
     "standing-foreign-last",
     "standing-foreign-middle",
     "standing-foreign-split",
+    "standing-foreign-split-staged",
     "standing-native-exhausted",
     "standing-native-full",
     "standing-native-worst",
@@ -189,12 +191,13 @@ const OUTER_RESERVE: u64 = 60_000;
 /// 32-change queue after).
 const NATIVE_VR_GAS: u64 = 7_500_000;
 /// What `ValidatorRegistry.elect` spends before the custody repair step (gate, watchdog, context)
-/// at its worst: the call that first stalls a Healthy module (`native-stall`), whose `watch` scans
-/// the full 32-change queue and tests all four overdue `ForceRemove`s (`MAX_PENDING_FORCE`) against
-/// 16 members before it marks the module Stalled and the same call repairs. Forge measures 778,182
-/// (the elect hook minus the step frame; 48,907 when the module is already Faulted), plus 21,818
-/// of margin: the allowance is a round 800,000, the same in bft-core B2's gate.
-const NATIVE_PRE_STEP_GAS: u64 = 778_182 + 21_818;
+/// at its worst: the call that first stalls a Healthy module with the four overdue `ForceRemove`s
+/// (`MAX_PENDING_FORCE`) last in pending order (`native-stall-tail`). Its `watch` reads the 28
+/// other Scheduled changes of the full queue, then tests the four removals against 16 members
+/// before it marks the module Stalled and the same call repairs. Forge measures 861,682 (the elect
+/// hook minus the step frame; 778,182 with the removals first, 48,907 when the module is already
+/// Faulted), plus 38,318 of margin: the allowance is a round 900,000, the same in bft-core's gate.
+const NATIVE_PRE_STEP_GAS: u64 = 861_682 + 38_318;
 /// VR's own work in the worst Boundary (16 installed, 15 activated, the switch and a holder entry):
 /// forge `test/vr/VRGas.t.sol` measures 2,221,076 with cheap callbacks.
 const G_BOUNDARY_VR: u64 = 2_300_000;
@@ -277,8 +280,12 @@ struct Build {
     /// below `R_H + B`; with one (standing) the custody's segment burns its whole `H x CAP_RECORD`
     /// next to the Boundary's callbacks and it exceeds it, so it sets `M_H`: the foreign switch
     /// (`standing-foreign-*`), where both modules' segments are paid besides the custody's, is the
-    /// largest.
+    /// largest, the split with the 16 staged consent clears (`standing-foreign-split-staged`) at
+    /// its top.
     combined_requirement: u64,
+    /// The combined fixture that measures exactly `combined_requirement` (every other one measures
+    /// no more): each fixture is bisected in its own test.
+    combined_worst: &'static str,
     /// The numbers the pins are asserted to be (the derivation's result; see the PR).
     expected_hook_record_gas: u64,
     expected_elect_gas: u64,
@@ -368,9 +375,10 @@ const POA: Build = Build {
     batch_requirement: 52_282_032,
     retire_requirement: 0,
     combined_requirement: 67_771_881,
+    combined_worst: "mixed-first",
     expected_hook_record_gas: 2745340,
-    expected_elect_gas: 15_765_148,
-    expected_envelope: 103766028,
+    expected_elect_gas: 15_890_148,
+    expected_envelope: 103891028,
 };
 
 const POS: Build = Build {
@@ -388,9 +396,10 @@ const POS: Build = Build {
     batch_requirement: 43_335_124,
     retire_requirement: 43_620_609,
     combined_requirement: 59_935_963,
+    combined_worst: "mixed-first",
     expected_hook_record_gas: 4966878,
-    expected_elect_gas: 19_635_140,
-    expected_envelope: 99255188,
+    expected_elect_gas: 19_760_140,
+    expected_envelope: 99380188,
 };
 
 const POS_STANDING: Build = Build {
@@ -404,10 +413,11 @@ const POS_STANDING: Build = Build {
     record_requirement: 20_010_130,
     batch_requirement: 43_356_911,
     retire_requirement: 42_218_421,
-    combined_requirement: 100_675_968,
-    expected_hook_record_gas: 7865310,
-    expected_elect_gas: 19_635_140,
-    expected_envelope: 145630100,
+    combined_requirement: 100_988_938,
+    combined_worst: "standing-foreign-split-staged",
+    expected_hook_record_gas: 7889761,
+    expected_elect_gas: 19_760_140,
+    expected_envelope: 146146316,
     ..POS
 };
 
@@ -439,12 +449,15 @@ const COMBINED: [&str; 3] = ["mixed-first", "mixed-middle", "mixed-last"];
 /// foreign module A, the switch from A to a third module B in one H call. The custody takes the
 /// whole batch at `CAP_RECORD` per record and A and B their segments (H records together), every
 /// switch callback at its cap; `-split` has R's Ack in an earlier block (A's segment is the
-/// Boundary alone, B takes H - 1) and also bounds the custody module's own split first switch.
-const STANDING_COMBINED: [&str; 4] = [
+/// Boundary alone, B takes H - 1) and also bounds the custody module's own split first switch;
+/// `-split-staged` is the split with all 16 members' staged standing offers captured by R, so the
+/// switching Boundary also installs them and clears 16 staged offers and staged bindings.
+const STANDING_COMBINED: [&str; 5] = [
     "standing-foreign-first",
     "standing-foreign-middle",
     "standing-foreign-last",
     "standing-foreign-split",
+    "standing-foreign-split-staged",
 ];
 
 /// The combined fixtures of the build under test.
@@ -1499,8 +1512,8 @@ fn elect_gas_covers_the_custody_repair_step_with_the_margin() {
     assert_eq!(n, budget + budget / 63 + OUTER_RESERVE + NATIVE_PRE_STEP_GAS);
     assert!(b().elect_gas() >= pin(n), "ElectGas {} below pin({n})", b().elect_gas());
     let want = match b().name {
-        "poa" => (12_612_118, 15_765_148),
-        _ => (15_708_112, 19_635_140),
+        "poa" => (12_712_118, 15_890_148),
+        _ => (15_808_112, 19_760_140),
     };
     assert_eq!((n, pin(n)), want, "the contracts' figures for {}", b().name);
     println!(
@@ -1527,6 +1540,7 @@ fn the_standing_custody_repair_runs_within_the_modelled_need() {
         "standing-native-full",
         "standing-native-exhausted",
         "native-stall",
+        "native-stall-tail",
     ] {
         let g = measure(scenario(name));
         println!(
@@ -1727,29 +1741,79 @@ fn early_short_and_reused_publishes_are_not_faults() {
 /// records call with a 16-member, 64 KiB switching output's Ack, H - 2 ordinary records and its
 /// Boundary, both modules' record callbacks and every switch callback at their maximum caps. The
 /// old module's segment runs through the Boundary, the new one gets the rest, VR stays Healthy, and
-/// each needs no more than `M_H = R_H + B` of reservation.
-#[test]
-fn hook_gas_combined_switch_and_ordinary_records_fit_the_batch_allowance() {
-    let all = measure_group("combined");
-    assert_eq!(all.len(), combined().len());
-    let worst = all.iter().map(|(_, g)| g.min_records).max().unwrap();
-    assert_eq!(worst, b().combined_requirement, "the recorded combined requirement");
-    for (s, g) in &all {
-        assert_eq!((s.h, s.expect.applied), (b().h, u64::from(b().h)), "{}", s.name);
-        println!(
-            "vr-hook: combined {:<13} records gas {:>10}, min budget {:>10} against M_H {} and the allowance {}",
-            s.name,
-            g.records_gas,
-            g.min_records,
-            b().batch_allowance_requirement(),
-            u64::from(b().h) * b().vr_hook_record_gas()
-        );
-        assert!(
-            g.min_records <= b().batch_allowance_requirement(),
-            "{}: M_H must cover it",
-            s.name
-        );
+/// each needs no more than `M_H` of reservation. Each fixture is bisected in its own test (each
+/// takes minutes in the debug interpreter): every one measures at most the recorded
+/// `combined_requirement`, and the build's `combined_worst` measures exactly it, so the recorded
+/// figure is their maximum.
+fn combined_fixture_fits(name: &str) {
+    if !combined().contains(&name) {
+        return; // a standing-only fixture under a non-standing build
     }
+    let s = scenario(name);
+    let g = measure(s);
+    assert_eq!((s.h, s.expect.applied), (b().h, u64::from(b().h)), "{name}");
+    println!(
+        "vr-hook: combined {name:<13} records gas {:>10}, min budget {:>10} against M_H {} and the allowance {}",
+        g.records_gas,
+        g.min_records,
+        b().batch_allowance_requirement(),
+        u64::from(b().h) * b().vr_hook_record_gas()
+    );
+    assert!(
+        g.min_records <= b().combined_requirement,
+        "{name}: {} above the recorded combined requirement",
+        g.min_records
+    );
+    if name == b().combined_worst {
+        assert_eq!(g.min_records, b().combined_requirement, "the recorded combined requirement");
+    }
+    assert!(g.min_records <= b().batch_allowance_requirement(), "{name}: M_H must cover it");
+}
+
+/// The combined fixtures that have a test of their own below, in the order of `COMBINED` and
+/// `STANDING_COMBINED`.
+const COMBINED_TESTED: [&str; 8] = [
+    "mixed-first",
+    "mixed-middle",
+    "mixed-last",
+    "standing-foreign-first",
+    "standing-foreign-middle",
+    "standing-foreign-last",
+    "standing-foreign-split",
+    "standing-foreign-split-staged",
+];
+
+#[test]
+fn every_combined_fixture_has_its_own_test() {
+    let all: Vec<&str> = COMBINED.iter().chain(STANDING_COMBINED.iter()).copied().collect();
+    assert_eq!(all, COMBINED_TESTED);
+    assert!(combined().contains(&b().combined_worst));
+    assert_eq!(
+        fixture().scenarios.iter().filter(|s| gas_group(s) == "combined").count(),
+        combined().len()
+    );
+}
+
+macro_rules! combined_fixture_test {
+    ($($test:ident => $name:literal,)*) => {
+        $(
+            #[test]
+            fn $test() {
+                combined_fixture_fits($name);
+            }
+        )*
+    };
+}
+
+combined_fixture_test! {
+    hook_gas_combined_mixed_first => "mixed-first",
+    hook_gas_combined_mixed_middle => "mixed-middle",
+    hook_gas_combined_mixed_last => "mixed-last",
+    hook_gas_combined_standing_foreign_first => "standing-foreign-first",
+    hook_gas_combined_standing_foreign_middle => "standing-foreign-middle",
+    hook_gas_combined_standing_foreign_last => "standing-foreign-last",
+    hook_gas_combined_standing_foreign_split => "standing-foreign-split",
+    hook_gas_combined_standing_foreign_split_staged => "standing-foreign-split-staged",
 }
 
 /// Every scenario under the VR profile's amortized batch allowance, H x `HookRecordGas`.
@@ -1885,6 +1949,7 @@ fn vr_hook_measurement() {
         "watch-elect-max",
         "native-worst",
         "native-stall",
+        "native-stall-tail",
         "poa-elect-16",
         "poa-elect-search",
     ];
