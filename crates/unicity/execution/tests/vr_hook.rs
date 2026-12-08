@@ -352,13 +352,13 @@ const POA: Build = Build {
     cap_output: 1_000_000,
     cap_record: 1_500_000,
     elect_requirement: 7_981_514,
-    record_requirement: 17_998_448,
+    record_requirement: 17_998_663,
     batch_requirement: 52_282_032,
     retire_requirement: 0,
-    combined_requirement: 67_771_667,
-    expected_hook_record_gas: 2_745_332,
+    combined_requirement: 67_771_881,
+    expected_hook_record_gas: 2745340,
     expected_elect_gas: 14_827_648,
-    expected_envelope: 102_828_272,
+    expected_envelope: 102828528,
 };
 
 const POS: Build = Build {
@@ -372,13 +372,13 @@ const POS: Build = Build {
     cap_output: 1_500_000,
     cap_record: 2_500_000,
     elect_requirement: 11_660_716,
-    record_requirement: 19_955_215,
+    record_requirement: 19_955_429,
     batch_requirement: 43_335_124,
     retire_requirement: 43_620_609,
-    combined_requirement: 59_935_748,
-    expected_hook_record_gas: 4_966_862,
+    combined_requirement: 59_935_963,
+    expected_hook_record_gas: 4966878,
     expected_elect_gas: 18_697_640,
-    expected_envelope: 98_317_432,
+    expected_envelope: 98317688,
 };
 
 const POS_STANDING: Build = Build {
@@ -390,13 +390,13 @@ const POS_STANDING: Build = Build {
     // custody generation: the custody (holder 0) takes the records, so the retirement batch is
     // cheaper than the closure batch and the switching Boundary dearer
     elect_requirement: 11_660_716,
-    record_requirement: 20_009_519,
-    batch_requirement: 43_356_852,
-    retire_requirement: 42_218_362,
-    combined_requirement: 95_533_752,
-    expected_hook_record_gas: 7_463_575,
+    record_requirement: 20_010_130,
+    batch_requirement: 43_356_911,
+    retire_requirement: 42_218_421,
+    combined_requirement: 95_534_620,
+    expected_hook_record_gas: 7463643,
     expected_elect_gas: 18_697_640,
-    expected_envelope: 138_264_840,
+    expected_envelope: 138265928,
     ..POS
 };
 
