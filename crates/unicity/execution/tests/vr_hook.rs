@@ -393,7 +393,7 @@ const POS_STANDING: Build = Build {
     combined_requirement: 95_533_752,
     expected_hook_record_gas: 7_463_575,
     expected_elect_gas: 17_045_480,
-    expected_envelope: 0,
+    expected_envelope: 136_612_680,
     ..POS
 };
 
