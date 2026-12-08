@@ -283,6 +283,9 @@ struct Build {
     /// largest, the split with the 16 staged consent clears (`standing-foreign-split-staged`) at
     /// its top.
     combined_requirement: u64,
+    /// The combined fixture that measures exactly `combined_requirement` (every other one measures
+    /// no more): each fixture is bisected in its own test.
+    combined_worst: &'static str,
     /// The numbers the pins are asserted to be (the derivation's result; see the PR).
     expected_hook_record_gas: u64,
     expected_elect_gas: u64,
@@ -372,6 +375,7 @@ const POA: Build = Build {
     batch_requirement: 52_282_032,
     retire_requirement: 0,
     combined_requirement: 67_771_881,
+    combined_worst: "mixed-first",
     expected_hook_record_gas: 2745340,
     expected_elect_gas: 15_890_148,
     expected_envelope: 103891028,
@@ -392,6 +396,7 @@ const POS: Build = Build {
     batch_requirement: 43_335_124,
     retire_requirement: 43_620_609,
     combined_requirement: 59_935_963,
+    combined_worst: "mixed-first",
     expected_hook_record_gas: 4966878,
     expected_elect_gas: 19_760_140,
     expected_envelope: 99380188,
@@ -409,6 +414,7 @@ const POS_STANDING: Build = Build {
     batch_requirement: 43_356_911,
     retire_requirement: 42_218_421,
     combined_requirement: 100_988_938,
+    combined_worst: "standing-foreign-split-staged",
     expected_hook_record_gas: 7889761,
     expected_elect_gas: 19_760_140,
     expected_envelope: 146146316,
@@ -1735,29 +1741,79 @@ fn early_short_and_reused_publishes_are_not_faults() {
 /// records call with a 16-member, 64 KiB switching output's Ack, H - 2 ordinary records and its
 /// Boundary, both modules' record callbacks and every switch callback at their maximum caps. The
 /// old module's segment runs through the Boundary, the new one gets the rest, VR stays Healthy, and
-/// each needs no more than `M_H = R_H + B` of reservation.
-#[test]
-fn hook_gas_combined_switch_and_ordinary_records_fit_the_batch_allowance() {
-    let all = measure_group("combined");
-    assert_eq!(all.len(), combined().len());
-    let worst = all.iter().map(|(_, g)| g.min_records).max().unwrap();
-    assert_eq!(worst, b().combined_requirement, "the recorded combined requirement");
-    for (s, g) in &all {
-        assert_eq!((s.h, s.expect.applied), (b().h, u64::from(b().h)), "{}", s.name);
-        println!(
-            "vr-hook: combined {:<13} records gas {:>10}, min budget {:>10} against M_H {} and the allowance {}",
-            s.name,
-            g.records_gas,
-            g.min_records,
-            b().batch_allowance_requirement(),
-            u64::from(b().h) * b().vr_hook_record_gas()
-        );
-        assert!(
-            g.min_records <= b().batch_allowance_requirement(),
-            "{}: M_H must cover it",
-            s.name
-        );
+/// each needs no more than `M_H` of reservation. Each fixture is bisected in its own test (each
+/// takes minutes in the debug interpreter): every one measures at most the recorded
+/// `combined_requirement`, and the build's `combined_worst` measures exactly it, so the recorded
+/// figure is their maximum.
+fn combined_fixture_fits(name: &str) {
+    if !combined().contains(&name) {
+        return; // a standing-only fixture under a non-standing build
     }
+    let s = scenario(name);
+    let g = measure(s);
+    assert_eq!((s.h, s.expect.applied), (b().h, u64::from(b().h)), "{name}");
+    println!(
+        "vr-hook: combined {name:<13} records gas {:>10}, min budget {:>10} against M_H {} and the allowance {}",
+        g.records_gas,
+        g.min_records,
+        b().batch_allowance_requirement(),
+        u64::from(b().h) * b().vr_hook_record_gas()
+    );
+    assert!(
+        g.min_records <= b().combined_requirement,
+        "{name}: {} above the recorded combined requirement",
+        g.min_records
+    );
+    if name == b().combined_worst {
+        assert_eq!(g.min_records, b().combined_requirement, "the recorded combined requirement");
+    }
+    assert!(g.min_records <= b().batch_allowance_requirement(), "{name}: M_H must cover it");
+}
+
+/// The combined fixtures that have a test of their own below, in the order of `COMBINED` and
+/// `STANDING_COMBINED`.
+const COMBINED_TESTED: [&str; 8] = [
+    "mixed-first",
+    "mixed-middle",
+    "mixed-last",
+    "standing-foreign-first",
+    "standing-foreign-middle",
+    "standing-foreign-last",
+    "standing-foreign-split",
+    "standing-foreign-split-staged",
+];
+
+#[test]
+fn every_combined_fixture_has_its_own_test() {
+    let all: Vec<&str> = COMBINED.iter().chain(STANDING_COMBINED.iter()).copied().collect();
+    assert_eq!(all, COMBINED_TESTED);
+    assert!(combined().contains(&b().combined_worst));
+    assert_eq!(
+        fixture().scenarios.iter().filter(|s| gas_group(s) == "combined").count(),
+        combined().len()
+    );
+}
+
+macro_rules! combined_fixture_test {
+    ($($test:ident => $name:literal,)*) => {
+        $(
+            #[test]
+            fn $test() {
+                combined_fixture_fits($name);
+            }
+        )*
+    };
+}
+
+combined_fixture_test! {
+    hook_gas_combined_mixed_first => "mixed-first",
+    hook_gas_combined_mixed_middle => "mixed-middle",
+    hook_gas_combined_mixed_last => "mixed-last",
+    hook_gas_combined_standing_foreign_first => "standing-foreign-first",
+    hook_gas_combined_standing_foreign_middle => "standing-foreign-middle",
+    hook_gas_combined_standing_foreign_last => "standing-foreign-last",
+    hook_gas_combined_standing_foreign_split => "standing-foreign-split",
+    hook_gas_combined_standing_foreign_split_staged => "standing-foreign-split-staged",
 }
 
 /// Every scenario under the VR profile's amortized batch allowance, H x `HookRecordGas`.
