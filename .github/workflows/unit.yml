@@ -76,6 +76,44 @@ jobs:
           cargo nextest run --locked -p reth-unicity-execution --features test-utils \
             --test block_adapter --no-tests=fail -E 'test(release_profile_)'
 
+  # The test job's filter leaves out integration tests outside the b1/b2 packages, so the VR hook
+  # gas pins would never run. Run them once per hook build so the pins cannot drift unnoticed: a
+  # job per build, in parallel, since the three replays together exceed what the test job's own
+  # timeout leaves after the workspace tests.
+  vr-hook:
+    name: vr hook pins / ${{ matrix.build }}
+    runs-on: ${{ github.repository == 'paradigmxyz/reth' && 'depot-ubuntu-latest-4' || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+    env:
+      RUST_BACKTRACE: 1
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [poa, pos, pos-standing]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: rui314/setup-mold@da13e0b42e392e3a45d1215033a2270b849d7d36 # v1
+      - run: .github/scripts/install_llvm.sh ubuntu
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-targets: false
+          cache-on-failure: true
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: nextest
+      - name: VR hook pin tests (${{ matrix.build }})
+        env:
+          VR_HOOK_BUILD: ${{ matrix.build }}
+        run: |
+          cargo nextest run --locked -p reth-unicity-execution --features test-utils \
+            --test vr_hook --no-tests=fail
+
   bridge-corpus:
     name: Exact shared Go corpus replay
     runs-on: ubuntu-latest
@@ -175,7 +213,7 @@ jobs:
     name: unit success
     runs-on: ubuntu-latest
     if: always()
-    needs: [test, doc, checkpoint]
+    needs: [test, vr-hook, doc, checkpoint]
     timeout-minutes: 30
     steps:
       - name: Decide whether the needed jobs succeeded or failed

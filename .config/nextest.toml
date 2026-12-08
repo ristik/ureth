@@ -27,6 +27,8 @@ slow-timeout = { period = "1m", terminate-after = 5 }
 
 # The VT-02 VR hook gas tests bisect exact gas thresholds over full H = 32 batches that burn 48M
 # gas each in the debug interpreter (about 30 s on the dev server). Headroom over the default.
+# The standing build's combined group bisects every combined fixture (the three mixed-* and the
+# standing-foreign-* batches, about 100M gas each): over three minutes on a hosted CI runner.
 [[profile.default.overrides]]
 filter = "package(reth-unicity-execution) and binary(vr_hook)"
-slow-timeout = { period = "1m", terminate-after = 3 }
+slow-timeout = { period = "1m", terminate-after = 12 }
