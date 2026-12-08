@@ -183,8 +183,10 @@ const OUTER_RESERVE: u64 = 60_000;
 /// 32-change queue after).
 const NATIVE_VR_GAS: u64 = 7_500_000;
 /// What `ValidatorRegistry.elect` spends before the custody repair step (gate, watchdogs, context),
-/// from the forge traces of the standing native scenarios.
-const NATIVE_PRE_STEP_GAS: u64 = 48_907;
+/// from the forge traces of the standing native scenarios (48,907 measured, the elect hook minus
+/// the step frame), plus 1,093 of margin: the allowance is a round 50,000, the same in bft-core
+/// B2's gate.
+const NATIVE_PRE_STEP_GAS: u64 = 48_907 + 1_093;
 /// VR's own work in the worst Boundary (16 installed, 15 activated, the switch and a holder entry):
 /// forge `test/vr/VRGas.t.sol` measures 2,221,076 with cheap callbacks.
 const G_BOUNDARY_VR: u64 = 2_300_000;
@@ -355,8 +357,8 @@ const POA: Build = Build {
     retire_requirement: 0,
     combined_requirement: 67_771_667,
     expected_hook_record_gas: 2_745_332,
-    expected_elect_gas: 14_826_282,
-    expected_envelope: 102_826_906,
+    expected_elect_gas: 14_827_648,
+    expected_envelope: 102_828_272,
 };
 
 const POS: Build = Build {
@@ -375,8 +377,8 @@ const POS: Build = Build {
     retire_requirement: 43_620_609,
     combined_requirement: 59_935_748,
     expected_hook_record_gas: 4_966_862,
-    expected_elect_gas: 18_696_274,
-    expected_envelope: 98_316_066,
+    expected_elect_gas: 18_697_640,
+    expected_envelope: 98_317_432,
 };
 
 const POS_STANDING: Build = Build {
@@ -393,8 +395,8 @@ const POS_STANDING: Build = Build {
     retire_requirement: 42_218_362,
     combined_requirement: 95_533_752,
     expected_hook_record_gas: 7_463_575,
-    expected_elect_gas: 18_696_274,
-    expected_envelope: 138_263_474,
+    expected_elect_gas: 18_697_640,
+    expected_envelope: 138_264_840,
     ..POS
 };
 
@@ -1461,8 +1463,8 @@ fn elect_gas_covers_the_custody_repair_step_with_the_margin() {
     assert_eq!(n, budget + budget / 63 + OUTER_RESERVE + NATIVE_PRE_STEP_GAS);
     assert!(b().elect_gas() >= pin(n), "ElectGas {} below pin({n})", b().elect_gas());
     let want = match b().name {
-        "poa" => (11_861_025, 14_826_282),
-        _ => (14_957_019, 18_696_274),
+        "poa" => (11_862_118, 14_827_648),
+        _ => (14_958_112, 18_697_640),
     };
     assert_eq!((n, pin(n)), want, "the contracts' figures for {}", b().name);
     println!(
@@ -1751,22 +1753,33 @@ fn every_scenario_runs_with_the_vr_batch_pins() {
                 next
             );
             let old = module_log(&after, mock);
-            assert_eq!(
-                old[..2],
-                ["onResolved:1".to_string(), format!("onRecords:{fill}:{}", before_boundary + 2)]
-            );
-            assert_eq!(old[2], "detach");
             let new = module_log(&after, next);
             assert_eq!(new[0], "attach");
-            if before_boundary < ordinary {
+            if b().standing {
+                // the custody (holder 0) takes every record: the modules get no onRecords, only
+                // the switch's own callbacks (the fixture's post-state, checked by `diff` above,
+                // is authoritative)
+                assert_eq!(old, ["onResolved:1".to_string(), "detach".to_string()], "{}", s.name);
+                assert_eq!(new.len(), 1, "{}: {new:?}", s.name);
+            } else {
                 assert_eq!(
-                    new[1],
-                    format!(
-                        "onRecords:{}:{}",
-                        fill + before_boundary + 2,
-                        ordinary - before_boundary
-                    )
+                    old[..2],
+                    [
+                        "onResolved:1".to_string(),
+                        format!("onRecords:{fill}:{}", before_boundary + 2)
+                    ]
                 );
+                assert_eq!(old[2], "detach");
+                if before_boundary < ordinary {
+                    assert_eq!(
+                        new[1],
+                        format!(
+                            "onRecords:{}:{}",
+                            fill + before_boundary + 2,
+                            ordinary - before_boundary
+                        )
+                    );
+                }
             }
             let (before, env) = world.before_hooks();
             let records = RecordsHook { election: Address::ZERO, elect_gas: 0, ..hook };
