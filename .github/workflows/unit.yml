@@ -71,6 +71,17 @@ jobs:
             ${{ matrix.exclude_args }} --workspace \
             --exclude ef-tests --no-tests=warn \
             -E "(!kind(test) and not binary(e2e_testsuite)) or package(reth-unicity-b1) or package(reth-unicity-b2)"
+      # The filter above leaves out integration tests outside the b1/b2 packages, so the VR hook
+      # gas pins would never run. Run them once per hook build so the pins cannot drift unnoticed.
+      - name: VR hook pin tests (${{ matrix.type }})
+        run: |
+          for build in poa pos pos-standing; do
+            echo "::group::VR_HOOK_BUILD=$build"
+            VR_HOOK_BUILD="$build" cargo nextest run --locked \
+              -p reth-unicity-execution --features test-utils \
+              --test vr_hook --no-tests=fail
+            echo "::endgroup::"
+          done
       - name: Unicity execution profile
         run: |
           cargo nextest run --locked -p reth-unicity-execution --features test-utils \
