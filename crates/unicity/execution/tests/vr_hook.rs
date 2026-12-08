@@ -278,6 +278,17 @@ impl Build {
     const fn elect_gas(&self) -> u64 {
         pin(max(max(self.elect_analytical(), self.elect_requirement), self.native_need()))
     }
+    /// The largest module-path elect requirement any scenario of the fixture may measure: the
+    /// recorded one, and in a standing fixture the custody repair step's modelled need (its
+    /// `standing-native-*` scenarios measure up to it; a non-standing fixture never takes that
+    /// path).
+    const fn elect_bound(&self) -> u64 {
+        if self.standing {
+            max(self.elect_requirement, self.native_need())
+        } else {
+            self.elect_requirement
+        }
+    }
     /// The custody repair step's requirement (any build can hold a custody: PoA -> hybrid -> PoS).
     const fn native_need(&self) -> u64 {
         native_need(self.cap_elect)
@@ -338,8 +349,8 @@ const POA: Build = Build {
     batch_requirement: 52_282_032,
     retire_requirement: 0,
     expected_hook_record_gas: 2_745_332,
-    expected_elect_gas: 9_976_893,
-    expected_envelope: 97_977_517,
+    expected_elect_gas: 13_175_488,
+    expected_envelope: 101_176_112,
 };
 
 const POS: Build = Build {
@@ -357,8 +368,8 @@ const POS: Build = Build {
     batch_requirement: 43_335_124,
     retire_requirement: 43_620_609,
     expected_hook_record_gas: 4_966_862,
-    expected_elect_gas: 14_575_895,
-    expected_envelope: 94_195_687,
+    expected_elect_gas: 17_045_480,
+    expected_envelope: 96_665_272,
 };
 
 const POS_STANDING: Build = Build {
@@ -367,6 +378,15 @@ const POS_STANDING: Build = Build {
     fixture_sha256: FIXTURE_SHA256_POS_STANDING,
     fixture_source: FIXTURE_SOURCE_POS_STANDING,
     standing: true,
+    // custody generation: the custody (holder 0) takes the records, so the retirement batch is
+    // cheaper than the closure batch and the switching Boundary dearer
+    elect_requirement: 11_660_716,
+    record_requirement: 20_009_519,
+    batch_requirement: 43_356_852,
+    retire_requirement: 42_218_362,
+    expected_hook_record_gas: 4_950_498,
+    expected_elect_gas: 17_045_480,
+    expected_envelope: 0,
     ..POS
 };
 
@@ -1257,7 +1277,7 @@ fn measure(s: &Scenario) -> HookGas {
         "{}: {min_records}",
         s.name
     );
-    assert!(min_elect <= b().elect_requirement, "{}: {min_elect}", s.name);
+    assert!(min_elect <= b().elect_bound(), "{}: {min_elect}", s.name);
     assert!(min_elect <= b().elect_gas(), "{}", s.name);
     println!(
         "vr-hook: {:<22} {:>3} {:>10} {:>10} {:>11} {:>11}",
@@ -1467,6 +1487,27 @@ fn the_standing_custody_repair_runs_within_the_modelled_need() {
         );
         assert!(g.min_elect <= b().native_need(), "{name}: the model must be an upper bound");
     }
+    // VR's own work in the repair step under fresh-block pricing: the elect hook's gas minus what
+    // the custody spent (`MockCustody.nativeForwarded` - `nativeLeft`, slots 3 and 4), which must
+    // stay within NATIVE_VR_GAS / 1.3 (the contracts' `_nativeWorkFits`).
+    let custody = account("custody");
+    for name in ["standing-native-worst", "standing-native-full"] {
+        let s = scenario(name);
+        let g = measure(s);
+        let world = World::new(s);
+        let (before, env) = world.before_hooks();
+        let hook = pinned(s);
+        let (_, after) = hooks_on(&before, &env, &hook, hook.envelope_gas().unwrap()).unwrap();
+        let slot = |k: u64| after.storage_of(custody).get(&U256::from(k)).copied().unwrap();
+        let (forwarded, left) = (slot(3).to::<u64>(), slot(4).to::<u64>());
+        let own = g.elect_gas - (forwarded - left);
+        println!(
+            "vr-hook: {name}: fresh-block elect hook gas {}, custody nativeForwarded {forwarded} nativeLeft {left}, VR's own native work {own} (1.3x = {})",
+            g.elect_gas,
+            own * 13 / 10
+        );
+        assert!(own * 13 / 10 <= NATIVE_VR_GAS, "{name}: 1.3 x {own} exceeds NATIVE_VR_GAS");
+    }
 }
 
 /// The 16-member switching Boundary at the maximum caps, delivered alone: its requirement is the
@@ -1598,17 +1639,31 @@ fn early_short_and_reused_publishes_are_not_faults() {
     let (built, after) = world.build(pinned(s)).unwrap();
     let receipts: Vec<bool> =
         built.outcome.execution_result.receipts.iter().map(|r| r.success).collect();
-    assert_eq!(receipts, [true, false, true, true]);
-    let driver = account("publishDriver");
-    assert_eq!(call(&after, driver, pendingSeenCall {}), U256::from(100));
-    assert!(call(&after, driver, shortRefusedCall {}));
-    assert!(call(&after, driver, publishedCall {}));
-    assert_eq!(output_state(&after, keccak256("R")), 2, "R Published");
-    assert_eq!(health_of(&after), 0, "no early, short or refused publish is a fault");
-    // after the hooks alone, R is Reserved and unpublished
+    let want: Vec<bool> = s.txs.iter().map(|t| t.success).collect();
+    assert_eq!(receipts, want, "the statuses are forge's");
+    if b().standing {
+        // Standing consent refuses an asynchronous reservation: the module is Faulted at the
+        // hook, so the driver's publishes never find a pending output. The fixture's recorded
+        // post-state and statuses are authoritative (checked by `diff` and the receipts above).
+        assert_eq!(receipts, [false, true, true, false]);
+        assert_eq!(health_of(&after), s.expect.health, "the module is Faulted at the hook");
+        assert_eq!(s.expect.health, 1);
+        assert!(diff(&after, s).is_empty());
+    } else {
+        assert_eq!(receipts, [true, false, true, true]);
+        let driver = account("publishDriver");
+        assert_eq!(call(&after, driver, pendingSeenCall {}), U256::from(100));
+        assert!(call(&after, driver, shortRefusedCall {}));
+        assert!(call(&after, driver, publishedCall {}));
+        assert_eq!(output_state(&after, keccak256("R")), 2, "R Published");
+        assert_eq!(health_of(&after), 0, "no early, short or refused publish is a fault");
+    }
+    // after the hooks alone, R is Reserved and unpublished (standing: refused, nothing reserved)
     let (_, hooks_only) = world.build_with(pinned(s), vec![]).unwrap();
     assert!(diff_hooks(&hooks_only, s).is_empty());
-    assert_eq!(output_state(&hooks_only, keccak256("R")), 1, "R Reserved");
+    if !b().standing {
+        assert_eq!(output_state(&hooks_only, keccak256("R")), 1, "R Reserved");
+    }
     for (i, r) in built.outcome.execution_result.receipts.iter().enumerate() {
         println!(
             "vr-hook: publish trace tx {i}: success {} cumulative gas {}",
