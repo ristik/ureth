@@ -77,23 +77,23 @@ const FIXTURE_POS_STANDING: &str = include_str!("../testdata/vr-hook-pos-standin
 /// `test/vr/fixtures/vr-hook.json` at `FIXTURE_SOURCE`, whose CI regenerates that file and compares
 /// it byte for byte. A changed copy here, or a regenerated file there, shows as a mismatch.
 const FIXTURE_SHA256_POA: B256 =
-    alloy_primitives::b256!("d7fea1e4844a354bb6a30d3154a08a7be507ca20bd62c540c667e79e16aa263a");
+    alloy_primitives::b256!("13829cea7e3cdae799e631a09a92346957314ded2fa82105641242925f74880c");
 /// SHA-256 of `testdata/vr-hook-pos.json`, the copy of `test/vr/fixtures/vr-hook-pos.json` (the
 /// generator under `VR_BUILD=pos`: the PoS-capable VR build, H = 16).
 const FIXTURE_SHA256_POS: B256 =
-    alloy_primitives::b256!("581e301c0f1ddbbb50e2762b2527aaf8f0544b06d48764b6d2f03f5446f18e16");
+    alloy_primitives::b256!("25f77664393393822d31dd62cc98376aa5e2d626192311b0ef7b112e381905f4");
 /// SHA-256 of `testdata/vr-hook-pos-standing.json`, the copy of
 /// `test/vr/fixtures/vr-hook-pos-standing.json` (`VR_BUILD=pos VR_STANDING=1`: the PoS16 build with
 /// a standing facet and a custody, the custody being holder 0).
 const FIXTURE_SHA256_POS_STANDING: B256 =
-    alloy_primitives::b256!("9ebbcb7e517a9020056672620f07d7be30db408fbb95d3d26a3c0f80b03155b5");
+    alloy_primitives::b256!("d6c8bde11d3a8e7b8c7e6929d136494d27cfe366d0c965ae7ed7eba3bc61c080");
 /// The unicity-pos-contracts commit the fixture was copied from.
 const FIXTURE_SOURCE: &str =
-    "unicity-pos-contracts 7c627261ce996f6012f434302c356afdb15934c5 (PR #122, PoA)";
+    "unicity-pos-contracts db5a69a017d86cdbe58959f0213c94985802950a (PR #122 round 2, PoA)";
 const FIXTURE_SOURCE_POS: &str =
-    "unicity-pos-contracts 7c627261ce996f6012f434302c356afdb15934c5 (PR #122, PoS, H = 16)";
+    "unicity-pos-contracts db5a69a017d86cdbe58959f0213c94985802950a (PR #122 round 2, PoS, H = 16)";
 const FIXTURE_SOURCE_POS_STANDING: &str =
-    "unicity-pos-contracts 7c627261ce996f6012f434302c356afdb15934c5 (PR #122, PoS standing, H = 16)";
+    "unicity-pos-contracts db5a69a017d86cdbe58959f0213c94985802950a (PR #122 round 2, PoS standing, H = 16)";
 /// Every scenario the generator (`test/vr/VRHookState.t.sol`) dumps, exactly.
 const SCENARIOS: [&str; 36] = [
     "attach-revert",
@@ -179,8 +179,9 @@ const INNER_SLACK: u64 = 5_000;
 const OUTER_RESERVE: u64 = 60_000;
 /// VR's own allowance in the custody repair step (`VRShared.NATIVE_VR_GAS`, both builds): the
 /// contained step's budget is `_inner(CAP_ELECT) + NATIVE_VR_GAS`. Forge measures VR's own work
-/// there at 4.70 M at most (trial search before `reserveNative`, 16-seat publication after).
-const NATIVE_VR_GAS: u64 = 6_200_000;
+/// there at 5.55 M at most (trial search before `reserveNative`; 16-seat publication and a full
+/// 32-change queue after).
+const NATIVE_VR_GAS: u64 = 7_500_000;
 /// What `ValidatorRegistry.elect` spends before the custody repair step (gate, watchdogs, context),
 /// from the forge traces of the standing native scenarios.
 const NATIVE_PRE_STEP_GAS: u64 = 48_907;
@@ -354,8 +355,8 @@ const POA: Build = Build {
     retire_requirement: 0,
     combined_requirement: 67_771_667,
     expected_hook_record_gas: 2_745_332,
-    expected_elect_gas: 13_175_488,
-    expected_envelope: 101_176_112,
+    expected_elect_gas: 14_826_282,
+    expected_envelope: 102_826_906,
 };
 
 const POS: Build = Build {
@@ -374,8 +375,8 @@ const POS: Build = Build {
     retire_requirement: 43_620_609,
     combined_requirement: 59_935_748,
     expected_hook_record_gas: 4_966_862,
-    expected_elect_gas: 17_045_480,
-    expected_envelope: 96_665_272,
+    expected_elect_gas: 18_696_274,
+    expected_envelope: 98_316_066,
 };
 
 const POS_STANDING: Build = Build {
@@ -392,8 +393,8 @@ const POS_STANDING: Build = Build {
     retire_requirement: 42_218_362,
     combined_requirement: 95_533_752,
     expected_hook_record_gas: 7_463_575,
-    expected_elect_gas: 17_045_480,
-    expected_envelope: 136_612_680,
+    expected_elect_gas: 18_696_274,
+    expected_envelope: 138_263_474,
     ..POS
 };
 
@@ -1460,8 +1461,8 @@ fn elect_gas_covers_the_custody_repair_step_with_the_margin() {
     assert_eq!(n, budget + budget / 63 + OUTER_RESERVE + NATIVE_PRE_STEP_GAS);
     assert!(b().elect_gas() >= pin(n), "ElectGas {} below pin({n})", b().elect_gas());
     let want = match b().name {
-        "poa" => (10_540_390, 13_175_488),
-        _ => (13_636_384, 17_045_480),
+        "poa" => (11_861_025, 14_826_282),
+        _ => (14_957_019, 18_696_274),
     };
     assert_eq!((n, pin(n)), want, "the contracts' figures for {}", b().name);
     println!(
