@@ -72,22 +72,30 @@ use support::{
 
 const FIXTURE_POA: &str = include_str!("../testdata/vr-hook.json");
 const FIXTURE_POS: &str = include_str!("../testdata/vr-hook-pos.json");
+const FIXTURE_POS_STANDING: &str = include_str!("../testdata/vr-hook-pos-standing.json");
 /// SHA-256 of `testdata/vr-hook.json`: a verbatim copy of unicity-pos-contracts
 /// `test/vr/fixtures/vr-hook.json` at `FIXTURE_SOURCE`, whose CI regenerates that file and compares
 /// it byte for byte. A changed copy here, or a regenerated file there, shows as a mismatch.
 const FIXTURE_SHA256_POA: B256 =
-    alloy_primitives::b256!("5232b1f0b6847cc4a1f111edb3cf418e6fd33744ea51311bbf6b13316fc79942");
+    alloy_primitives::b256!("4f652a0a1d9e7ed6c5dfe14687a132f335815d54c348b6286d7137de2891d4da");
 /// SHA-256 of `testdata/vr-hook-pos.json`, the copy of `test/vr/fixtures/vr-hook-pos.json` (the
 /// generator under `VR_BUILD=pos`: the PoS-capable VR build, H = 16).
 const FIXTURE_SHA256_POS: B256 =
-    alloy_primitives::b256!("e481d0ec4a30b39243fcff90db41a350fa47d78da99645ee57d170482507e7b4");
+    alloy_primitives::b256!("0bbd178e3329411de1162cd41a790362e3301b6c588f8391e70c4c2d78a45e0d");
+/// SHA-256 of `testdata/vr-hook-pos-standing.json`, the copy of
+/// `test/vr/fixtures/vr-hook-pos-standing.json` (`VR_BUILD=pos VR_STANDING=1`: the `PoS16` build
+/// with a standing facet and a custody, the custody being holder 0).
+const FIXTURE_SHA256_POS_STANDING: B256 =
+    alloy_primitives::b256!("b29f12701785b282b67dd60eeb87313e3da5a5d8366e2004adf085af90f2bdb8");
 /// The unicity-pos-contracts commit the fixture was copied from.
 const FIXTURE_SOURCE: &str =
-    "unicity-pos-contracts cc87667342d8fbfabe694b678fde6712775e560a (PR #120, PoA)";
+    "unicity-pos-contracts da355e841bef347a992cd75f9ece0b4289017119 (PR #124, PoA)";
 const FIXTURE_SOURCE_POS: &str =
-    "unicity-pos-contracts cc87667342d8fbfabe694b678fde6712775e560a (PR #120, PoS, H = 16)";
+    "unicity-pos-contracts da355e841bef347a992cd75f9ece0b4289017119 (PR #124, PoS, H = 16)";
+const FIXTURE_SOURCE_POS_STANDING: &str =
+    "unicity-pos-contracts da355e841bef347a992cd75f9ece0b4289017119 (PR #124, PoS standing, H = 16)";
 /// Every scenario the generator (`test/vr/VRHookState.t.sol`) dumps, exactly.
-const SCENARIOS: [&str; 36] = [
+const SCENARIOS: [&str; 38] = [
     "attach-revert",
     "batch32-exhausted",
     "batch32-max",
@@ -105,6 +113,7 @@ const SCENARIOS: [&str; 36] = [
     "mixed-first",
     "mixed-last",
     "mixed-middle",
+    "native-stall",
     "native-worst",
     "output-huge",
     "output-invalid",
@@ -124,13 +133,33 @@ const SCENARIOS: [&str; 36] = [
     "resolved-oog",
     "resolved-revert",
     "switch-max",
+    "watch-elect-max",
 ];
-/// The scenarios of the build under test: the PoS-capable fixture also declares `batch32-retire`.
+/// The scenarios only the standing fixture declares (the foreign-switch batches, the custody repair
+/// path and the full Ready boundary), in the fixture's (sorted) order.
+const STANDING_SCENARIOS: [&str; 8] = [
+    "standing-foreign-first",
+    "standing-foreign-last",
+    "standing-foreign-middle",
+    "standing-foreign-split",
+    "standing-native-exhausted",
+    "standing-native-full",
+    "standing-native-worst",
+    "standing-ready-boundary",
+];
+/// The scenarios of the build under test: the PoS-capable fixtures also declare `batch32-retire`,
+/// the standing one the four standing scenarios besides.
 fn scenario_names() -> Vec<&'static str> {
     let mut v = SCENARIOS.to_vec();
-    if b().name == "pos" {
+    if b().pos() {
         let at = v.iter().position(|n| *n == "boundary-worst").unwrap();
         v.insert(at, "batch32-retire");
+    }
+    if b().standing {
+        let at = v.iter().position(|n| *n == "switch-max").unwrap();
+        for (k, n) in STANDING_SCENARIOS.iter().enumerate() {
+            v.insert(at + k, n);
+        }
     }
     v
 }
@@ -154,6 +183,18 @@ const ELECT_VR_GAS: u64 = 2_600_000;
 const VOID_VR_GAS: u64 = 40_000;
 const INNER_SLACK: u64 = 5_000;
 const OUTER_RESERVE: u64 = 60_000;
+/// VR's own allowance in the custody repair step (`VRShared.NATIVE_VR_GAS`, both builds): the
+/// contained step's budget is `_inner(CAP_ELECT) + NATIVE_VR_GAS`. Forge measures VR's own work
+/// there at 5.55 M at most (trial search before `reserveNative`; 16-seat publication and a full
+/// 32-change queue after).
+const NATIVE_VR_GAS: u64 = 7_500_000;
+/// What `ValidatorRegistry.elect` spends before the custody repair step (gate, watchdog, context)
+/// at its worst: the call that first stalls a Healthy module (`native-stall`), whose `watch` scans
+/// the full 32-change queue and tests all four overdue `ForceRemove`s (`MAX_PENDING_FORCE`) against
+/// 16 members before it marks the module Stalled and the same call repairs. Forge measures 778,182
+/// (the elect hook minus the step frame; 48,907 when the module is already Faulted), plus 21,818
+/// of margin: the allowance is a round 800,000, the same in bft-core B2's gate.
+const NATIVE_PRE_STEP_GAS: u64 = 778_182 + 21_818;
 /// VR's own work in the worst Boundary (16 installed, 15 activated, the switch and a holder entry):
 /// forge `test/vr/VRGas.t.sol` measures 2,221,076 with cheap callbacks.
 const G_BOUNDARY_VR: u64 = 2_300_000;
@@ -184,6 +225,13 @@ const fn elect_need(cap_elect: u64, cap_output: u64) -> u64 {
     need(inner(cap_elect) + inner(cap_output) + ELECT_VR_GAS)
 }
 
+/// The contained custody repair step at the given `CAP_ELECT` (a standing custody is called with
+/// up to the whole cap), with the elect pre-step work: the outer `ElectGas` must cover it or the
+/// step is short and answers Disabled every block, an epoch-change lockup.
+const fn native_need(cap_elect: u64) -> u64 {
+    need(inner(cap_elect) + NATIVE_VR_GAS) + NATIVE_PRE_STEP_GAS
+}
+
 const fn max(a: u64, b: u64) -> u64 {
     if a > b {
         a
@@ -200,6 +248,9 @@ struct Build {
     fixture: &'static str,
     fixture_sha256: B256,
     fixture_source: &'static str,
+    /// The fixture is a standing-consent generation (a standing facet and a custody, no `holder`
+    /// account: the custody is holder 0).
+    standing: bool,
     /// `H`: the records one hook call applies.
     h: u32,
     cap_elect: u64,
@@ -222,6 +273,12 @@ struct Build {
     /// PoS-capable build's fixture only; 0 where the fixture has none). `R_H` is the larger of the
     /// two batches.
     retire_requirement: u64,
+    /// The largest reservation any combined fixture needs (measured). Without a custody it stays
+    /// below `R_H + B`; with one (standing) the custody's segment burns its whole `H x CAP_RECORD`
+    /// next to the Boundary's callbacks and it exceeds it, so it sets `M_H`: the foreign switch
+    /// (`standing-foreign-*`), where both modules' segments are paid besides the custody's, is the
+    /// largest.
+    combined_requirement: u64,
     /// The numbers the pins are asserted to be (the derivation's result; see the PR).
     expected_hook_record_gas: u64,
     expected_elect_gas: u64,
@@ -236,7 +293,28 @@ impl Build {
     }
     /// Provisional `ElectGas`: the larger requirement, with the rounded-up 5/4 margin.
     const fn elect_gas(&self) -> u64 {
-        pin(max(self.elect_analytical(), self.elect_requirement))
+        pin(max(max(self.elect_analytical(), self.elect_requirement), self.native_need()))
+    }
+    /// The largest module-path elect requirement any scenario of the fixture may measure: the
+    /// recorded one, and in a standing fixture the custody repair step's modelled need (its
+    /// `standing-native-*` scenarios measure up to it; a non-standing fixture never takes that
+    /// path).
+    const fn elect_bound(&self) -> u64 {
+        if self.standing {
+            max(self.elect_requirement, self.native_need())
+        } else {
+            self.elect_requirement
+        }
+    }
+    /// The custody repair step's requirement (any build can hold a custody: `PoA` -> hybrid ->
+    /// `PoS`).
+    const fn native_need(&self) -> u64 {
+        native_need(self.cap_elect)
+    }
+    /// The PoS-capable builds (H = 16): they declare `batch32-retire` and fill the activation
+    /// table.
+    fn pos(&self) -> bool {
+        self.name != "poa"
     }
     /// The analytical record requirement of design 3.3.4: the worst record, a Boundary that
     /// installs 16 members, activates the bound changes and switches the pointer (onResolved,
@@ -258,7 +336,7 @@ impl Build {
     }
     /// `M_H = R_H + B`, B the complete switching Boundary delivered alone.
     const fn batch_allowance_requirement(&self) -> u64 {
-        self.r_h() + self.record_requirement
+        max(self.r_h() + self.record_requirement, self.combined_requirement)
     }
     /// `R_H`: the larger of the closure batch and the retirement batch.
     const fn r_h(&self) -> u64 {
@@ -280,17 +358,19 @@ const POA: Build = Build {
     fixture: FIXTURE_POA,
     fixture_sha256: FIXTURE_SHA256_POA,
     fixture_source: FIXTURE_SOURCE,
+    standing: false,
     h: 32,
     cap_elect: 4_000_000,
     cap_output: 1_000_000,
     cap_record: 1_500_000,
-    elect_requirement: 7_981_514,
-    record_requirement: 17_998_448,
+    elect_requirement: 8_769_113,
+    record_requirement: 17_998_663,
     batch_requirement: 52_282_032,
     retire_requirement: 0,
-    expected_hook_record_gas: 2_745_332,
-    expected_elect_gas: 9_976_893,
-    expected_envelope: 97_977_517,
+    combined_requirement: 67_771_881,
+    expected_hook_record_gas: 2745340,
+    expected_elect_gas: 15_765_148,
+    expected_envelope: 103766028,
 };
 
 const POS: Build = Build {
@@ -298,26 +378,48 @@ const POS: Build = Build {
     fixture: FIXTURE_POS,
     fixture_sha256: FIXTURE_SHA256_POS,
     fixture_source: FIXTURE_SOURCE_POS,
+    standing: false,
     h: 16,
-    cap_elect: 5_000_000,
+    cap_elect: 7_000_000,
     cap_output: 1_500_000,
     cap_record: 2_500_000,
-    elect_requirement: 11_660_716,
-    record_requirement: 19_955_215,
+    elect_requirement: 12_381_115,
+    record_requirement: 19_955_429,
     batch_requirement: 43_335_124,
     retire_requirement: 43_620_609,
-    expected_hook_record_gas: 4_966_862,
-    expected_elect_gas: 14_575_895,
-    expected_envelope: 94_195_687,
+    combined_requirement: 59_935_963,
+    expected_hook_record_gas: 4966878,
+    expected_elect_gas: 19_635_140,
+    expected_envelope: 99255188,
 };
 
-/// The build under test: the `PoA` build, or the PoS-capable one with `VR_HOOK_BUILD=pos`.
+const POS_STANDING: Build = Build {
+    name: "pos-standing",
+    fixture: FIXTURE_POS_STANDING,
+    fixture_sha256: FIXTURE_SHA256_POS_STANDING,
+    fixture_source: FIXTURE_SOURCE_POS_STANDING,
+    standing: true,
+    // custody generation: the custody (holder 0) takes the records, so the retirement batch is
+    // cheaper than the closure batch and the switching Boundary dearer
+    record_requirement: 20_010_130,
+    batch_requirement: 43_356_911,
+    retire_requirement: 42_218_421,
+    combined_requirement: 100_675_968,
+    expected_hook_record_gas: 7865310,
+    expected_elect_gas: 19_635_140,
+    expected_envelope: 145630100,
+    ..POS
+};
+
+/// The build under test: the `PoA` build, the PoS-capable one with `VR_HOOK_BUILD=pos`, or the
+/// PoS-capable one over a standing-consent generation with `VR_HOOK_BUILD=pos-standing`.
 fn b() -> &'static Build {
     static B: OnceLock<&'static Build> = OnceLock::new();
     B.get_or_init(|| match std::env::var("VR_HOOK_BUILD").as_deref() {
         Ok("pos") => &POS,
+        Ok("pos-standing") => &POS_STANDING,
         Ok("poa") | Err(_) => &POA,
-        Ok(other) => panic!("VR_HOOK_BUILD is poa or pos, not {other}"),
+        Ok(other) => panic!("VR_HOOK_BUILD is poa, pos or pos-standing, not {other}"),
     })
 }
 
@@ -333,6 +435,26 @@ fn b() -> &'static Build {
 /// The combined fixtures: the switching output's Ack, H - 2 ordinary records and its Boundary in
 /// one H call, the switch at the start, middle or end (permanent acceptance cases).
 const COMBINED: [&str; 3] = ["mixed-first", "mixed-middle", "mixed-last"];
+/// The standing fixture's further combined fixtures: after the custody's module has switched to a
+/// foreign module A, the switch from A to a third module B in one H call. The custody takes the
+/// whole batch at `CAP_RECORD` per record and A and B their segments (H records together), every
+/// switch callback at its cap; `-split` has R's Ack in an earlier block (A's segment is the
+/// Boundary alone, B takes H - 1) and also bounds the custody module's own split first switch.
+const STANDING_COMBINED: [&str; 4] = [
+    "standing-foreign-first",
+    "standing-foreign-middle",
+    "standing-foreign-last",
+    "standing-foreign-split",
+];
+
+/// The combined fixtures of the build under test.
+fn combined() -> Vec<&'static str> {
+    let mut v = COMBINED.to_vec();
+    if b().standing {
+        v.extend(STANDING_COMBINED);
+    }
+    v
+}
 /// The legal bounds the worst cases are built at (schema v1; `VRHookState.t.sol`): 16 members, 16
 /// bound changes with 64 KiB of payloads, one change up to 16 KiB, 32 pending changes, 64
 /// activations. bft-core `b1state.VRLimits` refuses a measurement at other ceilings.
@@ -1196,7 +1318,7 @@ fn measure(s: &Scenario) -> HookGas {
         "{}: {min_records}",
         s.name
     );
-    assert!(min_elect <= b().elect_requirement, "{}: {min_elect}", s.name);
+    assert!(min_elect <= b().elect_bound(), "{}: {min_elect}", s.name);
     assert!(min_elect <= b().elect_gas(), "{}", s.name);
     println!(
         "vr-hook: {:<22} {:>3} {:>10} {:>10} {:>11} {:>11}",
@@ -1212,9 +1334,9 @@ fn gas_group(s: &Scenario) -> &'static str {
         "batch32-max" => "h32-healthy",
         "batch32-retire" => "h32-retire",
         "batch32-exhausted" => "h32-exhausted",
-        "elect-max" => "max-election",
+        "elect-max" | "watch-elect-max" => "max-election",
         "switch-max" => "max-switch",
-        name if COMBINED.contains(&name) => "combined",
+        name if COMBINED.contains(&name) || STANDING_COMBINED.contains(&name) => "combined",
         _ if s.expect.applied == 0 => "elections",
         _ => "record-batches",
     }
@@ -1266,7 +1388,7 @@ fn hook_gas_groups_cover_every_scenario() {
     let elections = fixture().scenarios.iter().filter(|s| gas_group(s) == "elections").count();
     let batches = fixture().scenarios.iter().filter(|s| gas_group(s) == "record-batches").count();
     let retire = fixture().scenarios.iter().filter(|s| gas_group(s) == "h32-retire").count();
-    assert_eq!(elections + batches + 4 + retire + COMBINED.len(), scenario_names().len());
+    assert_eq!(elections + batches + 5 + retire + combined().len(), scenario_names().len());
 }
 
 #[test]
@@ -1316,7 +1438,7 @@ fn hook_gas_full_h32_batch_at_the_maximum_record_cap() {
 /// requirement is the recorded one, and `R_H` is the larger of the two batches.
 #[test]
 fn hook_gas_full_batch_of_holder_retirements() {
-    if b().name != "pos" {
+    if !b().pos() {
         return;
     }
     let [(s, g)] = measure_group("h32-retire").try_into().ok().unwrap();
@@ -1346,7 +1468,11 @@ fn hook_gas_full_h32_batch_with_an_exhausted_callback() {
 /// alone and is the recorded one.
 #[test]
 fn hook_gas_compound_election_at_the_maximum_caps() {
-    let [(_, g)] = measure_group("max-election").try_into().ok().unwrap();
+    // elect-max, and the same election after the most expensive `watch` that does not stall (the
+    // full queue scanned, four overdue `ForceRemove`s tested and infeasible)
+    let all = measure_group("max-election");
+    assert_eq!(all.len(), 2);
+    let (_, g) = all.iter().max_by_key(|(_, g)| g.min_elect).unwrap();
     println!(
         "vr-hook: max compound election (caps {} + {}, 16 members, 16 changes, 64 KiB): elect gas {}, min ElectGas {} against ElectGas {} (cap-based step {})",
         b().cap_elect,
@@ -1358,6 +1484,81 @@ fn hook_gas_compound_election_at_the_maximum_caps() {
     );
     assert_eq!(g.min_elect, b().elect_requirement, "the recorded requirement is this measurement");
     assert!(g.min_elect > b().elect_analytical(), "the step alone is not the whole requirement");
+}
+
+/// The custody repair step (`ValidatorRegistry.elect` ->
+/// `_contained(STEP_ELECT, _inner(CAP_ELECT) + NATIVE_VR_GAS, stepNative)`, only when a standing
+/// custody exists) needs `gasleft() >= need(budget)` before it calls, else it is short and answers
+/// Disabled every block: an epoch-change lockup. Every build can hold a custody (`PoA` -> hybrid ->
+/// `PoS`), so every build's
+/// `ElectGas` must cover that need with the 5/4 margin, whatever the module path measures.
+#[test]
+fn elect_gas_covers_the_custody_repair_step_with_the_margin() {
+    let n = b().native_need();
+    let budget = inner(b().cap_elect) + NATIVE_VR_GAS;
+    assert_eq!(n, budget + budget / 63 + OUTER_RESERVE + NATIVE_PRE_STEP_GAS);
+    assert!(b().elect_gas() >= pin(n), "ElectGas {} below pin({n})", b().elect_gas());
+    let want = match b().name {
+        "poa" => (12_612_118, 15_765_148),
+        _ => (15_708_112, 19_635_140),
+    };
+    assert_eq!((n, pin(n)), want, "the contracts' figures for {}", b().name);
+    println!(
+        "vr-hook: build {}: custody repair need {n}, pin {}, ElectGas {} (module path: analytical {}, measured {})",
+        b().name,
+        pin(n),
+        b().elect_gas(),
+        b().elect_analytical(),
+        b().elect_requirement
+    );
+}
+
+/// The standing fixture's custody repair scenarios run the whole path (custody called with its
+/// whole `CAP_ELECT`, trial search, captures, 16-seat publication); the smallest `ElectGas` at
+/// which each still reproduces forge never exceeds the modelled need. The exhausted-custody
+/// control rolls the repair back inside its contained budget.
+#[test]
+fn the_standing_custody_repair_runs_within_the_modelled_need() {
+    if !b().standing {
+        return;
+    }
+    for name in [
+        "standing-native-worst",
+        "standing-native-full",
+        "standing-native-exhausted",
+        "native-stall",
+    ] {
+        let g = measure(scenario(name));
+        println!(
+            "vr-hook: {name}: elect gas {}, min ElectGas {} against native need {} and ElectGas {}",
+            g.elect_gas,
+            g.min_elect,
+            b().native_need(),
+            b().elect_gas()
+        );
+        assert!(g.min_elect <= b().native_need(), "{name}: the model must be an upper bound");
+    }
+    // VR's own work in the repair step under fresh-block pricing: the elect hook's gas minus what
+    // the custody spent (`MockCustody.nativeForwarded` - `nativeLeft`, slots 3 and 4), which must
+    // stay within NATIVE_VR_GAS / 1.3 (the contracts' `_nativeWorkFits`).
+    let custody = account("custody");
+    for name in ["standing-native-worst", "standing-native-full"] {
+        let s = scenario(name);
+        let g = measure(s);
+        let world = World::new(s);
+        let (before, env) = world.before_hooks();
+        let hook = pinned(s);
+        let (_, after) = hooks_on(&before, &env, &hook, hook.envelope_gas().unwrap()).unwrap();
+        let slot = |k: u64| after.storage_of(custody).get(&U256::from(k)).copied().unwrap();
+        let (forwarded, left) = (slot(3).to::<u64>(), slot(4).to::<u64>());
+        let own = g.elect_gas - (forwarded - left);
+        println!(
+            "vr-hook: {name}: fresh-block elect hook gas {}, custody nativeForwarded {forwarded} nativeLeft {left}, VR's own native work {own} (1.3x = {})",
+            g.elect_gas,
+            own * 13 / 10
+        );
+        assert!(own * 13 / 10 <= NATIVE_VR_GAS, "{name}: 1.3 x {own} exceeds NATIVE_VR_GAS");
+    }
 }
 
 /// The 16-member switching Boundary at the maximum caps, delivered alone: its requirement is the
@@ -1451,7 +1652,7 @@ fn the_maximum_compound_paths_run_as_forge_computed() {
     let fill = s.records.len() as u64 - 2;
     let kinds: Vec<u8> = s.records.iter().map(|r| r.kind).collect();
     assert_eq!(kinds[kinds.len() - 2..], [2, 6]);
-    assert_eq!(fill, if b().name == "pos" { 10 } else { 0 });
+    assert_eq!(fill, if b().pos() { 10 } else { 0 });
     assert_eq!(
         (s.expect.applied, s.expect.cursor),
         (1, 2 + fill),
@@ -1489,17 +1690,31 @@ fn early_short_and_reused_publishes_are_not_faults() {
     let (built, after) = world.build(pinned(s)).unwrap();
     let receipts: Vec<bool> =
         built.outcome.execution_result.receipts.iter().map(|r| r.success).collect();
-    assert_eq!(receipts, [true, false, true, true]);
-    let driver = account("publishDriver");
-    assert_eq!(call(&after, driver, pendingSeenCall {}), U256::from(100));
-    assert!(call(&after, driver, shortRefusedCall {}));
-    assert!(call(&after, driver, publishedCall {}));
-    assert_eq!(output_state(&after, keccak256("R")), 2, "R Published");
-    assert_eq!(health_of(&after), 0, "no early, short or refused publish is a fault");
-    // after the hooks alone, R is Reserved and unpublished
+    let want: Vec<bool> = s.txs.iter().map(|t| t.success).collect();
+    assert_eq!(receipts, want, "the statuses are forge's");
+    if b().standing {
+        // Standing consent refuses an asynchronous reservation: the module is Faulted at the
+        // hook, so the driver's publishes never find a pending output. The fixture's recorded
+        // post-state and statuses are authoritative (checked by `diff` and the receipts above).
+        assert_eq!(receipts, [false, true, true, false]);
+        assert_eq!(health_of(&after), s.expect.health, "the module is Faulted at the hook");
+        assert_eq!(s.expect.health, 1);
+        assert!(diff(&after, s).is_empty());
+    } else {
+        assert_eq!(receipts, [true, false, true, true]);
+        let driver = account("publishDriver");
+        assert_eq!(call(&after, driver, pendingSeenCall {}), U256::from(100));
+        assert!(call(&after, driver, shortRefusedCall {}));
+        assert!(call(&after, driver, publishedCall {}));
+        assert_eq!(output_state(&after, keccak256("R")), 2, "R Published");
+        assert_eq!(health_of(&after), 0, "no early, short or refused publish is a fault");
+    }
+    // after the hooks alone, R is Reserved and unpublished (standing: refused, nothing reserved)
     let (_, hooks_only) = world.build_with(pinned(s), vec![]).unwrap();
     assert!(diff_hooks(&hooks_only, s).is_empty());
-    assert_eq!(output_state(&hooks_only, keccak256("R")), 1, "R Reserved");
+    if !b().standing {
+        assert_eq!(output_state(&hooks_only, keccak256("R")), 1, "R Reserved");
+    }
     for (i, r) in built.outcome.execution_result.receipts.iter().enumerate() {
         println!(
             "vr-hook: publish trace tx {i}: success {} cumulative gas {}",
@@ -1516,7 +1731,9 @@ fn early_short_and_reused_publishes_are_not_faults() {
 #[test]
 fn hook_gas_combined_switch_and_ordinary_records_fit_the_batch_allowance() {
     let all = measure_group("combined");
-    assert_eq!(all.len(), COMBINED.len());
+    assert_eq!(all.len(), combined().len());
+    let worst = all.iter().map(|(_, g)| g.min_records).max().unwrap();
+    assert_eq!(worst, b().combined_requirement, "the recorded combined requirement");
     for (s, g) in &all {
         assert_eq!((s.h, s.expect.applied), (b().h, u64::from(b().h)), "{}", s.name);
         println!(
@@ -1577,23 +1794,38 @@ fn every_scenario_runs_with_the_vr_batch_pins() {
                 next
             );
             let old = module_log(&after, mock);
-            assert_eq!(
-                old[..2],
-                ["onResolved:1".to_string(), format!("onRecords:{fill}:{}", before_boundary + 2)]
-            );
-            assert_eq!(old[2], "detach");
             let new = module_log(&after, next);
             assert_eq!(new[0], "attach");
-            if before_boundary < ordinary {
+            let new_records =
+                format!("onRecords:{}:{}", fill + before_boundary + 2, ordinary - before_boundary);
+            if b().standing {
+                // the custody (holder 0) takes the records before the Boundary: the old module
+                // gets only the switch's own callbacks; the new one still gets its share after it
+                assert_eq!(old, ["onResolved:1".to_string(), "detach".to_string()], "{}", s.name);
+            } else {
                 assert_eq!(
-                    new[1],
-                    format!(
-                        "onRecords:{}:{}",
-                        fill + before_boundary + 2,
-                        ordinary - before_boundary
-                    )
+                    old[..2],
+                    [
+                        "onResolved:1".to_string(),
+                        format!("onRecords:{fill}:{}", before_boundary + 2)
+                    ]
                 );
+                assert_eq!(old[2], "detach");
             }
+            if before_boundary < ordinary {
+                assert_eq!(new[1], new_records);
+            }
+        }
+        if STANDING_COMBINED.contains(&s.name.as_str()) {
+            // the foreign switch (A -> B) with the custody taking the whole batch: the contracts
+            // assert the segments; here the switch, health and the M_H reservation below
+            assert_eq!(health_of(&after), 0, "{}", s.name);
+            assert_eq!(
+                Address::from_slice(&view(&after, activeModuleCall {}.abi_encode())[12..32]),
+                account("mockThird")
+            );
+        }
+        if combined().contains(&s.name.as_str()) {
             let (before, env) = world.before_hooks();
             let records = RecordsHook { election: Address::ZERO, elect_gas: 0, ..hook };
             let (_, reference) =
@@ -1638,21 +1870,28 @@ fn vr_hook_measurement() {
         format!("{h}")
     });
     let min_records = |name: &str| measure(scenario(name)).min_records;
-    let records = if b().name == "pos" {
+    let records = if b().pos() {
         min_records("batch32-max").max(min_records("batch32-retire"))
     } else {
         min_records("batch32-max")
     };
     let boundary = min_records("switch-max");
-    let combined: Vec<_> = COMBINED
+    let combined: Vec<_> = combined()
         .iter()
         .map(|c| serde_json::json!({"name": c, "records": b().h, "reservation": min_records(c)}))
         .collect();
-    let elect = ["elect-max", "native-worst", "poa-elect-16", "poa-elect-search"]
-        .iter()
-        .map(|n| measure(scenario(n)).min_elect)
-        .max()
-        .unwrap();
+    let mut elect_scenarios = vec![
+        "elect-max",
+        "watch-elect-max",
+        "native-worst",
+        "native-stall",
+        "poa-elect-16",
+        "poa-elect-search",
+    ];
+    if b().standing {
+        elect_scenarios.extend(["standing-native-worst", "standing-native-full"]);
+    }
+    let elect = elect_scenarios.iter().map(|n| measure(scenario(n)).min_elect).max().unwrap();
     let code = |role: &str| {
         let a = fixture().accounts.iter().find(|a| a.role == role).unwrap();
         format!("{}", keccak256(&a.code))
@@ -1684,7 +1923,11 @@ fn vr_hook_measurement() {
         "elect": elect,
         "source": format!(
             "ureth tests/vr_hook.rs over testdata/{} sha256 {} ({}){}",
-            if b().name == "pos" { "vr-hook-pos.json" } else { "vr-hook.json" },
+            match b().name {
+                "pos" => "vr-hook-pos.json",
+                "pos-standing" => "vr-hook-pos-standing.json",
+                _ => "vr-hook.json",
+            },
             B256::from_slice(&Sha256::digest(b().fixture.as_bytes())),
             b().fixture_source,
             match &module_override {
