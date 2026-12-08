@@ -262,6 +262,10 @@ struct Build {
     /// PoS-capable build's fixture only; 0 where the fixture has none). `R_H` is the larger of the
     /// two batches.
     retire_requirement: u64,
+    /// The largest reservation any of the three combined fixtures needs (measured). Without a
+    /// custody it stays below `R_H + B`; with one (standing) the custody's segment burns its
+    /// whole `H x CAP_RECORD` next to the Boundary's callbacks and it exceeds it, so it sets `M_H`.
+    combined_requirement: u64,
     /// The numbers the pins are asserted to be (the derivation's result; see the PR).
     expected_hook_record_gas: u64,
     expected_elect_gas: u64,
@@ -317,7 +321,7 @@ impl Build {
     }
     /// `M_H = R_H + B`, B the complete switching Boundary delivered alone.
     const fn batch_allowance_requirement(&self) -> u64 {
-        self.r_h() + self.record_requirement
+        max(self.r_h() + self.record_requirement, self.combined_requirement)
     }
     /// `R_H`: the larger of the closure batch and the retirement batch.
     const fn r_h(&self) -> u64 {
@@ -348,6 +352,7 @@ const POA: Build = Build {
     record_requirement: 17_998_448,
     batch_requirement: 52_282_032,
     retire_requirement: 0,
+    combined_requirement: 67_771_667,
     expected_hook_record_gas: 2_745_332,
     expected_elect_gas: 13_175_488,
     expected_envelope: 101_176_112,
@@ -367,6 +372,7 @@ const POS: Build = Build {
     record_requirement: 19_955_215,
     batch_requirement: 43_335_124,
     retire_requirement: 43_620_609,
+    combined_requirement: 59_935_748,
     expected_hook_record_gas: 4_966_862,
     expected_elect_gas: 17_045_480,
     expected_envelope: 96_665_272,
@@ -384,7 +390,8 @@ const POS_STANDING: Build = Build {
     record_requirement: 20_009_519,
     batch_requirement: 43_356_852,
     retire_requirement: 42_218_362,
-    expected_hook_record_gas: 4_950_498,
+    combined_requirement: 95_533_752,
+    expected_hook_record_gas: 7_463_575,
     expected_elect_gas: 17_045_480,
     expected_envelope: 0,
     ..POS
@@ -1681,6 +1688,8 @@ fn early_short_and_reused_publishes_are_not_faults() {
 fn hook_gas_combined_switch_and_ordinary_records_fit_the_batch_allowance() {
     let all = measure_group("combined");
     assert_eq!(all.len(), COMBINED.len());
+    let worst = all.iter().map(|(_, g)| g.min_records).max().unwrap();
+    assert_eq!(worst, b().combined_requirement, "the recorded combined requirement");
     for (s, g) in &all {
         assert_eq!((s.h, s.expect.applied), (b().h, u64::from(b().h)), "{}", s.name);
         println!(
