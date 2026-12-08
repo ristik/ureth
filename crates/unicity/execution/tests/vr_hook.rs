@@ -267,7 +267,8 @@ struct Build {
     retire_requirement: u64,
     /// The largest reservation any of the three combined fixtures needs (measured). Without a
     /// custody it stays below `R_H + B`; with one (standing) the custody's segment burns its
-    /// whole `H x CAP_RECORD` next to the Boundary's callbacks and it exceeds it, so it sets `M_H`.
+    /// whole `H x CAP_RECORD` next to the Boundary's callbacks and it exceeds it, so it sets
+    /// `M_H`.
     combined_requirement: u64,
     /// The numbers the pins are asserted to be (the derivation's result; see the PR).
     expected_hook_record_gas: u64,
@@ -300,7 +301,8 @@ impl Build {
     const fn native_need(&self) -> u64 {
         native_need(self.cap_elect)
     }
-    /// The PoS-capable builds (H = 16): they declare `batch32-retire` and fill the activation table.
+    /// The PoS-capable builds (H = 16): they declare `batch32-retire` and fill the activation
+    /// table.
     fn pos(&self) -> bool {
         self.name != "poa"
     }
@@ -1451,8 +1453,8 @@ fn hook_gas_compound_election_at_the_maximum_caps() {
     assert!(g.min_elect > b().elect_analytical(), "the step alone is not the whole requirement");
 }
 
-/// The custody repair step (`ValidatorRegistry.elect` -> `_contained(STEP_ELECT, _inner(CAP_ELECT) +
-/// NATIVE_VR_GAS, stepNative)`, only when a standing custody exists) needs `gasleft() >=
+/// The custody repair step (`ValidatorRegistry.elect` -> `_contained(STEP_ELECT, _inner(CAP_ELECT)
+/// + NATIVE_VR_GAS, stepNative)`, only when a standing custody exists) needs `gasleft() >=
 /// need(budget)` before it calls, else it is short and answers Disabled every block: an
 /// epoch-change lockup. Every build can hold a custody (PoA -> hybrid -> PoS), so every build's
 /// `ElectGas` must cover that need with the 5/4 margin, whatever the module path measures.
@@ -1755,11 +1757,8 @@ fn every_scenario_runs_with_the_vr_batch_pins() {
             let old = module_log(&after, mock);
             let new = module_log(&after, next);
             assert_eq!(new[0], "attach");
-            let new_records = format!(
-                "onRecords:{}:{}",
-                fill + before_boundary + 2,
-                ordinary - before_boundary
-            );
+            let new_records =
+                format!("onRecords:{}:{}", fill + before_boundary + 2, ordinary - before_boundary);
             if b().standing {
                 // the custody (holder 0) takes the records before the Boundary: the old module
                 // gets only the switch's own callbacks; the new one still gets its share after it
