@@ -1755,12 +1755,15 @@ fn every_scenario_runs_with_the_vr_batch_pins() {
             let old = module_log(&after, mock);
             let new = module_log(&after, next);
             assert_eq!(new[0], "attach");
+            let new_records = format!(
+                "onRecords:{}:{}",
+                fill + before_boundary + 2,
+                ordinary - before_boundary
+            );
             if b().standing {
-                // the custody (holder 0) takes every record: the modules get no onRecords, only
-                // the switch's own callbacks (the fixture's post-state, checked by `diff` above,
-                // is authoritative)
+                // the custody (holder 0) takes the records before the Boundary: the old module
+                // gets only the switch's own callbacks; the new one still gets its share after it
                 assert_eq!(old, ["onResolved:1".to_string(), "detach".to_string()], "{}", s.name);
-                assert_eq!(new.len(), 1, "{}: {new:?}", s.name);
             } else {
                 assert_eq!(
                     old[..2],
@@ -1770,16 +1773,9 @@ fn every_scenario_runs_with_the_vr_batch_pins() {
                     ]
                 );
                 assert_eq!(old[2], "detach");
-                if before_boundary < ordinary {
-                    assert_eq!(
-                        new[1],
-                        format!(
-                            "onRecords:{}:{}",
-                            fill + before_boundary + 2,
-                            ordinary - before_boundary
-                        )
-                    );
-                }
+            }
+            if before_boundary < ordinary {
+                assert_eq!(new[1], new_records);
             }
             let (before, env) = world.before_hooks();
             let records = RecordsHook { election: Address::ZERO, elect_gas: 0, ..hook };
