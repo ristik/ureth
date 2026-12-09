@@ -70,7 +70,8 @@ fn seal_config() -> UnicitySealConfig {
 }
 
 /// Launches a Unicity node with its gate closed (`open == false`) or open. Expands to the launched
-/// node, so that the node's concrete type is inferred rather than spelled out.
+/// node and its exit future, so that the node's concrete type is inferred rather than spelled out.
+/// Every launched node has to be passed to [`stop!`] before the test returns.
 macro_rules! validator {
     ($open:expr) => {{
         let unicity = UnicityNode::new(SealJobRegistry::new(), seal_config());
@@ -86,9 +87,36 @@ macro_rules! validator {
             .with_network(network)
             .with_unused_ports()
             .with_rpc(RpcServerArgs::default().with_unused_ports().with_http());
-        let NodeHandle { node, node_exit_future: _ } =
+        let NodeHandle { node, node_exit_future } =
             NodeBuilder::new(config).testing_node(Runtime::test()).node(unicity).launch().await?;
-        (node, gate)
+        (node, gate, node_exit_future)
+    }};
+}
+
+/// Stops a validator launched by [`validator!`] and waits until it has really stopped.
+///
+/// A launched node keeps running after the test body is done: the consensus engine and the
+/// persistence service run on their own OS threads and the payload builder service on a named OS
+/// thread, each blocked on a handle to the runtime this test owns. Dropping the node asks none of
+/// them to stop, so they are still there when libtest's `main` returns and the process starts to
+/// tear down, which is where the `pthread lock: Invalid argument` aborts at exit come from
+/// (bft-core #1562). So a test asks the engine to terminate, fires the task manager's shutdown
+/// signal and waits for the node's exit future before it returns.
+macro_rules! stop {
+    ($node:expr, $exit:expr) => {{
+        if let Some(done) = $node.add_ons_handle.engine_shutdown.shutdown() {
+            let _ = tokio::time::timeout(Duration::from_secs(10), done).await;
+        }
+        // Off the async workers: the shutdown futures have to be polled while this waits.
+        let executor = $node.task_executor.clone();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(20),
+            tokio::task::spawn_blocking(move || {
+                executor.graceful_shutdown_with_timeout(Duration::from_secs(10))
+            }),
+        )
+        .await;
+        let _ = tokio::time::timeout(Duration::from_secs(10), $exit).await;
     }};
 }
 
@@ -156,8 +184,8 @@ async fn stays_false(for_how_long: Duration, mut condition: impl FnMut() -> bool
 #[tokio::test(flavor = "multi_thread")]
 async fn a_transaction_sent_to_a_non_proposer_reaches_the_ready_validator() -> eyre::Result<()> {
     // A: where the user submits. B: the next proposer, not yet caught up (gate closed).
-    let (a, _gate_a) = validator!(true);
-    let (b, gate_b) = validator!(false);
+    let (a, _gate_a, exit_a) = validator!(true);
+    let (b, gate_b, exit_b) = validator!(false);
     trust_each_other!(a, b);
     eventually("A and B connect", || a.network.num_connected_peers() == 1).await;
 
@@ -178,13 +206,15 @@ async fn a_transaction_sent_to_a_non_proposer_reaches_the_ready_validator() -> e
     let hash = *tx.hash();
     a.pool.add_transaction(TransactionOrigin::Local, tx).await?;
     eventually("B's pool holds the transaction", || b.pool.contains(&hash)).await;
+    stop!(a, exit_a);
+    stop!(b, exit_b);
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_transaction_stays_after_the_receiving_node_left() -> eyre::Result<()> {
-    let (a, _) = validator!(true);
-    let (b, _) = validator!(true);
+    let (a, _, exit_a) = validator!(true);
+    let (b, _, exit_b) = validator!(true);
     trust_each_other!(a, b);
     eventually("A and B connect", || a.network.num_connected_peers() == 1).await;
 
@@ -200,28 +230,32 @@ async fn the_transaction_stays_after_the_receiving_node_left() -> eyre::Result<(
     b.network.disconnect_peer(ra.id);
     eventually("B has no peers", || b.network.num_connected_peers() == 0).await;
     assert!(b.pool.contains(&hash), "the gossiped transaction survives the submitter");
+    stop!(a, exit_a);
+    stop!(b, exit_b);
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_validator_that_connects_later_receives_the_pending_pool() -> eyre::Result<()> {
-    let (b, _) = validator!(true);
+    let (b, _, exit_b) = validator!(true);
     let tx = pooled(transfer(0, 10_000_000_000, SENDER_KEY));
     let hash = *tx.hash();
     b.pool.add_transaction(TransactionOrigin::Local, tx).await?;
 
     // C starts after the transaction was submitted and connects (a reconnect or a new member):
     // B announces its pending pool to the new session.
-    let (c, _) = validator!(true);
+    let (c, _, exit_c) = validator!(true);
     trust_each_other!(b, c);
     eventually("C's pool holds the transaction", || c.pool.contains(&hash)).await;
+    stop!(b, exit_b);
+    stop!(c, exit_c);
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn peers_follow_membership_changes() -> eyre::Result<()> {
-    let (b, _) = validator!(true);
-    let (d, _) = validator!(true);
+    let (b, _, exit_b) = validator!(true);
+    let (d, _, exit_d) = validator!(true);
 
     // D is not a member yet: nothing is shared.
     let first = pooled(transfer(0, 10_000_000_000, SENDER_KEY));
@@ -248,13 +282,15 @@ async fn peers_follow_membership_changes() -> eyre::Result<()> {
         stays_false(Duration::from_secs(3), || d.pool.contains(&second_hash)).await,
         "a validator that is no longer a member receives nothing"
     );
+    stop!(b, exit_b);
+    stop!(d, exit_d);
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stranger_is_not_a_transaction_peer() -> eyre::Result<()> {
-    let (a, _) = validator!(true);
-    let (stranger, _) = validator!(true);
+    let (a, _, exit_a) = validator!(true);
+    let (stranger, _, exit_stranger) = validator!(true);
     // The stranger trusts A and dials it; A has not added the stranger, so A refuses the session
     // (the network is built with trusted_nodes_only).
     let ra = a.network.local_node_record();
@@ -267,13 +303,15 @@ async fn a_stranger_is_not_a_transaction_peer() -> eyre::Result<()> {
     let hash = *tx.hash();
     a.pool.add_transaction(TransactionOrigin::Local, tx).await?;
     assert!(stays_false(Duration::from_secs(2), || stranger.pool.contains(&hash)).await);
+    stop!(a, exit_a);
+    stop!(stranger, exit_stranger);
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn duplicate_and_invalid_traffic_stays_bounded() -> eyre::Result<()> {
-    let (a, _) = validator!(true);
-    let (b, _) = validator!(true);
+    let (a, _, exit_a) = validator!(true);
+    let (b, _, exit_b) = validator!(true);
     trust_each_other!(a, b);
     eventually("A and B connect", || a.network.num_connected_peers() == 1).await;
 
@@ -297,6 +335,8 @@ async fn duplicate_and_invalid_traffic_stays_bounded() -> eyre::Result<()> {
         1,
         "invalid local traffic does not cost the session"
     );
+    stop!(a, exit_a);
+    stop!(b, exit_b);
     Ok(())
 }
 
@@ -310,7 +350,7 @@ async fn a_hostile_block_announcement_cannot_advance_the_head() -> eyre::Result<
     use reth_network::{EthNetworkPrimitives, NetworkConfig, NetworkManager};
     use reth_provider::test_utils::NoopProvider;
 
-    let (a, _) = validator!(true);
+    let (a, _, exit_a) = validator!(true);
     let head_before = a.provider.best_block_number()?;
 
     // A plain reth network (the hostile validator) on the same chain, configured as A's peer.
@@ -361,5 +401,8 @@ async fn a_hostile_block_announcement_cannot_advance_the_head() -> eyre::Result<
         })
         .await?;
     assert!(headers.1.is_empty(), "the engine's downloader gets nothing from a peer");
+    // The hostile peer runs outside a node handle, so it is stopped on its own.
+    hostile_handle.shutdown().await.ok();
+    stop!(a, exit_a);
     Ok(())
 }
