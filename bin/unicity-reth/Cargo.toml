@@ -28,6 +28,7 @@ reth-cli-commands.workspace = true
 reth-cli-runner.workspace = true
 reth-consensus-common.workspace = true
 reth-db-api.workspace = true
+reth-db-common = { workspace = true, optional = true }
 reth-db-models.workspace = true
 reth-etl.workspace = true
 reth-ethereum-primitives = { workspace = true, features = ["std", "serde"] }
@@ -61,7 +62,7 @@ rustix = { version = "1.1.4", features = ["fs"] }
 
 [features]
 default = ["jemalloc"]
-checkpoint-test-hooks = []
+checkpoint-test-hooks = ["dep:reth-db-common"]
 
 # A binary that does not know the harmless test rule unicity.rule/noop-test-v1, to show the
 # UpgradeRequired refusal. Never for release.

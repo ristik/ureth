@@ -38,6 +38,7 @@ pub mod consensus;
 pub mod engine;
 mod fees;
 pub mod gossip;
+mod logs;
 pub mod node;
 pub mod prune;
 pub mod recovery;
