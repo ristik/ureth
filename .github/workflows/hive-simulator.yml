@@ -89,10 +89,15 @@ jobs:
       - name: Print reth client logs
         if: failure()
         run: .github/scripts/hive/print_client_logs.sh
-      - name: Upload completion records and case reports
+      - name: Extract failed case logs
+        if: failure()
+        run: python3 .github/scripts/hive/collect_failed_details.py hive-results
+      - name: Upload completion records, case reports and failed case logs
         if: '!cancelled()'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.artifact }}
-          path: hive-results/attempt-*/*.json
+          path: |
+            hive-results/attempt-*/*.json
+            hive-results/attempt-*/failed-cases/*.log
           if-no-files-found: ignore
