@@ -22,6 +22,11 @@ if [[ -n "$cases" ]]; then
 fi
 
 parallelism=16
+# Case 76 outgrew its deadline at 16 under load (ristik/bft-core#1661).
+if [[ "$sim" == ethereum/engine && "$limit" == cancun ]]; then
+    parallelism=12
+fi
+
 build_args=()
 case "$sim" in
     ethereum/rpc-compat)
