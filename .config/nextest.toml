@@ -2,13 +2,16 @@
 retries = { backoff = "exponential", count = 2, delay = "2s", jitter = true }
 slow-timeout = { period = "30s", terminate-after = 2 }
 
-[[profile.default.overrides]]
-filter = "test(general_state_tests)"
-slow-timeout = { period = "1m", terminate-after = 10 }
-
+# Before the package-wide ef-tests override: the first matching override wins.
 [[profile.default.overrides]]
 filter = "test(eest_fixtures)"
 slow-timeout = { period = "2m", terminate-after = 10 }
+
+# The whole Ethereum test suite, not only the general state tests: valid_blocks ran 59.7 s on a
+# hosted runner against the 60 s default and timed out on a slower one.
+[[profile.default.overrides]]
+filter = "package(ef-tests)"
+slow-timeout = { period = "1m", terminate-after = 10 }
 
 # E2E tests using the testsuite framework from crates/e2e-test-utils
 # These tests are located in tests/e2e-testsuite/ directories across various crates
