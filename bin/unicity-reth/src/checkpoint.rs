@@ -122,6 +122,9 @@ pub(crate) struct ImportArgs {
     max_input_bytes: u64,
     #[cfg(feature = "checkpoint-test-hooks")]
     #[arg(long, hide = true)]
+    test_static_blocks_per_file: Option<std::num::NonZeroU64>,
+    #[cfg(feature = "checkpoint-test-hooks")]
+    #[arg(long, hide = true)]
     test_pause: Option<String>,
 }
 
@@ -796,6 +799,42 @@ impl ImportArgs {
         Ok(())
     }
 
+    fn import_environment(
+        &self,
+        access: AccessRights,
+        runtime: reth_tasks::Runtime,
+    ) -> eyre::Result<Environment<EthereumNode>> {
+        #[cfg(feature = "checkpoint-test-hooks")]
+        if let Some(size) = self.test_static_blocks_per_file {
+            // EnvironmentArgs::init uses default-sized static files. The sparse import test
+            // needs matching small ranges when initializing and reopening the staging DB.
+            let data_dir = self.env.datadir.clone().resolve_datadir(self.env.chain.chain());
+            std::fs::create_dir_all(data_dir.static_files())?;
+            std::fs::create_dir_all(data_dir.rocksdb())?;
+            let files =
+                reth_provider::StaticFileProviderBuilder::read_write(data_dir.static_files())
+                    .with_genesis_block_number(self.env.chain.genesis().number.unwrap_or_default())
+                    .with_blocks_per_file(size.get())
+                    .build()?;
+            let rocks =
+                RocksDBProvider::builder(data_dir.rocksdb()).with_default_tables().build()?;
+            let provider_factory = reth_provider::ProviderFactory::new_with_database_path(
+                data_dir.db(),
+                self.env.chain.clone(),
+                self.env.db.database_args(),
+                files,
+                rocks,
+                runtime,
+            )?;
+            reth_db_common::init::init_genesis_with_settings(
+                &provider_factory,
+                self.env.storage_settings(),
+            )?;
+            return Ok(Environment { config: Default::default(), provider_factory, data_dir });
+        }
+        self.env.init(access, runtime)
+    }
+
     fn fill(
         &self,
         input: &Input,
@@ -809,9 +848,9 @@ impl ImportArgs {
         let n = manifest.number;
         // Initialize genesis, then reopen the unpublished database to pick writer ranges near N.
         // Genesis initialization leaves the first-range writers cached in its provider.
-        drop(self.env.init::<EthereumNode>(AccessRights::RW, runtime.clone())?);
+        drop(self.import_environment(AccessRights::RW, runtime.clone())?);
         let Environment { provider_factory: factory, .. } =
-            self.env.init::<EthereumNode>(AccessRights::RwInconsistent, runtime)?;
+            self.import_environment(AccessRights::RwInconsistent, runtime)?;
         ensure!(factory.cached_storage_settings().is_v2(), "only storage v2 is supported");
 
         // Opening an empty directory writes the genesis state. Drop it: a slot that genesis set
