@@ -89,11 +89,11 @@ const FIXTURE_SHA256_POS_STANDING: B256 =
     alloy_primitives::b256!("8f6403b522f9002124615fc143660be5cd6b37c4fc53821827083ec4fdd4e82a");
 /// The unicity-pos-contracts commit the fixture was copied from.
 const FIXTURE_SOURCE: &str =
-    "unicity-pos-contracts 4ad9fc717aa61292650e95b314d72c277d087f71 (PR #129, PoA)";
+    "unicity-pos-contracts 21b4d77495e3cdd911ffa1ebbce44aa58f1ff844 (PR #129, PoA)";
 const FIXTURE_SOURCE_POS: &str =
-    "unicity-pos-contracts 4ad9fc717aa61292650e95b314d72c277d087f71 (PR #129, PoS, H = 16)";
+    "unicity-pos-contracts 21b4d77495e3cdd911ffa1ebbce44aa58f1ff844 (PR #129, PoS, H = 16)";
 const FIXTURE_SOURCE_POS_STANDING: &str =
-    "unicity-pos-contracts 4ad9fc717aa61292650e95b314d72c277d087f71 (PR #129, PoS standing, H = 16)";
+    "unicity-pos-contracts 21b4d77495e3cdd911ffa1ebbce44aa58f1ff844 (PR #129, PoS standing, H = 16)";
 /// Every scenario the generator (`test/vr/VRHookState.t.sol`) dumps, exactly.
 const SCENARIOS: [&str; 39] = [
     "attach-revert",
