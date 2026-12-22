@@ -1,7 +1,7 @@
-"""Export cold, pre-gate state from a #129 checkout with its Foundry dependencies.
+"""Export cold, pre-gate state from a contracts checkout with its Foundry dependencies.
 
 Run with python3 generate-quality-hook.py /path/to/unicity-pos-contracts
-at 21b4d77495e3cdd911ffa1ebbce44aa58f1ff844. Only a temporary copy is instrumented.
+on contracts 6340ae9ba60cd80138f179d1488a7ddd751fbab4. Only a temporary copy is instrumented.
 """
 
 import json
@@ -60,6 +60,16 @@ def instrument(work):
             vm.store(address(evidence), keccak256(abi.encode(uint64(1), uint256(11))), bytes32(uint256(1)));
             require(evidence.excluded(1));
             _advance(vr.activeModule().stallDeadline + 1, 1200);
+            // The infeasible removal must leave a healthy module in Service.
+            // Use an independent adapter fault to reach Native for the replay.
+            Gate memory service = gate();
+            assertEq(service.path, 2);
+            QualityEvidence memory proof = sample(service);
+            vm.mockCallRevert(ADAPTER, bytes(""), bytes("fault"));
+            assertEq(consume(proof), VRC.ELECT_NO_CANDIDATE);
+            vm.clearMockedCalls();
+            assertEq(vr.health(), VRC.FAULTED);
+            _advance(1, 2);
             uint256 snap = vm.snapshotState();
             assertEq(gate().path, 3);
             assertEq(_vrElect(ORIGIN), VRC.ELECT_NOT_DUE);

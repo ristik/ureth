@@ -1,4 +1,4 @@
-//! Cold #129 registry against a real `SealRegistry`, with the B1 fixture as parent.
+//! Cold governed registry against a real `SealRegistry`, with the B1 fixture as parent.
 use super::*;
 use crate::{
     hook::{HookEnv, RecordsHook},
