@@ -805,9 +805,35 @@ def minimum_matching_cap(maximum, matches):
     return high
 
 
-def calibrate_case(cfg, builder, follower, previous, block, report, save):
+def record_probe_load(cfg, node, block):
+    """Describe a real record application without claiming full-batch coverage."""
+    parent, info = block["payload"]["parentHash"], block["info"]
+    cursor, = view(node, "recordCursor()", parent)
+    count, = view(node, "recordCount()", parent, SEAL)
+    records = info["records"]
+    assert cursor <= count and [r["index"] for r in records] == list(range(count, count + len(records)))
+    end = min(cursor + cfg.records, count + len(records))
+    applied = [record_at(node, parent, i) if i < count else records[i - count] for i in range(cursor, end)]
+    assert applied, "record probe requires an actual nonempty batch"
+    return {"recordCursorBefore": cursor, "recordCountBefore": count, "appliedPrefix": applied}
+
+
+def check_record_probe(node, block, load):
+    expected_head([node], block)
+    h, info = block["hash"], block["info"]
+    cursor, = view(node, "recordCursor()", h)
+    count, = view(node, "recordCount()", h, SEAL)
+    target, = view(node, "recordTargetCount()", h, SEAL)
+    assert cursor == load["recordCursorBefore"] + len(load["appliedPrefix"])
+    assert count == load["recordCountBefore"] + len(info["records"]) and cursor <= count <= target
+    assert target == info["recordTargetCount"]
+    return {"appliedRecords": len(load["appliedPrefix"]), "appliedKinds": [r["kind"] for r in load["appliedPrefix"]],
+            "cursor": cursor, "count": count, "target": target}
+
+
+def calibrate_case(cfg, builder, follower, previous, block, report, save, record_probe=False):
     """Constrain one real forwarded call on disposable parent copies."""
-    load = measure_load(cfg, follower, block)
+    load = record_probe_load(cfg, follower, block) if record_probe else measure_load(cfg, follower, block)
     builder.stop()
     follower.stop()
     election = block["check"] == "timing-service"
@@ -821,7 +847,8 @@ def calibrate_case(cfg, builder, follower, previous, block, report, save):
     maximum = cfg.elect_gas if election else cfg.system
     result = {"case": block["check"], "block": block["hash"], "parent": previous["hash"],
               "stateRoot": block["payload"]["stateRoot"], "component": component,
-              "configuredReserve": reserved, "searchUpperCap": maximum,
+              "configuredReserve": None if record_probe else reserved, "searchUpperCap": maximum,
+              "fullWorkloadQualified": not record_probe,
               "load": load, "probes": [], "minimumMatchingCap": None}
     report["measurements"].append(result)
     save()
@@ -845,7 +872,8 @@ def calibrate_case(cfg, builder, follower, previous, block, report, save):
                 expected_head([node], previous)
                 return False
             node.finalize(block["hash"])
-            probe["outcome"] = check_timing_result(cfg, node, block, load)
+            probe["outcome"] = (check_record_probe(node, block, load) if record_probe
+                                else check_timing_result(cfg, node, block, load))
             return True
 
         try:
@@ -858,8 +886,9 @@ def calibrate_case(cfg, builder, follower, previous, block, report, save):
     result["minimumMatchingCap"] = minimum
     result["appliedRecords"] = len(load["appliedPrefix"])
     result["appliedKinds"] = [r["kind"] for r in load["appliedPrefix"]]
-    result["capReserve"] = reserved - minimum
-    result["reserveAfter25Percent"] = reserved - (5 * minimum + 3) // 4
+    if not record_probe:
+        result["capReserve"] = reserved - minimum
+        result["reserveAfter25Percent"] = reserved - (5 * minimum + 3) // 4
     save()
     for node in (builder, follower):
         start(node, cfg)
@@ -970,18 +999,25 @@ def assemble(source, output):
         json.dump(document, file)
 
 
-def run(source, work, case, timing, timing_profile="package-60m", forwarding=False):
+def run(source, work, case, timing, timing_profile="package-60m", forwarding=False, record_probe_height=None):
     work.mkdir(parents=True, exist_ok=True)
     assert not list(work.iterdir()), "work directory must be empty"
-    assert not (timing and forwarding), "run forwarding separately from timing"
+    assert sum(map(bool, (timing, forwarding, record_probe_height))) <= 1, "run one measurement mode at a time"
     cp.H = cp.Helper()
     fixture = json.loads(source.read_text())
     cfg = Config(work, fixture, source)
+    if record_probe_height:
+        assert 2 <= record_probe_height <= len(fixture["blocks"])
+        fixture["blocks"] = fixture["blocks"][:record_probe_height]
+        fixture.pop("sparseBase", None)
+        fixture["blocks"][-1]["check"] = "record-probe"
+        case = "record-probe"
     labels = check_trace(cfg, fixture, case, timing or forwarding, timing_profile)
     report = {"case": case, "replayPassed": False, "samplesCollected": None,
               "timeLimitPassed": None, "checkpointPassed": None}
-    report_path = work / ("timings.json" if timing else "forwarding.json" if forwarding else "qualification.json")
-    if timing or forwarding:
+    report_path = work / ("timings.json" if timing else "forwarding-probe.json" if record_probe_height
+                          else "forwarding.json" if forwarding else "qualification.json")
+    if timing or forwarding or record_probe_height:
         assert Path("/sys/fs/cgroup/cgroup.controllers").is_file(), "measurement needs Linux cgroup v2"
         report["limits"] = limits(cfg)
         report["limits"].update(fixtureSha256=cp.digest(source), timingProfile=timing_profile,
@@ -989,7 +1025,7 @@ def run(source, work, case, timing, timing_profile="package-60m", forwarding=Fal
     measurements = []
     if timing:
         report.update(samplesCollected=False, samples=measurements)
-    if forwarding:
+    if forwarding or record_probe_height:
         report.update(measurements=[], forwardingMeasured=False, forwardingCapsSufficient=None)
 
     def save():
@@ -1018,9 +1054,10 @@ def run(source, work, case, timing, timing_profile="package-60m", forwarding=Fal
                         report["summary"] = summarize(measurements, TIMING_CASES)
                         report["timeLimitPassed"] = all(row["blockTimeReserveSeconds"] > 0 for row in report["summary"])
                     save()
-            if calibrate:
+            probe = record_probe_height == block["number"]
+            if calibrate or probe:
                 assert previous is not None
-                load = calibrate_case(cfg, builder, follower, previous, block, report, save)
+                load = calibrate_case(cfg, builder, follower, previous, block, report, save, record_probe=probe)
             sealed = block
             if label or case in ("prefix", "sparse"):
                 _, sealed = build(builder, block, negative=(label == "genesis"))
@@ -1028,7 +1065,9 @@ def run(source, work, case, timing, timing_profile="package-60m", forwarding=Fal
             negative = (bool(label) or (case == "prefix" and block["number"] == 2)) and not measure
             import_block(follower, sealed, negative=negative)
             expected_head([builder, follower], block)
-            if load is not None:
+            if probe:
+                check_record_probe(follower, block, load)
+            elif load is not None:
                 check_timing_result(cfg, follower, block, load)
             elif label and label not in TIMING_CASES:
                 check_state(follower, block, labels)
@@ -1049,6 +1088,9 @@ def run(source, work, case, timing, timing_profile="package-60m", forwarding=Fal
             cp.log("samples collected", report["samplesCollected"], len(measurements),
                    "time limit passed", report["timeLimitPassed"], "checkpoint passed", report["checkpointPassed"])
             assert report["samplesCollected"] and report["timeLimitPassed"]
+        if record_probe_height:
+            assert len(report["measurements"]) == 1 and report["measurements"][0]["minimumMatchingCap"] is not None
+            report["forwardingMeasured"] = True
         if forwarding:
             assert len(report["measurements"]) == 3 and all(m["minimumMatchingCap"] is not None for m in report["measurements"])
             report["forwardingMeasured"] = True
@@ -1069,9 +1111,10 @@ if __name__ == "__main__":
     parser.add_argument("--timing", action="store_true")
     parser.add_argument("--timing-profile", choices=("package-60m", "30m"), default="package-60m")
     parser.add_argument("--forwarding", action="store_true", help="measure cap margins separately from timing")
+    parser.add_argument("--record-probe-height", type=int, help="search one real record batch, without full-workload qualification")
     parser.add_argument("--assemble", action="store_true", help="assemble a captured readback into the replay fixture")
     args = parser.parse_args()
     if args.assemble:
         assemble(args.fixture.resolve(), args.work.resolve())
     else:
-        run(args.fixture.resolve(), args.work.resolve(), args.case, args.timing, args.timing_profile, args.forwarding)
+        run(args.fixture.resolve(), args.work.resolve(), args.case, args.timing, args.timing_profile, args.forwarding, args.record_probe_height)
