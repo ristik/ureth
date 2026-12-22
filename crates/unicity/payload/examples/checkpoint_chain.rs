@@ -277,6 +277,10 @@ fn answer(request: Request) -> serde_json::Value {
             let pair = Pair::decode(input.quality_pair.as_ref().unwrap()).unwrap();
             assert_eq!(pair.stat_hash(), root.technical.stat_hash);
             serde_json::json!({
+                "origin": root.origin_identity().unwrap(),
+                "statHash": root.technical.stat_hash,
+                "trHash": root.origin.tr_hash,
+                "authorizedRound": root.authorized_round,
                 "rootEpoch": root.origin.root_epoch,
                 "rootRound": root.origin.root_round,
                 "shardEpoch": root.technical.epoch,

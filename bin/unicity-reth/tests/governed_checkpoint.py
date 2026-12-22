@@ -14,8 +14,11 @@ for the actual genesis, custody state, governance records or B1 transitions.
 Each block also has proof (expected boolean); selected blocks have a check label:
 genesis, primary-gap, primary-ack, recovery-gap, recovery-ack, service. Optional
 measurement labels are timing-ack and timing-ordinary, or timing-combined when
-the complete load is legal in one block. Include timing-service if the boundary
-blocks are not due for Service (see measure_load).
+B1/Boundary and ordinary load are legal together. Include timing-service when
+neither ordinary arm exercises Service, and a separate 32-import arm when
+needed. --timing runs five fresh build/import pairs per arm in each of two
+resource modes on a Linux dev host with cgroup v2 and a user systemd manager.
+Use a work filesystem with room for one stopped-node copy at a time.
 The trace may be split into separate complete chains using the same fixture format
 if the two handoff paths are mutually exclusive. In that case run each with its
 own --case primary/recovery; the combined run requires both. --case genesis
@@ -26,16 +29,25 @@ import argparse
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
+import statistics
+import subprocess
 import time
 
 import checkpoint as cp
+
+if not __debug__:
+    raise RuntimeError("qualification checks require Python assertions")
 
 SEAL = "0xff00000000000000000000000000000000000002"
 REGISTRY = cp.VR
 ACK = 2
 RECOVERY_ACK = 3
 BOUNDARY = 6
+REPETITIONS = 5
+DEPLOYED_MEMORY = 1536 * 1024 * 1024
 SEGMENTS = ("headers", "transactions", "receipts", "transaction-senders",
             "account-change-sets", "storage-change-sets")
 
@@ -91,7 +103,8 @@ class Config:
             if name.startswith("--unicity."):
                 self.unicity.append(f"{name}={value}")
             else:
-                assert name.startswith(("--builder.", "--engine.")), name
+                assert name.startswith(("--builder.", "--engine.")) or name in (
+                    "--txpool.max-tx-gas", "--txpool.max-tx-input-bytes"), name
                 self.node_extra.append(f"{name}={value}")
         self.genesis_hash = fixture["genesisHash"]
         self.start_timeout = 120
@@ -99,10 +112,14 @@ class Config:
         self.system = self.flag("--unicity.system-gas")
         self.records = self.flag("--unicity.h-records")
         self.epochs = self.flag("--unicity.max-epochs-per-update")
+        self.record_gas = self.flag("--unicity.hook-record-gas")
+        self.elect_gas = self.flag("--unicity.elect-gas")
+        self.ordinary = self.max_gas - self.system
         genesis = json.loads(self.path.read_text())
         alloc = {"0x" + key.lower().removeprefix("0x"): value for key, value in genesis["alloc"].items()}
         assert alloc[SEAL]["code"] and alloc[REGISTRY]["code"]
-        cp.log("genesis SHA-256", cp.digest(self.path), "execution genesis", self.genesis_hash,
+        self.genesis_sha256 = cp.digest(self.path)
+        cp.log("genesis SHA-256", self.genesis_sha256, "execution genesis", self.genesis_hash,
                "max/system gas", self.max_gas, self.system)
 
     def flag(self, name):
@@ -139,16 +156,14 @@ def check_trace(cfg, fixture, case, timing):
     for handoff in handoffs:
         required.update({f"{handoff}-gap", f"{handoff}-ack"})
     if timing:
-        if "timing-combined" not in labels:
-            required.update({"timing-ack", "timing-ordinary"})
-        if not any(labels[label]["proof"] for label in ("timing-ordinary", "timing-combined") if label in labels):
-            required.add("timing-service")
+        check_timing_cases(cfg, labels)
     assert required <= labels.keys(), required - labels.keys()
     genesis = labels["genesis"]
     assert genesis["number"] == 1 and genesis["info"]["rootEpoch"] == 1
     assert genesis["info"]["shardEpoch"] == 0 and not genesis["proof"]
     if case == "genesis":
         assert len(fixture["blocks"]) == 2 and not timing
+        assert not fixture["blocks"][1]["proof"], "compact omission control"
         return labels
     assert labels["service"]["proof"]
     for handoff, kind, span in (("primary", ACK, 1), ("recovery", RECOVERY_ACK, 2)):
@@ -169,6 +184,8 @@ def check_trace(cfg, fixture, case, timing):
         assert fields[5] == int(span == 2), fields
     n = fixture["sparseBase"]
     assert 273 <= n < len(fixture["blocks"]), n
+    assert fixture["blocks"][n - 1]["proof"], "sparse base must carry the quality proof"
+    assert fixture["blocks"][n]["payload"]["parentHash"] == fixture["blocks"][n - 1]["hash"]
     assert fixture["blocks"][n - 2]["payload"]["transactions"], "sparse parent must have real receipts"
     return labels
 
@@ -198,7 +215,13 @@ def build(node, block, negative=False):
     elapsed = time.perf_counter() - began
     check_proof(built["sealCompanion"], block)
     assert built["executionPayload"] == block["payload"], f"build diverged at {block['number']}"
-    return elapsed
+    companion = built["sealCompanion"]
+    assert companion["pairBinding"] == block["input"]["pairBinding"]
+    assert companion["witnesses"] == []
+    # The Go leader supplies the authenticated witnesses and import binding.
+    sealed = {**companion, **{key: block["companion"][key] for key in ("pairBinding", "witnesses")}}
+    assert sealed == block["companion"], "sealed companion diverged from Go capture"
+    return elapsed, {**block, "companion": sealed}
 
 
 def import_block(node, block, negative=False):
@@ -217,8 +240,9 @@ def import_block(node, block, negative=False):
     result = node.engine("engine_newPayloadWithSealV1", *args, block["companion"])
     elapsed = time.perf_counter() - began
     assert result["status"] == "VALID", result
+    began = time.perf_counter()
     node.finalize(block["hash"])
-    return elapsed
+    return elapsed, time.perf_counter() - began
 
 
 def restart(node, cfg, block):
@@ -255,41 +279,277 @@ def check_state(node, block, labels):
     block["state"] = state
 
 
-def measure_load(cfg, node, block):
-    """Assert the stress shapes from actual committed bytes and chain state.
+def check_timing_cases(cfg, labels):
+    assert (cfg.records, cfg.epochs, cfg.ordinary) == (16, 2, 30_000_000)
+    assert cfg.flag("--txpool.max-tx-gas") == cfg.ordinary
+    assert cfg.flag("--builder.gaslimit") == cfg.max_gas
+    cases = {label: block for label, block in labels.items() if label.startswith("timing-")}
+    assert 2 <= len(cases) <= 3, cases.keys()
+    assert cases.keys() <= {"timing-ack", "timing-ordinary", "timing-combined", "timing-service"}
+    assert {"timing-ack", "timing-combined"} & cases.keys()
+    ordinary = {"timing-ordinary", "timing-combined", "timing-service"}
+    assert any(label in ordinary and block["proof"] for label, block in cases.items())
+    assert any(not block["proof"] and len(block["info"]["records"]) == 32
+               for block in cases.values()), "missing legal 32-import arm"
 
-    A transition acknowledgement forbids ordinary transactions. Measure the
-    largest legal acknowledgement and the full ordinary case separately, and
-    include all possible simultaneous record work in the latter fixture.
-    """
+
+def queue_load(queue, seat_ids):
+    # Queue is a dynamic Solidity tuple. Offsets are relative to the tuple start.
+    offers_offset, removals_offset = queue[0] // 32, queue[1] // 32
+    offers, removals = queue[offers_offset], queue[removals_offset]
+    assert (offers, removals) == (20, 4), (offers, removals)
+    entries = [queue[offers_offset + 1 + 16 * i:offers_offset + 1 + 16 * (i + 1)]
+               for i in range(offers)]
+    assert all(len(entry) == 16 for entry in entries)
+    assert len(queue) >= removals_offset + 1 + 5 * removals
+    return {"offers": offers, "removals": removals,
+            "eligibleChallengers": sum(entry[0] not in seat_ids and entry[8] == 1 for entry in entries)}
+
+
+def last_attempt(node, block_hash):
+    raw = view(node, "lastAssessment()", block_hash)
+    assert raw[0] in (0, 1)
+    return raw[raw[1] // 32] if raw[0] else 0
+
+
+def check_assessment(node, block, previous_attempt):
+    """The Service hook must persist a new mixed selection, not a cheap Hold or fault."""
+    raw = view(node, "lastAssessment()", block["hash"])
+    assert raw[0] == 1
+    assessment, evidence, seats, queue = (raw[offset // 32:] for offset in raw[1:5])
+    assert assessment[0] > previous_attempt and assessment[1] != 0
+    assert assessment[9] in (1, 2) and assessment[10:12] == [2, 0], assessment[:19]
+    info = block["info"]
+    assert (evidence[0], evidence[2], evidence[3], evidence[5], evidence[6]) == (
+        int(info["origin"], 16), int(info["statHash"], 16), info["authorizedRound"],
+        info["rootEpoch"], info["shardEpoch"])
+    assert evidence[1] == int(info["trHash"], 16)
+    assert evidence[9] == seats[0] == 16 and evidence[10] > 0
+    seat_ids = {seats[1 + 11 * i] for i in range(seats[0])}
+    assert len(seat_ids) == 16
+    load = queue_load(queue, seat_ids)
+    assert load["eligibleChallengers"] >= 4, load
+    departures = assessment[assessment[19] // 32:]
+    assert departures[0] == 16 and len(departures) >= 17
+    changed = sum(reason != 0 for reason in departures[1:17])
+    assert changed > 0, departures[:17]
+    # Match the expensive mixed selection shape: healthy incumbents and several
+    # poor/unmeasured/silent seats competing with four eligible newcomers.
+    affected = (assessment[13] | assessment[14] | assessment[15]).bit_count()
+    assert assessment[12] and affected >= 4, assessment[12:19]
+    return {**load, "attempt": assessment[0], "mode": assessment[9], "outcome": assessment[10],
+            "classes": assessment[12:19], "affectedSeats": affected, "departures": changed}
+
+
+def measure_load(cfg, node, block):
+    """Validate the parent on the preparation node, before any timed process starts."""
     label = block["check"]
     info = block["info"]
     parent = block["payload"]["parentHash"]
-    seats = quality_state(node, parent)["seats"]
+    assert quality_state(node, parent)["seats"] == 16
+    assignment = view(node, "qualityAssignment()", parent)
+    seat_ids = {assignment[6 + 11 * i] for i in range(16)}
     queue = view(node, "qualityQueue()", parent)
     assert queue[0] == 32
-    offers = queue[1 + queue[1] // 32]
-    removals = queue[1 + queue[2] // 32]
+    load = queue_load(queue[1:], seat_ids)
     pending = view(node, "pendingChanges()", parent)
-    assert pending[0] == 32 and pending[1] == 32
-    assert (seats, offers, removals) == (16, 20, 4), (seats, offers, removals)
+    assert pending[0] == 32 and pending[1] == 32 and len(pending) == 34
+    module = view(node, "activeModule()", parent)
+    assert len(module) == 21 and module[6] == 10_000_000, module
     before, = view(node, "recordCursor()", parent)
-    # H controls the applied custody prefix; the source import cap is 32.
-    # With H=16, importing 32 fresh records cannot also be caught up for
-    # Service in this block. Check the applied count from the post-state below.
-    if label != "timing-service":
-        assert cfg.records <= len(info["records"]) <= 32
-        assert any(r["kind"] == BOUNDARY and before <= r["index"] < before + cfg.records
-                   for r in info["records"]), "Boundary must be applied in this block"
+    records = info["records"]
+    assert len(records) == (16 if block["proof"] else 32), (label, len(records))
     if label in ("timing-ack", "timing-combined"):
-        assert len(info["b1Entries"]) == cfg.epochs == 2
+        assert len(info["b1Entries"]) == 2
         assert all(entry["members"] == 16 for entry in info["b1Entries"])
+        applied = [r for r in records if before <= r["index"] < before + cfg.records]
+        boundary = next(r for r in applied if r["kind"] == BOUNDARY)
+        fields = words(boundary["data"])
+        assert len(fields) == 7 and fields[5] in (0, 1)
+        assert fields[2:4] == [info["rootEpoch"], info["shardEpoch"]]
+        assert any(r["kind"] == (RECOVERY_ACK if fields[5] else ACK)
+                   and r["index"] < boundary["index"] and words(r["data"])[0] == fields[0]
+                   for r in applied), "matching Ack must be applied before Boundary"
     if label in ("timing-ordinary", "timing-combined", "timing-service"):
         assert not info["transitions"] and block["payload"]["transactions"]
     if label == "timing-service":
-        assert block["proof"], "the Service arm must exercise the evidence entry"
-    block["recordCursorBefore"] = before
-    cp.log(label, "cold parent fixture", info, "seats", seats, "offers", offers, "removals", removals, "pendingChanges", pending[1])
+        assert block["proof"]
+    return {**load, "seats": 16, "pendingChanges": 32, "recordCursorBefore": before,
+            "previousAttempt": last_attempt(node, parent), "moduleCodeHash": f"0x{module[1]:064x}",
+            "moduleGasBounds": module[6:14]}
+
+
+def check_timing_result(cfg, node, block, load):
+    assert node.block("finalized")["hash"] == block["hash"]
+    assert node.block(block["number"])["stateRoot"] == block["payload"]["stateRoot"]
+    state = quality_state(node, block["hash"])
+    receipts = node.rpc("eth_getBlockReceipts", block["hash"])
+    assert len(receipts) == len(block["payload"]["transactions"])
+    ordinary = int(receipts[-1]["cumulativeGasUsed"], 16) if receipts else 0
+    gross = int(block["payload"]["gasUsed"], 16)
+    cursor, = view(node, "recordCursor()", block["hash"])
+    applied = cursor - load["recordCursorBefore"]
+    assert applied == cfg.records
+    if block["check"] in ("timing-ordinary", "timing-combined", "timing-service"):
+        assert 0 <= cfg.ordinary - ordinary < 21_000, ordinary
+    assert 0 <= gross - ordinary <= cfg.system
+    result = {"ordinaryGas": ordinary, "systemGas": gross - ordinary,
+              "systemGasReserve": cfg.system - (gross - ordinary),
+              # Every component's actual gross spend is bounded above by system gas.
+              # This is a conservative reserve bound, not a forwarding threshold.
+              "recordBatchGrossReserveLowerBound": cfg.records * cfg.record_gas + 150_000 - (gross - ordinary),
+              "electionGrossReserveLowerBound": cfg.elect_gas - (gross - ordinary),
+              "appliedRecords": applied,
+              "importedRecords": len(block["info"]["records"]),
+              "b1Entries": len(block["info"]["b1Entries"])}
+    if block["proof"]:
+        assert state["healthy"] and state["caughtUp"] and state["acknowledged"], state
+        result["assessment"] = check_assessment(node, block, load["previousAttempt"])
+    return result
+
+
+def limits(cfg):
+    # Match execution/src/{update,records,hook}.rs: profile admission reserves
+    # the maximum B1 writes, import, H record calls, gate reads and election.
+    hook = cfg.records * cfg.record_gas + 150_000 + cfg.elect_gas
+    import_gas = 2_000 + 16 * 16_384 + 1_000 * 32 + 18_000_000
+    required = 155_936 + 1_150_000 + (3_350_044 + 250_000) * cfg.epochs + import_gas + hook
+    assert required <= cfg.system
+    return {"flags": cfg.flags, "genesisHash": cfg.genesis_hash, "genesisSha256": cfg.genesis_sha256,
+            "binarySha256": cp.digest(Path(shutil.which(cp.BIN) or cp.BIN)), "maxGas": cfg.max_gas, "systemGas": cfg.system,
+            "ordinaryGas": cfg.ordinary, "hRecords": cfg.records, "importRecords": 32,
+            "maxEpochs": cfg.epochs, "recordGas": cfg.record_gas, "electGas": cfg.elect_gas,
+            "hookGasEnvelope": hook, "importGasEnvelope": import_gas,
+            "requiredSystemEnvelope": required, "systemEnvelopeReserve": cfg.system - required,
+            "referenceForwardingCalibration": {
+                "source": "#152 cold mixed host election and legacy compatibility records; composed thresholds pending",
+                "electMinimum": 56_083_226, "electReserve": cfg.elect_gas - 56_083_226,
+                "recordsBatchMinimum": 101_308_930, "recordsBatchReserve": cfg.records * cfg.record_gas - 101_308_930,
+            }}
+
+
+def cgroup_limits(group, root=Path("/sys/fs/cgroup")):
+    """Read effective hard limits, including ancestor limits on the dev host."""
+    cpus, memory = [], []
+    path = root / group.lstrip("/")
+    while True:
+        if (path / "cpu.max").exists():
+            quota, period = (path / "cpu.max").read_text().split()
+            if quota != "max":
+                cpus.append(int(quota) / int(period))
+        if (path / "memory.max").exists():
+            cap = (path / "memory.max").read_text().strip()
+            if cap != "max":
+                memory.append(int(cap))
+        if path == root:
+            break
+        path = path.parent
+    return {"cpuQuotaCores": min(cpus, default=None), "memoryMaxBytes": min(memory, default=None)}
+
+
+def timed_node(cfg, source, name, mode, action):
+    """Clone a stopped preparation node; each measured stage gets its own process."""
+    target = cfg.work / name
+    # Sequential copies avoid concurrent DB work and excess disk usage. GNU cp
+    # supports reflinks where the dev-server filesystem permits them.
+    subprocess.run(["cp", "-a", "--reflink=auto", str(source), str(target)], check=True)
+    scope = f"ureth-qual-{os.getpid()}-{name}.scope"
+    launcher = []
+    if mode == "deployed":
+        launcher = ["systemd-run", "--user", "--scope", "--quiet", f"--unit={scope}",
+                    "-p", "CPUQuota=100%", "-p", f"MemoryMax={DEPLOYED_MEMORY}", "--"]
+    node = cp.Node(cfg, name, target, extra=cfg.node_extra, launcher=launcher)
+    try:
+        began = time.perf_counter()
+        start(node, cfg)
+        startup = time.perf_counter() - began
+        if mode == "deployed":
+            group = subprocess.check_output(["systemctl", "--user", "show", "--property=ControlGroup",
+                                             "--value", scope], text=True, timeout=30).strip()
+            assert group.startswith("/")
+        else:
+            group = next(line[3:] for line in Path(f"/proc/{node.proc.pid}/cgroup").read_text().splitlines()
+                         if line.startswith("0::"))
+        envelope = cgroup_limits(group)
+        if mode == "deployed":
+            assert envelope == {"cpuQuotaCores": 1, "memoryMaxBytes": DEPLOYED_MEMORY}, envelope
+        else:
+            assert envelope["cpuQuotaCores"] is None or envelope["cpuQuotaCores"] > 1, envelope
+            assert envelope["memoryMaxBytes"] is None or envelope["memoryMaxBytes"] > DEPLOYED_MEMORY, envelope
+        envelope["affinityCores"] = len(os.sched_getaffinity(node.proc.pid))
+        assert mode == "deployed" or envelope["affinityCores"] > 1, envelope
+        return action(node), startup, envelope
+    finally:
+        if node.proc is not None:
+            if launcher:
+                subprocess.run(["systemctl", "--user", "stop", scope], check=True, timeout=120)
+                node.proc.wait(timeout=120)
+                node.proc = None
+            else:
+                node.stop()
+        shutil.rmtree(target)
+
+
+def measure_case(cfg, builder, follower, previous, block, measurements):
+    load = measure_load(cfg, follower, block)
+    builder.stop()
+    follower.stop()
+    for mode in ("deployed", "host"):
+        for i in range(REPETITIONS):
+            name = f"{block['check']}-{mode}-{i + 1}"
+
+            def build_sample(node):
+                began = time.perf_counter()
+                node.admit(previous)
+                admitted = time.perf_counter() - began
+                elapsed, sealed = build(node, block)
+                return admitted, elapsed, sealed
+
+            (builder_admit, built, sealed), builder_start, builder_limits = timed_node(
+                cfg, follower.datadir, name + "-build", mode, build_sample)
+
+            def import_sample(node):
+                began = time.perf_counter()
+                node.admit(previous)
+                admitted = time.perf_counter() - began
+                elapsed, finalized = import_block(node, sealed)
+                return admitted, elapsed, finalized, check_timing_result(cfg, node, sealed, load)
+
+            (follower_admit, imported, finalized, result), follower_start, follower_limits = timed_node(
+                cfg, follower.datadir, name + "-import", mode, import_sample)
+            sample = {"case": block["check"], "block": block["hash"], "mode": mode, "iteration": i + 1,
+                      "builderStartupSeconds": builder_start, "followerStartupSeconds": follower_start,
+                      "builderParentAdmissionSeconds": builder_admit,
+                      "followerParentAdmissionSeconds": follower_admit,
+                      "buildSeconds": built, "importSeconds": imported, "finalizeSeconds": finalized,
+                      "builderLimits": builder_limits, "followerLimits": follower_limits,
+                      "load": load, **result}
+            measurements.append(sample)
+            cp.log(sample)
+    # Continue ordinary qualification from the same unmodified parents.
+    for node in (builder, follower):
+        start(node, cfg)
+        node.admit(previous)
+
+
+def summarize(measurements, cases):
+    stages = ("builderStartupSeconds", "followerStartupSeconds", "builderParentAdmissionSeconds",
+              "followerParentAdmissionSeconds", "buildSeconds", "importSeconds", "finalizeSeconds")
+    summary = []
+    for case in sorted(cases):
+        for mode in ("deployed", "host"):
+            samples = [m for m in measurements if m["case"] == case and m["mode"] == mode]
+            assert sorted(m["iteration"] for m in samples) == list(range(1, REPETITIONS + 1))
+            row = {"case": case, "mode": mode}
+            for stage in stages:
+                values = [m[stage] for m in samples]
+                row[stage] = {"median": statistics.median(values), "maximum": max(values)}
+            row["blockTimeReserveSeconds"] = 10 - max(row["buildSeconds"]["maximum"], row["importSeconds"]["maximum"])
+            row["minimumSystemGasReserve"] = min(m["systemGasReserve"] for m in samples)
+            row["recordBatchGrossReserveLowerBound"] = min(m["recordBatchGrossReserveLowerBound"] for m in samples)
+            row["electionGrossReserveLowerBound"] = min(m["electionGrossReserveLowerBound"] for m in samples)
+            summary.append(row)
+    return summary
 
 
 def check_checkpoint(cfg, full, blocks, n, sparse):
@@ -297,12 +557,16 @@ def check_checkpoint(cfg, full, blocks, n, sparse):
     parent_receipts = full.rpc("eth_getBlockReceipts", parent["hash"])
     head_receipts = full.rpc("eth_getBlockReceipts", head["hash"])
     if sparse:
+        assert head["proof"] and n < len(blocks)
         assert parent_receipts and int(parent_receipts[-1]["cumulativeGasUsed"], 16) > 0
     full.stop()
     source, target = cfg.work / "export", cfg.work / "checkpoint"
     assert cp.export(cfg, full.datadir, n, source)["hash"] == head["hash"]
     replay = json.loads((source / "base.json").read_text())["companion"]
     check_proof(replay, head)
+    # ReplayInput excludes the separately supplied local admission and provenance.
+    replay_keys = {"rootInput", "b1Update", "records", "qualityProof"}
+    assert replay == {key: value for key, value in head["companion"].items() if key in replay_keys}
     extra = ["--test-static-blocks-per-file", "16"] if sparse else []
     cp.tool(cp.import_args(cfg, source, target, head["hash"], *extra))
     args = list(cfg.node_extra)
@@ -322,13 +586,14 @@ def check_checkpoint(cfg, full, blocks, n, sparse):
     stored = restored.rpc("unicity_getSealCompanionV1", head["hash"])
     assert stored["status"] == "found"
     check_proof(stored["companion"], head)
-    for key in ("witnesses", "pairBinding"):
-        assert stored["companion"][key] == head["companion"][key]
+    assert stored["companion"] == {**head["companion"], "provenance": "reexec"}
     restored.admit(head)
     if sparse:
         child = blocks[n]
-        build(restored, child)
-        import_block(restored, child)
+        _, rebuilt_child = build(restored, child)
+        import_block(restored, rebuilt_child)
+        found = restored.rpc("unicity_getSealCompanionV1", child["hash"])
+        assert found["status"] == "found" and found["companion"] == rebuilt_child["companion"]
         assert restored.block("finalized")["hash"] == child["hash"]
         assert restored.block(child["number"])["stateRoot"] == child["payload"]["stateRoot"]
     restored.stop()
@@ -377,49 +642,40 @@ def run(source, work, case, timing):
     fixture = json.loads(source.read_text())
     cfg = Config(work, fixture, source)
     labels = check_trace(cfg, fixture, case, timing)
+    measurements = []
+    timing_limits = None
+    if timing:
+        assert Path("/sys/fs/cgroup/cgroup.controllers").is_file(), "timing needs Linux cgroup v2"
+        timing_limits = limits(cfg)
+        timing_limits["fixtureSha256"] = cp.digest(source)
+        timing_limits["helperSha256"] = cp.digest(Path(shutil.which(cp.CHAIN) or cp.CHAIN))
+        (work / "timings.json").write_text(json.dumps({"limits": timing_limits, "samples": [],
+                                                        "complete": False}, indent=2) + "\n")
     builder = cp.Node(cfg, "builder", extra=cfg.node_extra)
     follower = cp.Node(cfg, "follower", extra=cfg.node_extra)
     start(builder, cfg)
     start(follower, cfg)
     previous = None
-    measurements = []
     blocks = fixture["blocks"]
     for block in blocks:
         label = block.get("check", "")
         measure = timing and label.startswith("timing-")
         if measure:
-            # Both processes have cold execution caches; ordinary submission is
-            # outside build time and finalization is outside import time.
             assert previous is not None
-            builder_admit = restart(builder, cfg, previous)
-            follower_admit = restart(follower, cfg, previous)
-            measure_load(cfg, builder, block)
+            try:
+                measure_case(cfg, builder, follower, previous, block, measurements)
+            finally:
+                (work / "timings.json").write_text(json.dumps({"limits": timing_limits, "samples": measurements,
+                                                                "complete": False}, indent=2) + "\n")
+        sealed = block
         if label:
-            built_in = build(builder, block, negative=(label == "genesis"))
-        import_block(builder, block)
-        imported_in = import_block(follower, block, negative=bool(label) and not measure)
+            _, sealed = build(builder, block, negative=(label == "genesis"))
+        import_block(builder, sealed)
+        import_block(follower, sealed, negative=bool(label) and not measure)
         if label:
             cp.same_head([builder, follower], block["number"])
             check_state(follower, block, labels)
-            if measure:
-                receipts = follower.rpc("eth_getBlockReceipts", block["hash"])
-                ordinary = int(receipts[-1]["cumulativeGasUsed"], 16) if receipts else 0
-                gross = int(block["payload"]["gasUsed"], 16)
-                cursor, = view(follower, "recordCursor()", block["hash"])
-                if label != "timing-service":
-                    assert cursor - block["recordCursorBefore"] == cfg.records
-                if label in ("timing-ordinary", "timing-combined", "timing-service"):
-                    # Fill the ordinary capacity to within the smallest possible transaction.
-                    assert 0 <= cfg.max_gas - cfg.system - ordinary < 21_000, ordinary
-                measurements.append({"case": label, "block": block["hash"], "buildSeconds": built_in,
-                                     "importSeconds": imported_in, "ordinaryGas": ordinary,
-                                     "builderParentAdmissionSeconds": builder_admit,
-                                     "followerParentAdmissionSeconds": follower_admit,
-                                     "systemGas": gross - ordinary, "importedRecords": len(block["info"]["records"]),
-                                     "appliedRecords": cursor - block["recordCursorBefore"],
-                                     "b1Entries": len(block["info"]["b1Entries"])})
-                cp.log(measurements[-1])
-            else:
+            if not measure:
                 restart(follower, cfg, block)
         previous = block
     follower.stop()
@@ -427,10 +683,13 @@ def run(source, work, case, timing):
         check_checkpoint(cfg, builder, blocks, 2, sparse=False)
         cp.log("GOVERNED GENESIS ENGINE AND CHECKPOINT PASSED")
         return
-    check_checkpoint(cfg, builder, blocks, fixture["sparseBase"], sparse=True)
     if timing:
-        (work / "timings.json").write_text(json.dumps(measurements, indent=2) + "\n")
-        assert all(max(m["buildSeconds"], m["importSeconds"]) < 10 for m in measurements), measurements
+        cases = {label for label in labels if label.startswith("timing-")}
+        summary = summarize(measurements, cases)
+        (work / "timings.json").write_text(json.dumps({"limits": timing_limits, "samples": measurements,
+                                                       "summary": summary, "complete": True}, indent=2) + "\n")
+        assert all(row["blockTimeReserveSeconds"] > 0 for row in summary), summary
+    check_checkpoint(cfg, builder, blocks, fixture["sparseBase"], sparse=True)
     cp.log("GOVERNED ENGINE AND CHECKPOINT PASSED")
 
 
