@@ -111,7 +111,7 @@ impl Assignment {
             bytes(&mut encoded, &id);
             for member in [r, e] {
                 if !(1..=128).contains(&member.node.len()) ||
-                    !matches!(member.key[0], 2 | 3) ||
+                    secp256k1::PublicKey::from_slice(member.key).is_err() ||
                     !nodes.insert(member.node) ||
                     !keys.insert(member.key)
                 {

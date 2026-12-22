@@ -3,23 +3,29 @@ use crate::{bytes, technical_record_hash, testing, uint, wire};
 use alloy_primitives::{b256, hex, keccak256};
 use serde_json::{json, Value};
 
+// Compressed public test points from the shared 16-seat fixture.
+fn fixture_keys() -> [[u8; 33]; 32] {
+    [
+        1, 2, 3, 4, 6, 8, 12, 13, 14, 16, 20, 22, 25, 27, 32, 33, 38, 39, 43, 44, 45, 47, 48, 52,
+        56, 57, 59, 61, 63, 64, 66, 69,
+    ]
+    .map(|x| {
+        let mut key = [0; 33];
+        key[0] = 2;
+        key[32] = x;
+        key
+    })
+}
+
 fn assignment(n: usize) -> Assignment {
     let names =
         ["root", "evm"].map(|role| (0..n).map(|i| format!("{role}-{i}")).collect::<Vec<_>>());
-    let keys = [2, 3].map(|prefix| {
-        (1..=n)
-            .map(|i| {
-                let mut key = [i as u8; 33];
-                key[0] = prefix;
-                key
-            })
-            .collect::<Vec<_>>()
-    });
+    let keys = fixture_keys();
     let [root, evm] = [0, 1].map(|role| {
         (0..n)
             .map(|i| {
                 let node = names[role][i].as_str();
-                let key = &keys[role][i];
+                let key = &keys[2 * i + role];
                 Member {
                     id: i as u64 + 1,
                     weight: 1,
@@ -222,17 +228,17 @@ fn genesis() -> (Vec<u8>, RootInputV2, History) {
 
 #[test]
 fn digest_and_stat_hash_match_native_go_codec() {
-    // Independent smoke values from bft-core 5516629fd, before any model vector import.
+    // Independent smoke values from the bft-core codec at 57fe4a505.
     let (raw, _, history) = genesis();
     assert_eq!(raw.len(), 302);
     assert_eq!(
         history.current.assignment.digest(),
-        b256!("ec2c5d9184e70e8a8e25bf7790974a6ae9ba5bc23acdc8fc939226fc9218d30e")
+        b256!("eede32b198fae5c4e9e77c519d0212e470d16b112ac2849f5d55a06660cede4d")
     );
     let pair = Pair::decode(&raw).unwrap();
     assert_eq!(
         pair.stat_hash(),
-        b256!("f8e1ab999c33be21c3488955c3771315497e6e712909f33576dac2deee2b7887")
+        b256!("7feb39799853a319eb4b7217efc28ef2404f913d4c89d48d5706933d6615bb7e")
     );
     assert_ne!(pair.stat_hash(), sha256(&raw));
     assert_eq!(pair.previous_bytes(), pair.current_bytes());
@@ -639,11 +645,7 @@ fn maximum_gas_exact_quorum_and_full_width_fields() {
 #[test]
 fn binding_preimages_roles_and_total_are_checked() {
     let nodes = ["a", "b", "c", "d", "e", "f", "g", "h"];
-    let keys = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| {
-        let mut key = [i; 33];
-        key[0] = 2;
-        key
-    });
+    let keys = fixture_keys();
     let [root, evm] = [0, 4].map(|base| {
         [0, 1, 2, 3].map(|i| {
             let node = nodes[base + i];
@@ -659,7 +661,9 @@ fn binding_preimages_roles_and_total_are_checked() {
         })
     });
     assert!(Assignment::from_projections(&root, &evm).is_ok());
-    for case in 0..8 {
+    let mut invalid = [0xff; 33];
+    invalid[0] = 2;
+    for case in 0..11 {
         let (mut r, mut e) = (root.clone(), evm.clone());
         match case {
             0 => r[1].id = 0,
@@ -675,9 +679,21 @@ fn binding_preimages_roles_and_total_are_checked() {
                 r.swap(0, 1);
                 e.swap(0, 1);
             }
-            _ => {
+            7 => {
                 r[0].id = 0;
                 e[0].id = 0;
+            }
+            8 => {
+                e[0].key = &invalid;
+                e[0].key_hash = keccak256(invalid);
+            }
+            9 => {
+                e[0].node = r[1].node;
+                e[0].node_word = r[1].node_word;
+            }
+            _ => {
+                e[0].key = r[1].key;
+                e[0].key_hash = r[1].key_hash;
             }
         }
         assert!(Assignment::from_projections(&r, &e).is_err());
