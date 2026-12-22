@@ -14,7 +14,8 @@ for the actual genesis, custody state, governance records or B1 transitions.
 Each block also has proof (expected boolean); selected blocks have a check label:
 genesis, primary-gap, primary-ack, recovery-gap, recovery-ack, service. Optional
 measurement labels are timing-ack and timing-ordinary, or timing-combined when
-the complete load is legal in one block (see measure_load).
+the complete load is legal in one block. Include timing-service if the boundary
+blocks are not due for Service (see measure_load).
 The trace may be split into separate complete chains using the same fixture format
 if the two handoff paths are mutually exclusive. In that case run each with its
 own --case primary/recovery; the combined run requires both. --case genesis
@@ -137,8 +138,11 @@ def check_trace(cfg, fixture, case, timing):
     handoffs = {"both": ("primary", "recovery"), "genesis": ()}.get(case, (case,))
     for handoff in handoffs:
         required.update({f"{handoff}-gap", f"{handoff}-ack"})
-    if timing and "timing-combined" not in labels:
-        required.update({"timing-ack", "timing-ordinary"})
+    if timing:
+        if "timing-combined" not in labels:
+            required.update({"timing-ack", "timing-ordinary"})
+        if not any(block["proof"] for label, block in labels.items() if label.startswith("timing-")):
+            required.add("timing-service")
     assert required <= labels.keys(), required - labels.keys()
     genesis = labels["genesis"]
     assert genesis["number"] == 1 and genesis["info"]["rootEpoch"] == 1
@@ -273,15 +277,17 @@ def measure_load(cfg, node, block):
     # H controls the applied custody prefix; the source import cap is 32.
     # With H=16, importing 32 fresh records cannot also be caught up for
     # Service in this block. Check the applied count from the post-state below.
-    assert cfg.records <= len(info["records"]) <= 32
-    assert any(r["kind"] == BOUNDARY and before <= r["index"] < before + cfg.records
-               for r in info["records"]), "Boundary must be applied in this block"
+    if label != "timing-service":
+        assert cfg.records <= len(info["records"]) <= 32
+        assert any(r["kind"] == BOUNDARY and before <= r["index"] < before + cfg.records
+                   for r in info["records"]), "Boundary must be applied in this block"
     if label in ("timing-ack", "timing-combined"):
         assert len(info["b1Entries"]) == cfg.epochs == 2
         assert all(entry["members"] == 16 for entry in info["b1Entries"])
-    if label in ("timing-ordinary", "timing-combined"):
+    if label in ("timing-ordinary", "timing-combined", "timing-service"):
         assert not info["transitions"] and block["payload"]["transactions"]
-        assert block["proof"], "the full ordinary arm must exercise the Service gate"
+    if label == "timing-service":
+        assert block["proof"], "the Service arm must exercise the evidence entry"
     block["recordCursorBefore"] = before
     cp.log(label, "cold parent fixture", info, "seats", seats, "offers", offers, "removals", removals, "pendingChanges", pending[1])
 
@@ -392,8 +398,9 @@ def run(source, work, case, timing):
                 ordinary = int(receipts[-1]["cumulativeGasUsed"], 16) if receipts else 0
                 gross = int(block["payload"]["gasUsed"], 16)
                 cursor, = view(follower, "recordCursor()", block["hash"])
-                assert cursor - block["recordCursorBefore"] == cfg.records
-                if label in ("timing-ordinary", "timing-combined"):
+                if label != "timing-service":
+                    assert cursor - block["recordCursorBefore"] == cfg.records
+                if label in ("timing-ordinary", "timing-combined", "timing-service"):
                     # Fill the ordinary capacity to within the smallest possible transaction.
                     assert 0 <= cfg.max_gas - cfg.system - ordinary < 21_000, ordinary
                 measurements.append({"case": label, "block": block["hash"], "buildSeconds": built_in,
