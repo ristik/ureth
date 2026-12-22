@@ -265,7 +265,10 @@ def measure_load(cfg, node, block):
     queue = view(node, "qualityQueue()", parent)
     assert queue[0] == 32
     offers = queue[1 + queue[1] // 32]
-    assert seats == 16 and offers == 20, (seats, offers)
+    removals = queue[1 + queue[2] // 32]
+    pending = view(node, "pendingChanges()", parent)
+    assert pending[0] == 32 and pending[1] == 32
+    assert (seats, offers, removals) == (16, 20, 4), (seats, offers, removals)
     before, = view(node, "recordCursor()", parent)
     # H controls the applied custody prefix; the source import cap is 32.
     # With H=16, importing 32 fresh records cannot also be caught up for
@@ -280,7 +283,7 @@ def measure_load(cfg, node, block):
         assert not info["transitions"] and block["payload"]["transactions"]
         assert block["proof"], "the full ordinary arm must exercise the Service gate"
     block["recordCursorBefore"] = before
-    cp.log(label, "cold parent fixture", info, "seats", seats, "offers", offers)
+    cp.log(label, "cold parent fixture", info, "seats", seats, "offers", offers, "removals", removals, "pendingChanges", pending[1])
 
 
 def check_sparse(cfg, full, blocks, n):
