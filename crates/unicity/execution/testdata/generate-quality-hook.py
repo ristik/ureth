@@ -1,7 +1,7 @@
 """Export cold, pre-gate state from a contracts checkout with its Foundry dependencies.
 
 Run with python3 generate-quality-hook.py /path/to/unicity-pos-contracts
-on contracts 2ec1834f4bfa9e0951a580af0d2a195f657c5c05. Only a temporary copy is instrumented.
+on contracts f57e32198a84d875adb5b7694f19c709f6ddc7da. Only a temporary copy is instrumented.
 """
 
 import json
@@ -33,7 +33,7 @@ def instrument(work):
             vm.serializeUint(metaKey,"time",ucTime);
             for (uint256 i=0; i<genesisSize; ++i) {
                 vm.serializeBytes(metaKey,string.concat("key",vm.toString(i)),_rootKey(i));
-                vm.serializeUint(metaKey,string.concat("weight",vm.toString(i)),_initialBond(i)/(100*UCT));
+                vm.serializeUint(metaKey,string.concat("weight",vm.toString(i)),vr.committee()[i].weight);
             }
             QualityStatus memory st = quality.qualityStatus();
             vm.writeJson(vm.serializeBytes32(metaKey,"digest",st.acknowledgedDigest), string.concat(dir,"host-meta.json"));
