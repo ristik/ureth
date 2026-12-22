@@ -665,7 +665,7 @@ def timed_node(cfg, source, name, mode, action, environment=()):
         return action(node), startup, envelope
     finally:
         if node.proc is not None:
-            if launcher:
+            if mode == "deployed":
                 subprocess.run(["systemctl", "--user", "stop", scope], check=True, timeout=120)
                 node.proc.wait(timeout=120)
                 node.proc = None

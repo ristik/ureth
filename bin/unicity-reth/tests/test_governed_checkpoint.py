@@ -305,6 +305,27 @@ class QualificationTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             gc.minimum_matching_cap(100, lambda _: True)
 
+    def test_host_calibration_environment_uses_normal_node_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            cfg = SimpleNamespace(work=work, node_extra=[])
+            node = Mock()
+            node.proc.pid = 1
+            def clone(*_args, **_kwargs):
+                (work / "probe").mkdir()
+            with (patch.object(gc.subprocess, "run", side_effect=clone) as command,
+                  patch.object(gc.cp, "Node", return_value=node) as create,
+                  patch.object(gc, "start"), patch.object(Path, "read_text", return_value="0::/test\n"),
+                  patch.object(gc, "cgroup_limits", return_value={"cpuQuotaCores": None, "memoryMaxBytes": None}),
+                  patch.object(gc.os, "sched_getaffinity", return_value={0, 1}, create=True)):
+                result, _, _ = gc.timed_node(cfg, work / "parent", "probe", "host", lambda _: True,
+                                             ("UNICITY_TEST_FORWARDING_CAP=probe",))
+                self.assertTrue(result)
+                self.assertEqual(create.call_args.kwargs["launcher"], ["env", "UNICITY_TEST_FORWARDING_CAP=probe"])
+                node.stop.assert_called_once()
+                command.assert_called_once()
+                self.assertFalse((work / "probe").exists())
+
     def test_primary_boundary_requires_actual_healthy_installation_and_changes(self):
         cfg = SimpleNamespace(ordinary=60_000_000, system=230_000_000, records=16,
                               record_gas=8_000_000, elect_gas=71_000_000)
