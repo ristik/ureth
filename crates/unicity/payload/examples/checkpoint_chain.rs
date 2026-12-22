@@ -271,7 +271,11 @@ fn answer(request: Request) -> serde_json::Value {
                 .children()
                 .map(|entry| {
                     let fields = entry.array::<9>().unwrap();
-                    serde_json::json!({"epoch": fields[0].arg, "members": fields[8].arg})
+                    let roster = fields[8].children().map(|member| {
+                        let member = member.array::<3>().unwrap();
+                        serde_json::json!([Bytes::copy_from_slice(member[1].data), member[2].arg])
+                    }).collect::<Vec<_>>();
+                    serde_json::json!({"epoch": fields[0].arg, "members": fields[8].arg, "roster": roster})
                 })
                 .collect::<Vec<_>>();
             let pair = Pair::decode(input.quality_pair.as_ref().unwrap()).unwrap();
@@ -287,6 +291,9 @@ fn answer(request: Request) -> serde_json::Value {
                 "certifiedEpoch": root.certified_epoch,
                 "transitions": root.transitions.len(),
                 "b1Entries": entries,
+                "recordTargetCount": records.target_count,
+                "progress": records.progress,
+                "ucTime": records.uc_time,
                 "records": records.entries.iter().map(|record| serde_json::json!({
                     "kind": record.kind, "index": record.index,
                     "data": Bytes::copy_from_slice(&record.data),

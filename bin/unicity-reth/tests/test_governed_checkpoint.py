@@ -108,6 +108,8 @@ class QualificationTests(unittest.TestCase):
             with patch.object(gc.cp, "H", return_value={"rootEpoch": 1, "shardEpoch": 0}):
                 gc.check_trace(cfg, {"blocks": copy.deepcopy(trace[:2])}, "genesis", False)
                 gc.check_trace(cfg, {"blocks": copy.deepcopy(trace)}, "prefix", False)
+                with self.assertRaises(AssertionError):
+                    gc.check_trace(cfg, {"blocks": copy.deepcopy(trace[:2])}, "prefix", False)
                 invalid = copy.deepcopy(trace)
                 invalid[1]["proof"] = True
                 invalid[1]["companion"]["qualityProof"] = invalid[1]["input"]["qualityPair"]
@@ -144,6 +146,13 @@ class QualificationTests(unittest.TestCase):
                     else:
                         with self.assertRaises(AssertionError):
                             gc.check_trace(cfg, fixture, "primary", False)
+            for item in trace[1:]:
+                item.pop("check", None)
+            with patch.object(gc.cp, "H", return_value=inspections[0]):
+                gc.check_trace(cfg, {"blocks": copy.deepcopy(trace), "sparseBase": 273}, "sparse", False)
+                for bad in (272, 274):
+                    with self.assertRaises(AssertionError):
+                        gc.check_trace(cfg, {"blocks": copy.deepcopy(trace), "sparseBase": bad}, "sparse", False)
 
     def test_checkpoint_companion_uses_replay_fields_and_local_admission(self):
         parent, head, child = (block(proof) for proof in (False, True, False))
@@ -158,8 +167,7 @@ class QualificationTests(unittest.TestCase):
         full = Mock()
         full.rpc.return_value = receipts
         restored = Mock()
-        restored.block.side_effect = lambda tag: ({"hash": head["hash"]} if tag == "finalized" else
-                                                  {"stateRoot": head["hash"] if tag == 273 else child["hash"]})
+        restored.block.side_effect = lambda tag: {"hash": head["hash"], "stateRoot": head["hash"]}
         restored.rpc.side_effect = [receipts, receipts, {"status": "found", "companion": local_head},
                                     {"status": "found", "companion": child["companion"]}]
         sealed = {**child, "companion": dict(child["companion"])}
@@ -184,7 +192,7 @@ class QualificationTests(unittest.TestCase):
                 gc.check_checkpoint(cfg, full, [None] * 271 + [parent, head, child], 273, True)
             restored.admit.assert_called_once_with(head)
 
-    def test_candidate_gas_envelope_and_reference_headroom(self):
+    def test_candidate_gas_envelope(self):
         cfg = SimpleNamespace(records=16, record_gas=8_000_000, elect_gas=71_000_000,
                               epochs=2, system=230_000_000, max_gas=260_000_000, ordinary=30_000_000,
                               flags={}, genesis_hash="0x00", genesis_sha256="test")
@@ -192,53 +200,148 @@ class QualificationTests(unittest.TestCase):
             limits = gc.limits(cfg)
         self.assertEqual(limits["requiredSystemEnvelope"], 225_952_168)
         self.assertEqual(limits["systemEnvelopeReserve"], 4_047_832)
-        self.assertEqual(limits["referenceForwardingCalibration"]["electReserve"], 14_916_774)
-        self.assertEqual(limits["referenceForwardingCalibration"]["recordsBatchReserve"], 26_691_070)
+        self.assertNotIn("referenceForwardingCalibration", limits)
 
-    def test_timing_cases_require_full_capacity_and_both_workloads(self):
-        cfg = SimpleNamespace(records=16, epochs=2, ordinary=30_000_000, max_gas=260_000_000,
-                              flag=lambda name: {"--txpool.max-tx-gas": 30_000_000,
-                                                 "--builder.gaslimit": 260_000_000}[name])
-        ack = {"proof": False, "info": {"records": [None] * 32}}
-        service = {"proof": True, "info": {"records": [None] * 16}}
-        cases = {"timing-ack": ack, "timing-service": service}
+    def test_distinct_legal_timing_cases_and_package_capacity(self):
+        cfg = SimpleNamespace(records=16, epochs=2, ordinary=60_000_000, max_gas=290_000_000,
+                              system=230_000_000)
+        cfg.flag = lambda name: {"--txpool.max-tx-gas": cfg.ordinary, "--builder.gaslimit": cfg.max_gas}[name]
+        entries = [{"epoch": 2, "members": 16}, {"epoch": 3, "members": 16}]
+        cases = {label: {"number": i + 2, "proof": label == "timing-service",
+                        "info": {"transitions": 1 if label == "timing-gap" else 0,
+                                 "b1Entries": entries if label == "timing-gap" else [],
+                                 "records": [None] * 32 if label == "timing-backlog" else []},
+                        "payload": {"transactions": [] if label == "timing-gap" else ["0x01"]}}
+                 for i, label in enumerate(sorted(gc.TIMING_CASES))}
         gc.check_timing_cases(cfg, cases)
-        for inadequate in ({"timing-ack": ack}, {"timing-ack": service, "timing-service": service},
-                           {"timing-ack": {**ack, "info": {"records": [None] * 31}}, "timing-service": service}):
+        for mutate in (lambda c: c.pop("timing-boundary"),
+                       lambda c: c["timing-boundary"]["info"].update(b1Entries=entries),
+                       lambda c: c["timing-backlog"]["info"].update(records=[None] * 31),
+                       lambda c: c["timing-gap"]["payload"].update(transactions=["0x01"]),
+                       lambda c: c["timing-service"].update(proof=False),
+                       lambda c: c["timing-gap"].update(number=c["timing-boundary"]["number"])):
+            invalid = copy.deepcopy(cases)
+            mutate(invalid)
             with self.assertRaises(AssertionError):
-                gc.check_timing_cases(cfg, inadequate)
-        cfg.records = 8
+                gc.check_timing_cases(cfg, invalid)
+        cfg.ordinary, cfg.max_gas = 30_000_000, 260_000_000
         with self.assertRaises(AssertionError):
             gc.check_timing_cases(cfg, cases)
+        gc.check_timing_cases(cfg, cases, "30m")
+        cfg.records = 8
+        with self.assertRaises(AssertionError):
+            gc.check_timing_cases(cfg, cases, "30m")
 
     def test_assessment_checks_actual_new_mixed_reservation(self):
-        # ABI layout from Quality.sol and QualityTypes.sol.
         assessment = [0] * 20
         assessment[0:2] = [9, 123]
+        assessment[3:5] = [100, 200]
         assessment[9:12] = [1, 2, 0]
-        assessment[12:16] = [0xfff0, 15, 0, 0]
+        assessment[12:16] = [0x7ff0, 0x800f, 0, 0]
         assessment[19] = 20 * 32
         assessment += [16, 3, 0, 0, 0] + [0] * 12
         evidence = [1, 2, 3, 4, 1, 5, 6, 8, 77, 16, 128, 99, 13 * 32, 0]
         seats = [16] + [word for i in range(1, 17) for word in [i] + [0] * 10]
-        offers = [20] + [word for i in range(1, 21)
-                         for word in [i] + [0] * 7 + [1] + [0] * 7]
-        queue = [4 * 32, (4 + len(offers)) * 32, 0, 0] + offers + [4] + [0] * 20
+        entries = [[i, 1, 100 if i <= 16 else 1_000_000 + i, 0, 0, 0, 0, 0,
+                    1, int(i <= 16), 0, 0, 0, 100, 200, 0] for i in range(1, 21)]
+        offers = [20] + [word for entry in entries for word in entry]
+        removals = [4] + [word for i in range(5, 9) for word in [i, i, 100, 200, i * 7]]
+        queue = [4 * 32, (4 + len(offers)) * 32, 0, 0] + offers + removals
         offsets = [5, 5 + len(assessment), 5 + len(assessment) + len(evidence),
                    5 + len(assessment) + len(evidence) + len(seats)]
         raw = [1] + [offset * 32 for offset in offsets] + assessment + evidence + seats + queue
         item = {"hash": "0x01", "info": {"origin": "0x01", "trHash": "0x02", "statHash": "0x03",
-                "authorizedRound": 4, "rootEpoch": 5, "shardEpoch": 6}}
-        with patch.object(gc, "view", return_value=raw):
-            self.assertEqual(gc.check_assessment(None, item, 8)["eligibleChallengers"], 4)
+                "authorizedRound": 4, "rootEpoch": 5, "shardEpoch": 6, "progress": 100, "ucTime": 200}}
+        policy = [0] * 21
+        policy[18:21] = [10, 100, 10_000]
+        load = {"module": "0x1234", "scheduledChangeIds": list(range(5, 9)),
+                "scheduledChanges": [{"kind": 10, "payloadHash": i * 7} for i in range(5, 9)]}
+        selected = [32, 16] + [word for i in range(2, 18) for word in [i, 1, 2, 2, 3]]
+        responses = {"lastAssessment()": raw, "qualityPolicy()": policy, "ELECTION()": [1],
+                     "frozenMembers(bytes32)": selected}
+        def view(_node, signature, *_args, **_kwargs):
+            return responses[signature]
+        with patch.object(gc, "view", side_effect=view), patch.object(gc, "quality_state", return_value={"openOutput": 123}):
+            self.assertEqual(gc.check_assessment(None, item, 8, load)["selectedChallengers"], [17])
             with self.assertRaises(AssertionError):
-                gc.check_assessment(None, item, 9)
-        for index, value in ((0, 0), (5 + 9, 0), (5 + 10, 3), (offsets[1] + 2, 99),
-                             (5 + 21, 0), (5 + 13, 1)):
-            invalid = list(raw)
-            invalid[index] = value
-            with patch.object(gc, "view", return_value=invalid), self.assertRaises(AssertionError):
-                gc.check_assessment(None, item, 8)
+                gc.check_assessment(None, item, 9, load)
+            for index, value in ((0, 0), (5 + 9, 0), (5 + 10, 3), (offsets[1] + 2, 99),
+                                 (5 + 21, 0), (5 + 13, 1),
+                                 # Each disqualifier on the first challenger.
+                                 *((offsets[3] + 5 + 16 * 16 + field, value)
+                                   for field, value in ((8, 0), (9, 1), (15, 1), (2, 99), (13, 101), (14, 201)))):
+                invalid = list(raw)
+                invalid[index] = value
+                responses["lastAssessment()"] = invalid
+                with self.assertRaises(AssertionError):
+                    gc.check_assessment(None, item, 8, load)
+            responses["lastAssessment()"] = raw
+            responses["frozenMembers(bytes32)"] = [32, 16] + [word for i in range(1, 17) for word in [i, 1, 2, 2, 3]]
+            with self.assertRaises(AssertionError):
+                gc.check_assessment(None, item, 8, load)
+
+    def test_expected_head_refuses_agreement_on_wrong_finality(self):
+        item = block()
+        item["payload"]["stateRoot"] = "0x22"
+        nodes = [Mock(), Mock()]
+        for node in nodes:
+            node.block.side_effect = lambda tag: {"hash": "0x00" if tag == "finalized" else "0x11", "stateRoot": "0x22"}
+        with self.assertRaises(AssertionError):
+            gc.expected_head(nodes, item)
+        for node in nodes:
+            node.block.side_effect = lambda tag: {"hash": "0x11", "stateRoot": "0x22"}
+        gc.expected_head(nodes, item)
+
+    def test_forwarding_search_rechecks_adjacent_values(self):
+        calls = []
+        def matches(cap):
+            calls.append(cap)
+            return cap >= 73
+        self.assertEqual(gc.minimum_matching_cap(100, matches), 73)
+        self.assertEqual(calls[-2:], [73, 72])
+        with self.assertRaises(AssertionError):
+            gc.minimum_matching_cap(100, lambda _: False)
+
+    def test_primary_boundary_requires_actual_healthy_installation_and_changes(self):
+        cfg = SimpleNamespace(ordinary=60_000_000, system=230_000_000, records=16,
+                              record_gas=8_000_000, elect_gas=71_000_000)
+        item = block(False)
+        item.update(check="timing-boundary", info={"records": [None] * 2, "b1Entries": [],
+                    "rootEpoch": 2, "shardEpoch": 1, "recordTargetCount": 2})
+        item["payload"].update(transactions=["0x01"], gasUsed=hex(70_000_000))
+        roster = [[i] for i in range(1, 17)]
+        state = {"healthy": True, "acknowledged": True, "caughtUp": True, "rootEpoch": 2,
+                 "shardEpoch": 1, "roster": roster, "pendingPair": 0}
+        load = {"recordCursorBefore": 0, "recordCountBefore": 0, "appliedPrefix": [None] * 2,
+                "custody": "0x01", "boundary": [7, 2, 2, 1, 10, 0, 2],
+                "expectedRoster": roster, "boundChanges": [11, 12]}
+        node = Mock()
+        node.rpc.return_value = [{"cumulativeGasUsed": hex(cfg.ordinary)}]
+        views = {"recordCursor()": [2], "recordCount()": [2], "recordTargetCount()": [2], "lastAcked()": [7]}
+        changes = {11: {"state": 4, "activeEpoch": 2}, 12: {"state": 5}}
+        with (patch.object(gc, "expected_head"), patch.object(gc, "quality_state", return_value=state),
+              patch.object(gc, "view", side_effect=lambda n, sig, *a, **k: views[sig]),
+              patch.object(gc, "output", return_value=(5, roster, [11, 12])) as output,
+              patch.object(gc, "change", side_effect=lambda n, h, i: changes[i])):
+            self.assertEqual(gc.check_timing_result(cfg, node, item, load)["appliedRecords"], 2)
+            for field, invalid in (("healthy", False), ("acknowledged", False), ("shardEpoch", 0), ("roster", [])):
+                old = state[field]
+                state[field] = invalid
+                with self.assertRaises(AssertionError):
+                    gc.check_timing_result(cfg, node, item, load)
+                state[field] = old
+            output.return_value = (2, roster, [11, 12])
+            with self.assertRaises(AssertionError):
+                gc.check_timing_result(cfg, node, item, load)
+            output.return_value = (5, roster, [11, 12])
+            changes[11]["state"] = 3
+            with self.assertRaises(AssertionError):
+                gc.check_timing_result(cfg, node, item, load)
+
+    def test_applied_record_can_come_from_previously_imported_prefix(self):
+        raw = [32, 7, 12, 11, 6, 100, 200, 7 * 32, 64, 42, 43]
+        with patch.object(gc, "view", return_value=raw):
+            self.assertEqual(gc.record_at(None, "0x01", 7), {"index": 7, "kind": 6, "data": encoded([42, 43])})
 
     def test_cgroup_limits_include_ancestors(self):
         with tempfile.TemporaryDirectory() as tmp:
