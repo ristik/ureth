@@ -77,7 +77,20 @@ class Config:
         self.admissions = work / "admissions"
         self.admissions.mkdir()
         self.path = source.parent / fixture["genesis"]
-        self.unicity = fixture["unicity"]
+        # The composed package uses --name=value and includes node-only flags.
+        # checkpoint-import takes the identical chain pins, but has no payload service.
+        self.unicity, self.node_extra, self.flags = [], [], {}
+        args = iter(fixture["unicity"])
+        for arg in args:
+            name, sep, value = arg.partition("=")
+            if not sep:
+                value = next(args)
+            self.flags[name] = value
+            if name.startswith("--unicity."):
+                self.unicity.append(f"{name}={value}")
+            else:
+                assert name.startswith(("--builder.", "--engine.")), name
+                self.node_extra.append(f"{name}={value}")
         self.genesis_hash = fixture["genesisHash"]
         self.start_timeout = 120
         self.max_gas = self.flag("--unicity.max-gas")
@@ -85,13 +98,13 @@ class Config:
         self.records = self.flag("--unicity.h-records")
         self.epochs = self.flag("--unicity.max-epochs-per-update")
         genesis = json.loads(self.path.read_text())
-        alloc = {key.lower(): value for key, value in genesis["alloc"].items()}
+        alloc = {"0x" + key.lower().removeprefix("0x"): value for key, value in genesis["alloc"].items()}
         assert alloc[SEAL]["code"] and alloc[REGISTRY]["code"]
         cp.log("genesis SHA-256", cp.digest(self.path), "execution genesis", self.genesis_hash,
                "max/system gas", self.max_gas, self.system)
 
     def flag(self, name):
-        return int(self.unicity[self.unicity.index(name) + 1])
+        return int(self.flags[name])
 
 
 def check_trace(cfg, fixture, case, timing):
@@ -205,7 +218,9 @@ def restart(node, cfg, block):
     assert found["companion"] == block["companion"], "sealed companion changed on reopening"
     # Admission of the canonical non-genesis head replays the governed head before
     # installing its parent accounting token. The next actual build/import consumes it.
+    began = time.perf_counter()
     node.admit(block)
+    return time.perf_counter() - began
 
 
 def check_state(node, block, labels):
@@ -278,7 +293,7 @@ def check_sparse(cfg, full, blocks, n):
         assert any(files.glob(prefix + "0_15*")), segment
         assert not any(files.glob(prefix + "16_31*")), segment
     args = [arg for segment in SEGMENTS for arg in (f"--static-files.blocks-per-file.{segment}", "16")]
-    sparse = cp.Node(cfg, "sparse", target, extra=args, binary=cp.FOLLOW)
+    sparse = cp.Node(cfg, "sparse", target, extra=[*cfg.node_extra, *args], binary=cp.FOLLOW)
     start(sparse, cfg)
     assert sparse.rpc("eth_getBlockReceipts", parent["hash"]) == parent_receipts
     assert sparse.rpc("eth_getBlockReceipts", head["hash"]) == head_receipts
@@ -338,7 +353,8 @@ def run(source, work, case, timing):
     fixture = json.loads(source.read_text())
     cfg = Config(work, fixture, source)
     labels = check_trace(cfg, fixture, case, timing)
-    builder, follower = cp.Node(cfg, "builder"), cp.Node(cfg, "follower")
+    builder = cp.Node(cfg, "builder", extra=cfg.node_extra)
+    follower = cp.Node(cfg, "follower", extra=cfg.node_extra)
     start(builder, cfg)
     start(follower, cfg)
     previous = None
@@ -351,8 +367,8 @@ def run(source, work, case, timing):
             # Both processes have cold execution caches; ordinary submission is
             # outside build time and finalization is outside import time.
             assert previous is not None
-            restart(builder, cfg, previous)
-            restart(follower, cfg, previous)
+            builder_admit = restart(builder, cfg, previous)
+            follower_admit = restart(follower, cfg, previous)
             measure_load(cfg, builder, block)
         if label:
             built_in = build(builder, block, negative=(label == "genesis"))
@@ -372,6 +388,8 @@ def run(source, work, case, timing):
                     assert 0 <= cfg.max_gas - cfg.system - ordinary < 21_000, ordinary
                 measurements.append({"case": label, "block": block["hash"], "buildSeconds": built_in,
                                      "importSeconds": imported_in, "ordinaryGas": ordinary,
+                                     "builderParentAdmissionSeconds": builder_admit,
+                                     "followerParentAdmissionSeconds": follower_admit,
                                      "systemGas": gross - ordinary, "importedRecords": len(block["info"]["records"]),
                                      "appliedRecords": cursor - block["recordCursorBefore"],
                                      "b1Entries": len(block["info"]["b1Entries"])})
