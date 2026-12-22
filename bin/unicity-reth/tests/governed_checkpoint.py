@@ -16,6 +16,8 @@ genesis, primary-gap, primary-ack, recovery-gap, recovery-ack, service.
 For --case timing --timing provide four distinct measurement blocks:
 timing-gap (folded recovery), timing-boundary (primary installation),
 timing-service (full mixed Service), timing-backlog (32 imports, 16 applied).
+The backlog block names its ordered 16 expectedAppliedKinds. Both record arms
+require a full batch with verified economic/registry effects.
 The 60M ordinary / 290M total package is the default; --timing-profile 30m
 explicitly selects the 30M / 260M alternative. --timing runs five fresh
 build/import pairs per arm in each of two
@@ -54,6 +56,10 @@ REGISTRY = cp.VR
 ACK = 2
 RECOVERY_ACK = 3
 BOUNDARY = 6
+SESSION_CLOSED = 1
+CLOSURE = 4
+OUTPUT_REJECTED = 7
+ROOT_SIDE_CHANGES = {6, 7, 8, 10}
 TIMING_CASES = {"timing-gap", "timing-boundary", "timing-service", "timing-backlog"}
 REPETITIONS = 5
 DEPLOYED_MEMORY = 1536 * 1024 * 1024
@@ -254,7 +260,7 @@ def build(node, block, negative=False):
     assert companion["witnesses"] == []
     # The Go leader supplies the authenticated witnesses and import binding.
     sealed = {**companion, **{key: block["companion"][key] for key in ("pairBinding", "witnesses")}}
-    assert sealed == block["companion"], "sealed companion diverged from Go capture"
+    assert sealed == block["companion"], "sealed companion diverged from captured ureth readback"
     return elapsed, {**block, "companion": sealed}
 
 
@@ -334,7 +340,9 @@ def check_timing_cases(cfg, labels, profile="package-60m"):
         assert not item["info"]["transitions"] and not item["info"]["b1Entries"]
         assert item["payload"]["transactions"], label
         assert item["proof"] == (label == "timing-service"), label
-    assert len(cases["timing-backlog"]["info"]["records"]) == 32
+    backlog = cases["timing-backlog"]
+    assert len(backlog["info"]["records"]) == 32
+    assert len(backlog["expectedAppliedKinds"]) == cfg.records
 
 
 def queue_load(queue, seat_ids, clock, policy):
@@ -462,6 +470,62 @@ def check_installed_entries(node, block):
         assert roster == entry["roster"] and meta[7] == sum(member[1] for member in roster)
 
 
+def record_effects(node, parent, applied, custody, pending_pair):
+    """Require observable effects for each record counted towards a full batch.
+
+    Closure is skipped by the registry. Count only known, unclosed 16-seat
+    custody assignments with a closure that can be checked after execution.
+    Other record kinds that lack verified effects cannot qualify this batch.
+    """
+    outputs, closures, sessions = {}, {}, {}
+    for record in applied:
+        kind = record["kind"]
+        rid = words(record["data"])[0]
+        if kind == CLOSURE:
+            assert rid not in closures
+            assignment = view(node, "assignments(bytes32)", parent, custody, (rid,))
+            assert len(assignment) == 16 and assignment[0] == 2 and assignment[9] == 0
+            assert view(node, "assignmentSeatCount(bytes32)", parent, custody, (rid,)) == [16]
+            closures[rid] = True
+            continue
+        assert kind in (SESSION_CLOSED, ACK, RECOVERY_ACK, BOUNDARY, OUTPUT_REJECTED), kind
+        if rid not in outputs:
+            outputs[rid] = output(node, parent, rid)[0]
+        state = outputs[rid]
+        if kind == OUTPUT_REJECTED:
+            assert state in (1, 2, 3)
+            outputs[rid] = 4
+        elif kind in (SESSION_CLOSED, ACK, RECOVERY_ACK):
+            assert rid not in sessions
+            session = view(node, "session(bytes32)", parent, custody, (rid,))
+            assert len(session) == 5 and session[0] == 1, session
+            assert view(node, "assignmentSeatCount(bytes32)", parent, custody, (session[1],)) == [16]
+            sessions[rid] = {SESSION_CLOSED: 3, ACK: 2, RECOVERY_ACK: 4}[kind]
+            if kind == SESSION_CLOSED:
+                assert state in (1, 2, 3, 4)
+                outputs[rid] = 7
+            else:
+                assert state in (2, 3) and pending_pair == 0
+                pending_pair = rid
+        else:
+            assert state in (2, 3) and pending_pair == rid
+            outputs[rid] = 6 if words(record["data"])[5] else 5
+            pending_pair = 0
+    return {"outputs": outputs, "closures": closures, "sessions": sessions, "pendingPair": pending_pair}
+
+
+def check_record_effects(node, h, load):
+    effects, custody = load["recordEffects"], load["custody"]
+    for rid, state in effects["outputs"].items():
+        assert output(node, h, rid)[0] == state
+    for rid, state in effects["sessions"].items():
+        assert view(node, "session(bytes32)", h, custody, (rid,))[0] == state
+    for rid in effects["closures"]:
+        assignment = view(node, "assignments(bytes32)", h, custody, (rid,))
+        assert assignment[9] == 1 and assignment[12] != 0
+    assert quality_state(node, h)["pendingPair"] == effects["pendingPair"]
+
+
 def measure_load(cfg, node, block):
     """Check the actual parent and the ordered applied prefix before timing."""
     label, info = block["check"], block["info"]
@@ -494,6 +558,12 @@ def measure_load(cfg, node, block):
     }
     assert load["runtimeCodeHashes"]["adapter"] == load["moduleCodeHash"]
     assert view(node, "recordCursor()", parent, load["custody"]) == [before]
+    if label in ("timing-boundary", "timing-backlog"):
+        assert len(applied) == cfg.records == 16, "record arm needs 16 costly applied records"
+        kinds = [r["kind"] for r in applied]
+        if label == "timing-backlog":
+            assert kinds == block["expectedAppliedKinds"], kinds
+        load["recordEffects"] = record_effects(node, parent, applied, load["custody"], state["pendingPair"])
     if label == "timing-gap":
         assert state["acknowledged"] and state["caughtUp"]
         assert (info["rootEpoch"], info["shardEpoch"]) == (state["rootEpoch"] + 2, state["shardEpoch"] + 2)
@@ -519,6 +589,7 @@ def measure_load(cfg, node, block):
         assert terminal == 2 and len(roster) == 16 and roster != state["roster"] and bound
         changes = [change(node, parent, i) for i in bound]
         assert all(c["state"] == 3 and c["boundTo"] == rid for c in changes)
+        assert sum(c["kind"] in ROOT_SIDE_CHANGES for c in changes) == 8
         assert fields[6] < 1 << len(bound)
         assert any(not fields[6] & (1 << i) for i in range(len(bound)))
         load.update(boundary=fields, expectedRoster=roster, boundChanges=bound, changes=changes)
@@ -581,12 +652,14 @@ def check_timing_result(cfg, node, block, load):
             assert state["roster"] == load["parentState"]["roster"]
         if label == "timing-backlog":
             assert len(info["records"]) == 32 and applied == 16 and not state["caughtUp"]
+    if label in ("timing-boundary", "timing-backlog"):
+        assert applied == cfg.records == 16
+        check_record_effects(node, h, load)
     assert 0 <= gross - ordinary <= cfg.system
     result = {"ordinaryGas": ordinary, "ordinaryTransactions": len(receipts), "systemGas": gross - ordinary,
               "systemGasReserve": cfg.system - (gross - ordinary),
-              "recordBatchGrossReserveLowerBound": cfg.records * cfg.record_gas + 150_000 - (gross - ordinary),
-              "electionGrossReserveLowerBound": cfg.elect_gas - (gross - ordinary),
-              "appliedRecords": applied, "importedRecords": len(info["records"]),
+              "appliedRecords": applied, "appliedKinds": [r["kind"] for r in load["appliedPrefix"]],
+              "importedRecords": len(info["records"]),
               "remainingImportedRecords": count - cursor, "remainingSourceRecords": target - count,
               "b1Entries": len(info["b1Entries"]), "state": state}
     if label == "timing-service":
@@ -729,8 +802,6 @@ def minimum_matching_cap(maximum, matches):
             high = middle
         else:
             low = middle
-    assert matches(high)
-    assert not matches(low)
     return high
 
 
@@ -785,6 +856,8 @@ def calibrate_case(cfg, builder, follower, previous, block, report, save):
 
     minimum = minimum_matching_cap(maximum, matches)
     result["minimumMatchingCap"] = minimum
+    result["appliedRecords"] = len(load["appliedPrefix"])
+    result["appliedKinds"] = [r["kind"] for r in load["appliedPrefix"]]
     result["capReserve"] = reserved - minimum
     result["reserveAfter25Percent"] = reserved - (5 * minimum + 3) // 4
     save()
@@ -808,8 +881,6 @@ def summarize(measurements, cases):
                 row[stage] = {"median": statistics.median(values), "maximum": max(values)}
             row["blockTimeReserveSeconds"] = 10 - max(row["buildSeconds"]["maximum"], row["importSeconds"]["maximum"])
             row["minimumSystemGasReserve"] = min(m["systemGasReserve"] for m in samples)
-            row["recordBatchGrossReserveLowerBound"] = min(m["recordBatchGrossReserveLowerBound"] for m in samples)
-            row["electionGrossReserveLowerBound"] = min(m["electionGrossReserveLowerBound"] for m in samples)
             summary.append(row)
     return summary
 
@@ -981,7 +1052,9 @@ def run(source, work, case, timing, timing_profile="package-60m", forwarding=Fal
         if forwarding:
             assert len(report["measurements"]) == 3 and all(m["minimumMatchingCap"] is not None for m in report["measurements"])
             report["forwardingMeasured"] = True
-            report["forwardingCapsSufficient"] = all(m["capReserve"] >= 0 for m in report["measurements"])
+            report["forwardingCapsSufficient"] = all(
+                m["capReserve"] >= 0 and (m["component"] == "election" or m["appliedRecords"] == cfg.records == 16)
+                for m in report["measurements"])
             assert report["forwardingCapsSufficient"], "a configured forwarding reserve is insufficient"
         cp.log("GOVERNED", case.upper(), "PASSED", len(blocks), "blocks")
     finally:

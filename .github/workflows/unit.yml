@@ -202,6 +202,10 @@ jobs:
             --features unicity-reth/checkpoint-test-hooks --bin unicity-reth --example checkpoint_chain
       - name: Reopen sparse static files at height ten billion
         run: cargo test --locked -p unicity-reth --features checkpoint-test-hooks --bin unicity-reth sparse_headers_reopen_at_ten_billion
+      - name: Governed replay harness checks
+        run: python3 -m unittest discover -s bin/unicity-reth/tests -p test_governed_checkpoint.py
+      - name: Origin-scoped forwarding cap
+        run: cargo test --locked -p reth-unicity-execution --features forwarding-test-hooks cap_is_scoped_to_the_origin_and_component
       - name: Import, restart and compare with full execution replay
         timeout-minutes: 10
         run: |

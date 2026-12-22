@@ -212,12 +212,14 @@ class QualificationTests(unittest.TestCase):
                         "info": {"transitions": 1 if label == "timing-gap" else 0,
                                  "b1Entries": entries if label == "timing-gap" else [],
                                  "records": [None] * 32 if label == "timing-backlog" else []},
-                        "payload": {"transactions": [] if label == "timing-gap" else ["0x01"]}}
+                        "payload": {"transactions": [] if label == "timing-gap" else ["0x01"]},
+                        "expectedAppliedKinds": [1] * 16}
                  for i, label in enumerate(sorted(gc.TIMING_CASES))}
         gc.check_timing_cases(cfg, cases)
         for mutate in (lambda c: c.pop("timing-boundary"),
                        lambda c: c["timing-boundary"]["info"].update(b1Entries=entries),
                        lambda c: c["timing-backlog"]["info"].update(records=[None] * 31),
+                       lambda c: c["timing-backlog"].update(expectedAppliedKinds=[1]),
                        lambda c: c["timing-gap"]["payload"].update(transactions=["0x01"]),
                        lambda c: c["timing-service"].update(proof=False),
                        lambda c: c["timing-gap"].update(number=c["timing-boundary"]["number"])):
@@ -293,13 +295,15 @@ class QualificationTests(unittest.TestCase):
             node.block.side_effect = lambda tag: {"hash": "0x11", "stateRoot": "0x22"}
         gc.expected_head(nodes, item)
 
-    def test_forwarding_search_rechecks_adjacent_values(self):
+    def test_forwarding_search_checks_adjacent_values_without_repeats(self):
         calls = []
         def matches(cap):
             calls.append(cap)
             return cap >= 73
         self.assertEqual(gc.minimum_matching_cap(100, matches), 73)
-        self.assertEqual(calls[-2:], [73, 72])
+        self.assertIn(73, calls)
+        self.assertIn(72, calls)
+        self.assertEqual(len(calls), len(set(calls)))
         with self.assertRaises(AssertionError):
             gc.minimum_matching_cap(100, lambda _: False)
         with self.assertRaises(AssertionError):
@@ -330,24 +334,32 @@ class QualificationTests(unittest.TestCase):
         cfg = SimpleNamespace(ordinary=60_000_000, system=230_000_000, records=16,
                               record_gas=8_000_000, elect_gas=71_000_000)
         item = block(False)
-        item.update(check="timing-boundary", info={"records": [None] * 2, "b1Entries": [],
-                    "rootEpoch": 2, "shardEpoch": 1, "recordTargetCount": 2})
+        item.update(check="timing-boundary", info={"records": [None] * 16, "b1Entries": [],
+                    "rootEpoch": 2, "shardEpoch": 1, "recordTargetCount": 16})
         item["payload"].update(transactions=["0x01"], gasUsed=hex(70_000_000))
         roster = [[i] for i in range(1, 17)]
         state = {"healthy": True, "acknowledged": True, "caughtUp": True, "rootEpoch": 2,
                  "shardEpoch": 1, "roster": roster, "pendingPair": 0}
-        load = {"recordCursorBefore": 0, "recordCountBefore": 0, "appliedPrefix": [None] * 2,
+        load = {"recordCursorBefore": 0, "recordCountBefore": 0, "appliedPrefix": [{"kind": 1}] * 14 + [{"kind": 2}, {"kind": 6}],
                 "custody": "0x01", "boundary": [7, 2, 2, 1, 10, 0, 2],
                 "expectedRoster": roster, "boundChanges": [11, 12]}
         node = Mock()
         node.rpc.return_value = [{"cumulativeGasUsed": hex(cfg.ordinary)}]
-        views = {"recordCursor()": [2], "recordCount()": [2], "recordTargetCount()": [2], "lastAcked()": [7]}
+        views = {"recordCursor()": [16], "recordCount()": [16], "recordTargetCount()": [16], "lastAcked()": [7]}
         changes = {11: {"state": 4, "activeEpoch": 2}, 12: {"state": 5}}
         with (patch.object(gc, "expected_head"), patch.object(gc, "quality_state", return_value=state),
+              patch.object(gc, "check_record_effects"),
               patch.object(gc, "view", side_effect=lambda n, sig, *a, **k: views[sig]),
               patch.object(gc, "output", return_value=(5, roster, [11, 12])) as output,
               patch.object(gc, "change", side_effect=lambda n, h, i: changes[i])):
-            self.assertEqual(gc.check_timing_result(cfg, node, item, load)["appliedRecords"], 2)
+            self.assertEqual(gc.check_timing_result(cfg, node, item, load)["appliedRecords"], 16)
+            original = load["appliedPrefix"]
+            load["appliedPrefix"] = original[-2:]
+            views["recordCursor()"] = [2]
+            with self.assertRaises(AssertionError):
+                gc.check_timing_result(cfg, node, item, load)
+            load["appliedPrefix"] = original
+            views["recordCursor()"] = [16]
             for field, invalid in (("healthy", False), ("acknowledged", False), ("shardEpoch", 0), ("roster", [])):
                 old = state[field]
                 state[field] = invalid
@@ -361,6 +373,23 @@ class QualificationTests(unittest.TestCase):
             changes[11]["state"] = 3
             with self.assertRaises(AssertionError):
                 gc.check_timing_result(cfg, node, item, load)
+
+    def test_record_batch_refuses_skipped_or_duplicate_records(self):
+        records = [{"kind": gc.CLOSURE, "data": encoded([i])} for i in range(1, 17)]
+        assignment = [0] * 16
+        assignment[0] = 2
+        with patch.object(gc, "view", side_effect=lambda n, sig, *a: (
+                assignment if sig == "assignments(bytes32)" else [16])):
+            effects = gc.record_effects(None, "0x01", records, "0x02", 0)
+            self.assertEqual(len(effects["closures"]), 16)
+            assignment[0] = 0  # custody never reserved this assignment
+            with self.assertRaises(AssertionError):
+                gc.record_effects(None, "0x01", records, "0x02", 0)
+            assignment[0] = 2
+            with self.assertRaises(AssertionError):
+                gc.record_effects(None, "0x01", records[:-1] + records[:1], "0x02", 0)
+            with self.assertRaises(AssertionError):
+                gc.check_record_effects(None, "0x03", {"recordEffects": effects, "custody": "0x02"})
 
     def test_applied_record_can_come_from_previously_imported_prefix(self):
         raw = [32, 7, 12, 11, 6, 100, 200, 7 * 32, 64, 42, 43]
@@ -429,8 +458,7 @@ class QualificationTests(unittest.TestCase):
         stages = ("builderStartupSeconds", "followerStartupSeconds", "builderParentAdmissionSeconds",
                   "followerParentAdmissionSeconds", "buildSeconds", "importSeconds", "finalizeSeconds")
         samples = [{"case": "timing-ack", "mode": mode, "iteration": i,
-                    "systemGasReserve": 100 - i, "recordBatchGrossReserveLowerBound": 80 - i,
-                    "electionGrossReserveLowerBound": 50 - i, **dict.fromkeys(stages, i)}
+                    "systemGasReserve": 100 - i, **dict.fromkeys(stages, i)}
                    for mode in ("deployed", "host") for i in range(1, 6)]
         summary = gc.summarize(samples, {"timing-ack"})
         self.assertEqual(len(summary), 2)
