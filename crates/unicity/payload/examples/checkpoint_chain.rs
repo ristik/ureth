@@ -57,6 +57,8 @@ enum Request {
         max_gas: u64,
         state: State,
     },
+    /// Inspect the exact committed inputs of a governed integration-test block.
+    Inspect { input: SealBuildInput },
     /// The binding a pair presents for an existing block: the retained one, naming the block.
     #[serde(rename_all = "camelCase")]
     Bind { companion: SealCompanion, block_hash: B256 },
@@ -225,6 +227,36 @@ fn answer(request: Request) -> serde_json::Value {
             };
             serde_json::json!({"attributes": attributes, "input": input,
                 "state": state_json(tail, assigned)})
+        }
+        Request::Inspect { input } => {
+            use reth_unicity_b1::cbor::one;
+            use reth_unicity_execution::{quality::Pair, records::admit_import};
+
+            let root = input.decode_root_input().unwrap();
+            let records =
+                admit_import(&input.records, root.root_records_hash, u64::MAX).unwrap().import;
+            let update = one(&input.b1_update, &mut 0).unwrap().array::<13>().unwrap();
+            let entries = update[12]
+                .children()
+                .map(|entry| {
+                    let fields = entry.array::<9>().unwrap();
+                    serde_json::json!({"epoch": fields[0].arg, "members": fields[8].arg})
+                })
+                .collect::<Vec<_>>();
+            let pair = Pair::decode(input.quality_pair.as_ref().unwrap()).unwrap();
+            assert_eq!(pair.stat_hash(), root.technical.stat_hash);
+            serde_json::json!({
+                "rootEpoch": root.origin.root_epoch,
+                "rootRound": root.origin.root_round,
+                "shardEpoch": root.technical.epoch,
+                "certifiedEpoch": root.certified_epoch,
+                "transitions": root.transitions.len(),
+                "b1Entries": entries,
+                "records": records.entries.iter().map(|record| serde_json::json!({
+                    "kind": record.kind, "index": record.index,
+                    "data": Bytes::copy_from_slice(&record.data),
+                })).collect::<Vec<_>>(),
+            })
         }
         Request::Bind { mut companion, block_hash } => {
             let mut binding = PairBinding::from_canonical_cbor(&companion.pair_binding).unwrap();

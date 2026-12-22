@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""Rebuild and replay paired governed blocks from a composed generation on private nodes.
+
+Usage: governed_checkpoint.py FIXTURE.json EMPTY_WORKDIR
+UNICITY_RETH must include checkpoint-test-hooks; CHECKPOINT_CHAIN is the test example.
+
+The fixture contains genesis (path relative to the fixture), genesisHash, unicity
+(the node's --unicity.* arguments), blocks (consecutive from block 1), and sparseBase.
+Each block contains the exact attributes and input from forkchoiceUpdatedWithSealV1,
+the executionPayload returned by getPayloadWithSealV1, and the admitted companion
+from newPayloadWithSealV1 (including the paired UC, TR and import binding).
+Use a private generation's original inputs and signed witnesses; no test substitute
+for the actual genesis, custody state, governance records or B1 transitions.
+Each block also has proof (expected boolean); selected blocks have a check label:
+genesis, primary-gap, primary-ack, recovery-gap, recovery-ack, service. Optional
+measurement labels are timing-ack and timing-ordinary (see measure_load).
+The trace may be split into separate complete chains using the same fixture format
+if the two handoff paths are mutually exclusive. In that case run each with its
+own --case primary/recovery; the combined run requires both.
+"""
+
+import argparse
+import copy
+import json
+from pathlib import Path
+import time
+
+import checkpoint as cp
+
+SEAL = "0xff00000000000000000000000000000000000002"
+REGISTRY = cp.VR
+ACK = 2
+RECOVERY_ACK = 3
+BOUNDARY = 6
+SEGMENTS = ("headers", "transactions", "receipts", "transaction-senders",
+            "account-change-sets", "storage-change-sets")
+
+
+def words(raw):
+    data = bytes.fromhex(raw.removeprefix("0x"))
+    assert len(data) % 32 == 0
+    return [int.from_bytes(data[i:i + 32], "big") for i in range(0, len(data), 32)]
+
+
+def quality_view(node, signature, block_hash):
+    selector = node.rpc("web3_sha3", "0x" + signature.encode().hex())[:10]
+    return words(node.rpc("eth_call", {"to": REGISTRY, "data": selector},
+                          {"blockHash": block_hash, "requireCanonical": True}))
+
+
+def quality_state(node, block_hash):
+    status = quality_view(node, "qualityStatus()", block_hash)
+    assignment = quality_view(node, "qualityAssignment()", block_hash)
+    assert len(status) == 21 and status[19] != 0, status
+    assert assignment[4] == 5 * 32 and 4 <= assignment[5] <= 16, assignment[:6]
+    assert len(assignment) == 6 + assignment[5] * 11 and assignment[3] == status[4]
+    assert status[3] in (0, 1)
+    return {"acknowledged": bool(status[3]), "rootEpoch": assignment[1],
+            "shardEpoch": assignment[2], "digest": status[4], "seats": assignment[5]}
+
+
+def check_proof(companion, block):
+    if block["proof"]:
+        assert companion["qualityProof"] == block["input"]["qualityPair"]
+    else:
+        assert "qualityProof" not in companion, companion.keys()
+    for key in ("rootInput", "b1Update", "records"):
+        assert companion[key] == block["input"][key], key
+
+
+class Config:
+    def __init__(self, work, fixture, source):
+        self.work = work
+        self.admissions = work / "admissions"
+        self.admissions.mkdir()
+        self.path = source.parent / fixture["genesis"]
+        self.unicity = fixture["unicity"]
+        self.genesis_hash = fixture["genesisHash"]
+        self.start_timeout = 120
+        self.max_gas = self.flag("--unicity.max-gas")
+        self.system = self.flag("--unicity.system-gas")
+        self.records = self.flag("--unicity.h-records")
+        self.epochs = self.flag("--unicity.max-epochs-per-update")
+        genesis = json.loads(self.path.read_text())
+        alloc = {key.lower(): value for key, value in genesis["alloc"].items()}
+        assert alloc[SEAL]["code"] and alloc[REGISTRY]["code"]
+        cp.log("genesis SHA-256", cp.digest(self.path), "execution genesis", self.genesis_hash,
+               "max/system gas", self.max_gas, self.system)
+
+    def flag(self, name):
+        return int(self.unicity[self.unicity.index(name) + 1])
+
+
+def check_trace(cfg, fixture, case, timing):
+    labels = {}
+    parent = cfg.genesis_hash
+    for number, block in enumerate(fixture["blocks"], 1):
+        payload = block["executionPayload"]
+        block["number"] = number
+        block["hash"] = payload["blockHash"]
+        block["payload"] = payload
+        block["beaconRoot"] = block["attributes"]["parentBeaconBlockRoot"]
+        assert int(payload["blockNumber"], 16) == number and payload["parentHash"] == parent
+        assert isinstance(block["proof"], bool)
+        assert len(block["companion"]["witnesses"]) == 2
+        assert all(w != "0x" for w in block["companion"]["witnesses"])
+        check_proof(block["companion"], block)
+        (cfg.admissions / block["hash"]).write_text(json.dumps({
+            key: block["companion"][key] for key in ("pairBinding", "witnesses")
+        }))
+        if label := block.get("check"):
+            assert label not in labels, label
+            labels[label] = block
+            block["info"] = cp.H("inspect", input=block["input"])
+        parent = block["hash"]
+
+    required = {"genesis", "service"}
+    for handoff in ("primary", "recovery") if case == "both" else (case,):
+        required.update({f"{handoff}-gap", f"{handoff}-ack"})
+    if timing:
+        required.update({"timing-ack", "timing-ordinary"})
+    assert required <= labels.keys(), required - labels.keys()
+    genesis = labels["genesis"]
+    assert genesis["number"] == 1 and genesis["info"]["rootEpoch"] == 1
+    assert genesis["info"]["shardEpoch"] == 0 and not genesis["proof"]
+    assert labels["service"]["proof"]
+    for handoff, kind, span in (("primary", ACK, 1), ("recovery", RECOVERY_ACK, 2)):
+        if f"{handoff}-gap" not in labels:
+            continue
+        gap, ack = labels[f"{handoff}-gap"], labels[f"{handoff}-ack"]
+        assert gap["number"] < ack["number"] and not gap["proof"]
+        assert gap["info"]["rootEpoch"] == ack["info"]["rootEpoch"]
+        assert gap["info"]["shardEpoch"] == ack["info"]["shardEpoch"]
+        records = ack["info"]["records"]
+        boundary = next(record for record in records if record["kind"] == BOUNDARY)
+        matching = next(record for record in records if record["kind"] == kind)
+        fields = words(boundary["data"])
+        assert len(fields) == 7 and matching["index"] < boundary["index"]
+        assert words(matching["data"])[0] == fields[0]
+        assert fields[2:4] == [ack["info"]["rootEpoch"], ack["info"]["shardEpoch"]]
+        assert fields[5] == int(span == 2), fields
+    n = fixture["sparseBase"]
+    assert 273 <= n < len(fixture["blocks"]), n
+    assert fixture["blocks"][n - 2]["payload"]["transactions"], "sparse parent must have real receipts"
+    return labels
+
+
+def start(node, cfg):
+    node.start()
+    assert node.block(0)["hash"] == cfg.genesis_hash
+
+
+def build(node, block, negative=False):
+    parent = block["payload"]["parentHash"]
+    choice = dict.fromkeys(("headBlockHash", "safeBlockHash", "finalizedBlockHash"), parent)
+    if negative:
+        missing = dict(block["input"])
+        del missing["qualityPair"]
+        result = node.engine("engine_forkchoiceUpdatedWithSealV1", choice, block["attributes"], missing)
+        assert result["payloadStatus"]["status"] == "INVALID" and result["payloadId"] is None, result
+    # Queue the exact ordinary transactions before measuring. The captured order must be
+    # reproduced by the actual payload builder (e.g. use one sender for the full-load fixture).
+    for raw in block["payload"]["transactions"]:
+        node.rpc("eth_sendRawTransaction", raw)
+    began = time.perf_counter()
+    result = node.engine("engine_forkchoiceUpdatedWithSealV1", choice, block["attributes"], block["input"])
+    assert result["payloadStatus"]["status"] == "VALID" and result["payloadId"], result
+    built = node.engine("engine_getPayloadWithSealV1", result["payloadId"])
+    elapsed = time.perf_counter() - began
+    check_proof(built["sealCompanion"], block)
+    assert built["executionPayload"] == block["payload"], f"build diverged at {block['number']}"
+    return elapsed
+
+
+def import_block(node, block, negative=False):
+    args = (block["payload"], [], block["beaconRoot"])
+    if negative:
+        wrong = copy.deepcopy(block["companion"])
+        if block["proof"]:
+            del wrong["qualityProof"]
+        else:
+            wrong["qualityProof"] = block["input"]["qualityPair"]
+        result = node.engine("engine_newPayloadWithSealV1", *args, wrong)
+        assert result["status"] == "INVALID", result
+        assert node.rpc("unicity_getSealCompanionV1", block["hash"])["status"] == "unknown"
+    began = time.perf_counter()
+    result = node.engine("engine_newPayloadWithSealV1", *args, block["companion"])
+    elapsed = time.perf_counter() - began
+    assert result["status"] == "VALID", result
+    node.finalize(block["hash"])
+    return elapsed
+
+
+def restart(node, cfg, block):
+    node.stop()
+    start(node, cfg)
+    found = node.rpc("unicity_getSealCompanionV1", block["hash"])
+    assert found["status"] == "found", found
+    assert found["companion"] == block["companion"], "sealed companion changed on reopening"
+    # Admission of the canonical non-genesis head replays the governed head before
+    # installing its parent accounting token. The next actual build/import consumes it.
+    node.admit(block)
+
+
+def check_state(node, block, labels):
+    label = block["check"]
+    state = quality_state(node, block["hash"])
+    state["installedRootEpoch"] = block["info"]["rootEpoch"]
+    state["installedShardEpoch"] = block["info"]["shardEpoch"]
+    cp.log(label, state)
+    if label.endswith("-gap"):
+        assert not state["acknowledged"], state
+        span = 2 if label.startswith("recovery") else 1
+        assert state["rootEpoch"] + span == state["installedRootEpoch"], state
+    elif label.endswith("-ack") or label in ("genesis", "service"):
+        assert state["acknowledged"] and state["rootEpoch"] == state["installedRootEpoch"], state
+        assert state["shardEpoch"] == state["installedShardEpoch"], state
+        if label == "recovery-ack":
+            assert state["digest"] == labels["recovery-gap"]["state"]["digest"], state
+        if label == "primary-ack":
+            assert state["digest"] != labels["primary-gap"]["state"]["digest"], state
+    block["state"] = state
+
+
+def measure_load(cfg, node, block):
+    """Assert the stress shapes from actual committed bytes and chain state.
+
+    A transition acknowledgement forbids ordinary transactions. Measure the
+    largest legal acknowledgement and the full ordinary case separately, and
+    include all possible simultaneous record work in the latter fixture.
+    """
+    label = block["check"]
+    info = block["info"]
+    parent = block["payload"]["parentHash"]
+    seats = quality_state(node, parent)["seats"]
+    queue = quality_view(node, "qualityQueue()", parent)
+    assert queue[0] == 32
+    offers = queue[1 + queue[1] // 32]
+    assert seats == 16 and offers == 20, (seats, offers)
+    assert len(info["records"]) == cfg.records
+    assert any(r["kind"] == BOUNDARY for r in info["records"])
+    if label == "timing-ack":
+        assert len(info["b1Entries"]) == cfg.epochs == 2
+        assert all(entry["members"] == 16 for entry in info["b1Entries"])
+    else:
+        assert not info["transitions"] and block["payload"]["transactions"]
+    cp.log(label, "cold parent fixture", info, "seats", seats, "offers", offers)
+
+
+def check_sparse(cfg, full, blocks, n):
+    head, parent, child = blocks[n - 1], blocks[n - 2], blocks[n]
+    parent_receipts = full.rpc("eth_getBlockReceipts", parent["hash"])
+    head_receipts = full.rpc("eth_getBlockReceipts", head["hash"])
+    assert parent_receipts and int(parent_receipts[-1]["cumulativeGasUsed"], 16) > 0
+    full.stop()
+    source, target = cfg.work / "sparse-export", cfg.work / "sparse-import"
+    assert cp.export(cfg, full.datadir, n, source)["hash"] == head["hash"]
+    replay = json.loads((source / "base.json").read_text())["companion"]
+    check_proof(replay, head)
+    cp.tool(cp.import_args(cfg, source, target, head["hash"], "--test-static-blocks-per-file", "16"))
+    for segment in SEGMENTS:
+        prefix = f"static_file_{segment}_"
+        files = target / "static_files"
+        assert any(files.glob(prefix + "0_15*")), segment
+        assert not any(files.glob(prefix + "16_31*")), segment
+    args = [arg for segment in SEGMENTS for arg in (f"--static-files.blocks-per-file.{segment}", "16")]
+    sparse = cp.Node(cfg, "sparse", target, extra=args, binary=cp.FOLLOW)
+    start(sparse, cfg)
+    assert sparse.rpc("eth_getBlockReceipts", parent["hash"]) == parent_receipts
+    assert sparse.rpc("eth_getBlockReceipts", head["hash"]) == head_receipts
+    stored = sparse.rpc("unicity_getSealCompanionV1", head["hash"])
+    assert stored["status"] == "found"
+    check_proof(stored["companion"], head)
+    for key in ("witnesses", "pairBinding"):
+        assert stored["companion"][key] == head["companion"][key]
+    sparse.admit(head)
+    build(sparse, child)
+    import_block(sparse, child)
+    assert sparse.block("finalized")["hash"] == child["hash"]
+    assert sparse.block(child["number"])["stateRoot"] == child["payload"]["stateRoot"]
+    sparse.stop()
+    cp.log("governed sparse checkpoint parent receipts, cold rebuild and import PASS", n)
+
+
+def run(source, work, case, timing):
+    work.mkdir(parents=True, exist_ok=True)
+    assert not list(work.iterdir()), "work directory must be empty"
+    cp.H = cp.Helper()
+    fixture = json.loads(source.read_text())
+    cfg = Config(work, fixture, source)
+    labels = check_trace(cfg, fixture, case, timing)
+    builder, follower = cp.Node(cfg, "builder"), cp.Node(cfg, "follower")
+    start(builder, cfg)
+    start(follower, cfg)
+    previous = None
+    measurements = []
+    blocks = fixture["blocks"]
+    for block in blocks:
+        label = block.get("check", "")
+        measure = timing and label.startswith("timing-")
+        if measure:
+            # Both processes have cold execution caches; ordinary submission is
+            # outside build time and finalization is outside import time.
+            assert previous is not None
+            restart(builder, cfg, previous)
+            restart(follower, cfg, previous)
+            measure_load(cfg, builder, block)
+        if label:
+            built_in = build(builder, block, negative=(label == "genesis"))
+        import_block(builder, block)
+        imported_in = import_block(follower, block, negative=bool(label) and not measure)
+        if label:
+            cp.same_head([builder, follower], block["number"])
+            check_state(follower, block, labels)
+            if measure:
+                receipts = follower.rpc("eth_getBlockReceipts", block["hash"])
+                ordinary = int(receipts[-1]["cumulativeGasUsed"], 16) if receipts else 0
+                gross = int(block["payload"]["gasUsed"], 16)
+                if label == "timing-ordinary":
+                    # Fill the ordinary capacity to within the smallest possible transaction.
+                    assert 0 <= cfg.max_gas - cfg.system - ordinary < 21_000, ordinary
+                measurements.append({"case": label, "block": block["hash"], "buildSeconds": built_in,
+                                     "importSeconds": imported_in, "ordinaryGas": ordinary,
+                                     "systemGas": gross - ordinary})
+                cp.log(measurements[-1])
+            else:
+                restart(follower, cfg, block)
+        previous = block
+    follower.stop()
+    check_sparse(cfg, builder, blocks, fixture["sparseBase"])
+    if timing:
+        (work / "timings.json").write_text(json.dumps(measurements, indent=2) + "\n")
+        assert all(max(m["buildSeconds"], m["importSeconds"]) < 10 for m in measurements), measurements
+    cp.log("GOVERNED ENGINE AND CHECKPOINT PASSED")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("fixture", type=Path)
+    parser.add_argument("work", type=Path)
+    parser.add_argument("--case", choices=("both", "primary", "recovery"), default="both")
+    parser.add_argument("--timing", action="store_true")
+    args = parser.parse_args()
+    run(args.fixture.resolve(), args.work.resolve(), args.case, args.timing)
