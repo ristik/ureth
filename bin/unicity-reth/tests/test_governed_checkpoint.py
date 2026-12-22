@@ -91,6 +91,29 @@ class QualificationTests(unittest.TestCase):
                     self.assertIsNot(sealed["companion"], original["companion"])
                     self.assertEqual(built["witnesses"], [])
 
+    def test_initial_trace_allows_service_at_first_block(self):
+        # A long bootstrap can make the first EVM block due for Service.
+        # The second block still supplies the compact omission control.
+        trace = []
+        for n, proof in enumerate((True, False, True), 1):
+            item = block(proof)
+            item["executionPayload"] = {"blockNumber": hex(n), "blockHash": f"0x{n:064x}",
+                                        "parentHash": f"0x{n-1:064x}", "transactions": []}
+            item["attributes"]["parentBeaconBlockRoot"] = "0x00"
+            trace.append(item)
+        trace[0]["check"] = "genesis"
+        trace[2]["check"] = "service"
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = SimpleNamespace(admissions=Path(tmp), genesis_hash=f"0x{0:064x}")
+            with patch.object(gc.cp, "H", return_value={"rootEpoch": 1, "shardEpoch": 0}):
+                gc.check_trace(cfg, {"blocks": copy.deepcopy(trace[:2])}, "genesis", False)
+                gc.check_trace(cfg, {"blocks": copy.deepcopy(trace)}, "prefix", False)
+                invalid = copy.deepcopy(trace)
+                invalid[1]["proof"] = True
+                invalid[1]["companion"]["qualityProof"] = invalid[1]["input"]["qualityPair"]
+                with self.assertRaises(AssertionError):
+                    gc.check_trace(cfg, {"blocks": invalid}, "prefix", False)
+
     def test_sparse_base_requires_proof_and_child(self):
         # The synthetic trace has genuine linked payload identities and explicit
         # handoff records for the parser. No Engine execution is claimed here.

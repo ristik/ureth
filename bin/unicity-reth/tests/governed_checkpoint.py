@@ -23,6 +23,8 @@ The trace may be split into separate complete chains using the same fixture form
 if the two handoff paths are mutually exclusive. In that case run each with its
 own --case primary/recovery; the combined run requires both. --case genesis
 qualifies the first two certified blocks and a compact checkpoint while the longer trace is prepared.
+--case prefix rebuilds and imports every captured block of an initial trace,
+including at least one proof-bearing block and a compact omission checkpoint.
 """
 
 import argparse
@@ -150,9 +152,9 @@ def check_trace(cfg, fixture, case, timing):
         parent = block["hash"]
 
     required = {"genesis"}
-    if case != "genesis":
+    if case not in ("genesis", "prefix"):
         required.add("service")
-    handoffs = {"both": ("primary", "recovery"), "genesis": ()}.get(case, (case,))
+    handoffs = {"both": ("primary", "recovery"), "genesis": (), "prefix": ()}.get(case, (case,))
     for handoff in handoffs:
         required.update({f"{handoff}-gap", f"{handoff}-ack"})
     if timing:
@@ -160,10 +162,16 @@ def check_trace(cfg, fixture, case, timing):
     assert required <= labels.keys(), required - labels.keys()
     genesis = labels["genesis"]
     assert genesis["number"] == 1 and genesis["info"]["rootEpoch"] == 1
-    assert genesis["info"]["shardEpoch"] == 0 and not genesis["proof"]
-    if case == "genesis":
-        assert len(fixture["blocks"]) == 2 and not timing
+    assert genesis["info"]["shardEpoch"] == 0
+    if case in ("genesis", "prefix"):
+        assert not timing and len(fixture["blocks"]) >= 2
         assert not fixture["blocks"][1]["proof"], "compact omission control"
+        if case == "genesis":
+            assert len(fixture["blocks"]) == 2
+        else:
+            assert any(block["proof"] for block in fixture["blocks"]), "prefix must exercise Service"
+            if "service" in labels:
+                assert labels["service"]["proof"]
         return labels
     assert labels["service"]["proof"]
     for handoff, kind, span in (("primary", ACK, 1), ("recovery", RECOVERY_ACK, 2)):
@@ -588,7 +596,7 @@ def check_checkpoint(cfg, full, blocks, n, sparse):
     check_proof(stored["companion"], head)
     assert stored["companion"] == {**head["companion"], "provenance": "reexec"}
     restored.admit(head)
-    if sparse:
+    if n < len(blocks):
         child = blocks[n]
         _, rebuilt_child = build(restored, child)
         import_block(restored, rebuilt_child)
@@ -668,20 +676,22 @@ def run(source, work, case, timing):
                 (work / "timings.json").write_text(json.dumps({"limits": timing_limits, "samples": measurements,
                                                                 "complete": False}, indent=2) + "\n")
         sealed = block
-        if label:
+        if label or case == "prefix":
             _, sealed = build(builder, block, negative=(label == "genesis"))
         import_block(builder, sealed)
-        import_block(follower, sealed, negative=bool(label) and not measure)
-        if label:
+        negative = (bool(label) or (case == "prefix" and block["number"] == 2)) and not measure
+        import_block(follower, sealed, negative=negative)
+        if label or case == "prefix":
             cp.same_head([builder, follower], block["number"])
+        if label:
             check_state(follower, block, labels)
             if not measure:
                 restart(follower, cfg, block)
         previous = block
     follower.stop()
-    if case == "genesis":
+    if case in ("genesis", "prefix"):
         check_checkpoint(cfg, builder, blocks, 2, sparse=False)
-        cp.log("GOVERNED GENESIS ENGINE AND CHECKPOINT PASSED")
+        cp.log("GOVERNED", case.upper(), "ENGINE AND CHECKPOINT PASSED", len(blocks), "blocks")
         return
     if timing:
         cases = {label for label in labels if label.startswith("timing-")}
@@ -697,7 +707,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixture", type=Path)
     parser.add_argument("work", type=Path)
-    parser.add_argument("--case", choices=("both", "primary", "recovery", "genesis"), default="both")
+    parser.add_argument("--case", choices=("both", "primary", "recovery", "genesis", "prefix"), default="both")
     parser.add_argument("--timing", action="store_true")
     parser.add_argument("--assemble", action="store_true", help="assemble a captured readback into the replay fixture")
     args = parser.parse_args()
