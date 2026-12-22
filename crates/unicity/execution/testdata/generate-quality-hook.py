@@ -1,7 +1,7 @@
 """Export cold, pre-gate state from a contracts checkout with its Foundry dependencies.
 
 Run with python3 generate-quality-hook.py /path/to/unicity-pos-contracts
-on contracts 6340ae9ba60cd80138f179d1488a7ddd751fbab4. Only a temporary copy is instrumented.
+on contracts c58596c376250518e2797b60c2e08b3bfe57bb5a. Only a temporary copy is instrumented.
 """
 
 import json
