@@ -17,7 +17,8 @@ measurement labels are timing-ack and timing-ordinary, or timing-combined when
 the complete load is legal in one block (see measure_load).
 The trace may be split into separate complete chains using the same fixture format
 if the two handoff paths are mutually exclusive. In that case run each with its
-own --case primary/recovery; the combined run requires both.
+own --case primary/recovery; the combined run requires both. --case genesis
+qualifies just the first certified block while the longer trace is prepared.
 """
 
 import argparse
@@ -130,8 +131,11 @@ def check_trace(cfg, fixture, case, timing):
             block["info"] = cp.H("inspect", input=block["input"])
         parent = block["hash"]
 
-    required = {"genesis", "service"}
-    for handoff in ("primary", "recovery") if case == "both" else (case,):
+    required = {"genesis"}
+    if case != "genesis":
+        required.add("service")
+    handoffs = {"both": ("primary", "recovery"), "genesis": ()}.get(case, (case,))
+    for handoff in handoffs:
         required.update({f"{handoff}-gap", f"{handoff}-ack"})
     if timing and "timing-combined" not in labels:
         required.update({"timing-ack", "timing-ordinary"})
@@ -139,6 +143,9 @@ def check_trace(cfg, fixture, case, timing):
     genesis = labels["genesis"]
     assert genesis["number"] == 1 and genesis["info"]["rootEpoch"] == 1
     assert genesis["info"]["shardEpoch"] == 0 and not genesis["proof"]
+    if case == "genesis":
+        assert len(fixture["blocks"]) == 1 and not timing
+        return labels
     assert labels["service"]["proof"]
     for handoff, kind, span in (("primary", ACK, 1), ("recovery", RECOVERY_ACK, 2)):
         if f"{handoff}-gap" not in labels:
@@ -398,6 +405,10 @@ def run(source, work, case, timing):
                 restart(follower, cfg, block)
         previous = block
     follower.stop()
+    if case == "genesis":
+        builder.stop()
+        cp.log("GOVERNED GENESIS ENGINE PASSED")
+        return
     check_sparse(cfg, builder, blocks, fixture["sparseBase"])
     if timing:
         (work / "timings.json").write_text(json.dumps(measurements, indent=2) + "\n")
@@ -409,7 +420,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixture", type=Path)
     parser.add_argument("work", type=Path)
-    parser.add_argument("--case", choices=("both", "primary", "recovery"), default="both")
+    parser.add_argument("--case", choices=("both", "primary", "recovery", "genesis"), default="both")
     parser.add_argument("--timing", action="store_true")
     parser.add_argument("--assemble", action="store_true", help="assemble a captured readback into the replay fixture")
     args = parser.parse_args()
