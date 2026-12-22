@@ -13,6 +13,8 @@ extend-exclude = [
 
 [default]
 extend-ignore-re = [
+    # Base58 secp256k1 peer IDs in the shared validator fixtures.
+    '16Uiu2HA[1-9A-HJ-NP-Za-km-z]{45}',
     # Hex strings of various lengths
     "(?i)0x[0-9a-f]{8}", # 8 hex chars
     "(?i)0x[0-9a-f]{40}", # 40 hex chars

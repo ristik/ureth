@@ -241,7 +241,9 @@ impl RootInputV2 {
     }
 }
 
-fn decode_root_input(decoder: &mut Decoder<'_>) -> Result<RootInputV2, CanonicalCborError> {
+pub(crate) fn decode_root_input(
+    decoder: &mut Decoder<'_>,
+) -> Result<RootInputV2, CanonicalCborError> {
     let arity = decoder.read_array()?;
     if arity != 13 {
         return Err(CanonicalCborError::WrongArity { expected: 13, found: arity });
@@ -302,7 +304,9 @@ fn decode_origin(decoder: &mut Decoder<'_>) -> Result<RootOriginV2, CanonicalCbo
     })
 }
 
-fn decode_technical(decoder: &mut Decoder<'_>) -> Result<TechnicalRecordV2, CanonicalCborError> {
+pub(crate) fn decode_technical(
+    decoder: &mut Decoder<'_>,
+) -> Result<TechnicalRecordV2, CanonicalCborError> {
     let arity = decoder.read_array()?;
     if arity != 5 {
         return Err(CanonicalCborError::WrongArity { expected: 5, found: arity });

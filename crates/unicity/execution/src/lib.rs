@@ -32,6 +32,7 @@ pub mod evm_factory;
 pub mod hook;
 pub mod node_evm;
 pub mod pairing;
+pub mod quality;
 pub mod quant;
 pub mod records;
 pub mod rules;
