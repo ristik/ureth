@@ -155,7 +155,7 @@ class Config:
         return int(self.flags[name])
 
 
-def check_trace(cfg, fixture, case, timing, timing_profile="package-60m"):
+def check_trace(cfg, fixture, case, timing, timing_profile="package-60m", timing_cases=None):
     labels = {}
     parent = cfg.genesis_hash
     for number, block in enumerate(fixture["blocks"], 1):
@@ -186,7 +186,7 @@ def check_trace(cfg, fixture, case, timing, timing_profile="package-60m"):
     for handoff in handoffs:
         required.update({f"{handoff}-gap", f"{handoff}-ack"})
     if timing:
-        check_timing_cases(cfg, labels, timing_profile)
+        check_timing_cases(cfg, labels, timing_profile, timing_cases)
     assert required <= labels.keys(), required - labels.keys()
     genesis = labels["genesis"]
     assert genesis["number"] == 1 and genesis["info"]["rootEpoch"] == 1
@@ -321,28 +321,32 @@ def check_state(node, block, labels):
     block["state"] = state
 
 
-def check_timing_cases(cfg, labels, profile="package-60m"):
+def check_timing_cases(cfg, labels, profile="package-60m", expected_cases=None):
     ordinary = {"package-60m": 60_000_000, "30m": 30_000_000}[profile]
     assert (cfg.records, cfg.epochs, cfg.ordinary, cfg.max_gas, cfg.system) == (
         16, 2, ordinary, ordinary + 230_000_000, 230_000_000)
     assert cfg.flag("--txpool.max-tx-gas") == cfg.ordinary
     assert cfg.flag("--builder.gaslimit") == cfg.max_gas
     cases = {label: block for label, block in labels.items() if label.startswith("timing-")}
-    assert cases.keys() == TIMING_CASES, cases.keys()
-    assert len({block["number"] for block in cases.values()}) == len(TIMING_CASES)
-    gap = cases["timing-gap"]
-    assert not gap["proof"] and gap["info"]["transitions"] > 0
-    entries = gap["info"]["b1Entries"]
-    assert len(entries) == 2 and all(entry["members"] == 16 for entry in entries)
-    assert not gap["payload"]["transactions"]
-    for label in TIMING_CASES - {"timing-gap"}:
+    expected_cases = TIMING_CASES if expected_cases is None else expected_cases
+    assert expected_cases and expected_cases <= TIMING_CASES
+    assert cases.keys() == expected_cases, cases.keys()
+    assert len({block["number"] for block in cases.values()}) == len(expected_cases)
+    if "timing-gap" in cases:
+        gap = cases["timing-gap"]
+        assert not gap["proof"] and gap["info"]["transitions"] > 0
+        entries = gap["info"]["b1Entries"]
+        assert len(entries) == 2 and all(entry["members"] == 16 for entry in entries)
+        assert not gap["payload"]["transactions"]
+    for label in expected_cases - {"timing-gap"}:
         item = cases[label]
         assert not item["info"]["transitions"] and not item["info"]["b1Entries"]
         assert item["payload"]["transactions"], label
         assert item["proof"] == (label == "timing-service"), label
-    backlog = cases["timing-backlog"]
-    assert len(backlog["info"]["records"]) == 32
-    assert len(backlog["expectedAppliedKinds"]) == cfg.records
+    if "timing-backlog" in cases:
+        backlog = cases["timing-backlog"]
+        assert len(backlog["info"]["records"]) == 32
+        assert len(backlog["expectedAppliedKinds"]) == cfg.records
 
 
 def queue_load(queue, seat_ids, clock, policy):
@@ -478,6 +482,7 @@ def record_effects(node, parent, applied, custody, pending_pair):
     Other record kinds that lack verified effects cannot qualify this batch.
     """
     outputs, closures, sessions = {}, {}, {}
+    rejected = set()
     for record in applied:
         kind = record["kind"]
         rid = words(record["data"])[0]
@@ -495,6 +500,7 @@ def record_effects(node, parent, applied, custody, pending_pair):
         if kind == OUTPUT_REJECTED:
             assert state in (1, 2, 3)
             outputs[rid] = 4
+            rejected.add(rid)
         elif kind in (SESSION_CLOSED, ACK, RECOVERY_ACK):
             assert rid not in sessions
             session = view(node, "session(bytes32)", parent, custody, (rid,))
@@ -511,6 +517,9 @@ def record_effects(node, parent, applied, custody, pending_pair):
             assert state in (2, 3) and pending_pair == rid
             outputs[rid] = 6 if words(record["data"])[5] else 5
             pending_pair = 0
+    # Rejection alone is a cheap registry write. Its paired SessionClosed
+    # must resolve a known full-seat custody session in this batch.
+    assert all(sessions.get(rid) == 3 for rid in rejected)
     return {"outputs": outputs, "closures": closures, "sessions": sessions, "pendingPair": pending_pair}
 
 
@@ -999,7 +1008,7 @@ def assemble(source, output):
         json.dump(document, file)
 
 
-def run(source, work, case, timing, timing_profile="package-60m", forwarding=False, record_probe_height=None):
+def run(source, work, case, timing, timing_profile="package-60m", forwarding=False, record_probe_height=None, timing_cases=None):
     work.mkdir(parents=True, exist_ok=True)
     assert not list(work.iterdir()), "work directory must be empty"
     assert sum(map(bool, (timing, forwarding, record_probe_height))) <= 1, "run one measurement mode at a time"
@@ -1012,7 +1021,10 @@ def run(source, work, case, timing, timing_profile="package-60m", forwarding=Fal
         fixture.pop("sparseBase", None)
         fixture["blocks"][-1]["check"] = "record-probe"
         case = "record-probe"
-    labels = check_trace(cfg, fixture, case, timing or forwarding, timing_profile)
+    selected_cases = TIMING_CASES if timing_cases is None else set(timing_cases)
+    assert timing_cases is None or timing or forwarding
+    assert not forwarding or selected_cases - {"timing-gap"}
+    labels = check_trace(cfg, fixture, case, timing or forwarding, timing_profile, selected_cases)
     report = {"case": case, "replayPassed": False, "samplesCollected": None,
               "timeLimitPassed": None, "checkpointPassed": None}
     report_path = work / ("timings.json" if timing else "forwarding-probe.json" if record_probe_height
@@ -1023,6 +1035,8 @@ def run(source, work, case, timing, timing_profile="package-60m", forwarding=Fal
         report["limits"].update(fixtureSha256=cp.digest(source), timingProfile=timing_profile,
                                helperSha256=cp.digest(Path(shutil.which(cp.CHAIN) or cp.CHAIN)))
     measurements = []
+    if timing or forwarding:
+        report.update(selectedCases=sorted(selected_cases), fullWorkloadQualified=False)
     if timing:
         report.update(samplesCollected=False, samples=measurements)
     if forwarding or record_probe_height:
@@ -1042,17 +1056,19 @@ def run(source, work, case, timing, timing_profile="package-60m", forwarding=Fal
         for block in blocks:
             label = block.get("check", "")
             load = None
-            measure = timing and label in TIMING_CASES
-            calibrate = forwarding and label in TIMING_CASES - {"timing-gap"}
+            measure = timing and label in selected_cases
+            calibrate = forwarding and label in selected_cases - {"timing-gap"}
             if measure:
                 assert previous is not None
                 try:
                     load = measure_case(cfg, builder, follower, previous, block, measurements)
                 finally:
-                    if len(measurements) == len(TIMING_CASES) * 2 * REPETITIONS:
+                    if len(measurements) == len(selected_cases) * 2 * REPETITIONS:
                         report["samplesCollected"] = True
-                        report["summary"] = summarize(measurements, TIMING_CASES)
-                        report["timeLimitPassed"] = all(row["blockTimeReserveSeconds"] > 0 for row in report["summary"])
+                        report["summary"] = summarize(measurements, selected_cases)
+                        report["selectedTimeLimitPassed"] = all(row["blockTimeReserveSeconds"] > 0 for row in report["summary"])
+                        if selected_cases == TIMING_CASES:
+                            report["timeLimitPassed"] = report["selectedTimeLimitPassed"]
                     save()
             probe = record_probe_height == block["number"]
             if calibrate or probe:
@@ -1087,17 +1103,22 @@ def run(source, work, case, timing, timing_profile="package-60m", forwarding=Fal
         if timing:
             cp.log("samples collected", report["samplesCollected"], len(measurements),
                    "time limit passed", report["timeLimitPassed"], "checkpoint passed", report["checkpointPassed"])
-            assert report["samplesCollected"] and report["timeLimitPassed"]
+            assert report["samplesCollected"] and report["selectedTimeLimitPassed"]
         if record_probe_height:
+            report["fullWorkloadQualified"] = False
             assert len(report["measurements"]) == 1 and report["measurements"][0]["minimumMatchingCap"] is not None
             report["forwardingMeasured"] = True
         if forwarding:
-            assert len(report["measurements"]) == 3 and all(m["minimumMatchingCap"] is not None for m in report["measurements"])
+            assert len(report["measurements"]) == len(selected_cases - {"timing-gap"}) and all(m["minimumMatchingCap"] is not None for m in report["measurements"])
             report["forwardingMeasured"] = True
-            report["forwardingCapsSufficient"] = all(
+            report["selectedCapsSufficient"] = all(
                 m["capReserve"] >= 0 and (m["component"] == "election" or m["appliedRecords"] == cfg.records == 16)
                 for m in report["measurements"])
-            assert report["forwardingCapsSufficient"], "a configured forwarding reserve is insufficient"
+            if selected_cases == TIMING_CASES:
+                report["forwardingCapsSufficient"] = report["selectedCapsSufficient"]
+            assert report["selectedCapsSufficient"], "a configured forwarding reserve is insufficient"
+        if timing or forwarding:
+            report["fullWorkloadQualified"] = selected_cases == TIMING_CASES
         cp.log("GOVERNED", case.upper(), "PASSED", len(blocks), "blocks")
     finally:
         save()
@@ -1111,10 +1132,12 @@ if __name__ == "__main__":
     parser.add_argument("--timing", action="store_true")
     parser.add_argument("--timing-profile", choices=("package-60m", "30m"), default="package-60m")
     parser.add_argument("--forwarding", action="store_true", help="measure cap margins separately from timing")
+    parser.add_argument("--timing-case", choices=sorted(TIMING_CASES), action="append",
+                        help="measure only the named strict workload arm, reporting partial qualification")
     parser.add_argument("--record-probe-height", type=int, help="search one real record batch, without full-workload qualification")
     parser.add_argument("--assemble", action="store_true", help="assemble a captured readback into the replay fixture")
     args = parser.parse_args()
     if args.assemble:
         assemble(args.fixture.resolve(), args.work.resolve())
     else:
-        run(args.fixture.resolve(), args.work.resolve(), args.case, args.timing, args.timing_profile, args.forwarding, args.record_probe_height)
+        run(args.fixture.resolve(), args.work.resolve(), args.case, args.timing, args.timing_profile, args.forwarding, args.record_probe_height, args.timing_case)

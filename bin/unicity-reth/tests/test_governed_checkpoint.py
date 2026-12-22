@@ -216,6 +216,10 @@ class QualificationTests(unittest.TestCase):
                         "expectedAppliedKinds": [1] * 16}
                  for i, label in enumerate(sorted(gc.TIMING_CASES))}
         gc.check_timing_cases(cfg, cases)
+        service = {"timing-service": cases["timing-service"]}
+        gc.check_timing_cases(cfg, service, expected_cases={"timing-service"})
+        with self.assertRaises(AssertionError):
+            gc.check_timing_cases(cfg, service)
         for mutate in (lambda c: c.pop("timing-boundary"),
                        lambda c: c["timing-boundary"]["info"].update(b1Entries=entries),
                        lambda c: c["timing-backlog"]["info"].update(records=[None] * 31),
