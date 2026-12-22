@@ -47,6 +47,26 @@ def instrument(work):
     insert = s.index('string memory dir = "test/vr/fixtures/";', s.index('function test_host()'))
     s = (s[:insert] + 'if (vm.envBool("QUALITY_PUBLISHED")) {\n' + publication
          + '} else { revert(); }\n}\n' + s[insert:])
+    s = s.replace("if (!mixed) return GENESIS_BOND;", "if (genesisSize == 5) return 100 * UCT; if (!mixed) return GENESIS_BOND;")
+    # Five incumbents. One mandatory evidence exclusion leaves four. The
+    # scheduled removal of a different seat cannot also fit. Check the
+    # contract outcome on a snapshot before exporting the untouched parent.
+    s = s.replace('if (!vm.envBool("QUALITY_IDLE")) {', """
+        if (vm.envBool("QUALITY_NATIVE")) {
+            vm.prank(MULTISIG);
+            uint64 changeId = vr.queue(VRC.K_FORCE_REMOVE, abi.encode(uint64(2)));
+            _advance(VRC.DELAY_ROUNDS, VRC.DELAY_SECONDS);
+            vr.execute(changeId);
+            vm.store(address(evidence), keccak256(abi.encode(uint64(1), uint256(11))), bytes32(uint256(1)));
+            require(evidence.excluded(1));
+            _advance(vr.activeModule().stallDeadline + 1, 1200);
+            uint256 snap = vm.snapshotState();
+            assertEq(gate().path, 3);
+            assertEq(_vrElect(ORIGIN), VRC.ELECT_NOT_DUE);
+            assertEq(vr.openOutput(), bytes32(0));
+            require(vm.revertToState(snap));
+        } else if (!vm.envBool("QUALITY_IDLE")) {""")
+    s = s.replace("_advance(600, 1200);", 'if (!vm.envBool("QUALITY_NATIVE")) _advance(600, 1200);')
     p.write_text(s)
 
 
@@ -74,7 +94,7 @@ def pack(raw, destination):
                                       separators=(",", ":"), sort_keys=True) + "\n")
 
 
-CASES = ("4", "7", "13", "16", "mixed", "idle", "published")
+CASES = ("4", "7", "13", "16", "mixed", "idle", "published", "native")
 
 
 def generate(contracts, destination):
@@ -87,7 +107,8 @@ def generate(contracts, destination):
         for case in CASES:
             env = dict(os.environ, RAYON_NUM_THREADS="1", FOUNDRY_OFFLINE="true",
                        FOUNDRY_REMAPPINGS="@openzeppelin/=lib/openzeppelin-contracts/",
-                       QUALITY_SEATS={"mixed": "16", "idle": "4", "published": "4"}.get(case, case),
+                       QUALITY_NATIVE=str(case == "native").lower(),
+                       QUALITY_SEATS={"native": "5", "mixed": "16", "idle": "4", "published": "4"}.get(case, case),
                        QUALITY_MIXED=str(case == "mixed").lower(),
                        QUALITY_PUBLISHED=str(case == "published").lower(),
                        QUALITY_IDLE=str(case == "idle").lower())

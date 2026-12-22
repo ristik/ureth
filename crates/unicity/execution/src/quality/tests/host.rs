@@ -80,7 +80,11 @@ impl Case {
         let case = &data["cases"][name];
         let meta = &case["meta"];
         let mixed = name == "mixed";
-        let count = if mixed { 16 } else { name.parse::<u64>().unwrap_or(4) };
+        let count = match name {
+            "mixed" => 16,
+            "native" => 5,
+            _ => name.parse::<u64>().unwrap_or(4),
+        };
         let mut db = testing::genesis_db();
         for (addr, account) in case["accounts"].as_object().unwrap() {
             let address = addr.parse().unwrap();
@@ -185,7 +189,7 @@ impl Case {
             parent_hash: sha256(&n.to_be_bytes()),
             origin: RootOriginV2 {
                 network_id: u64::from(b1.network),
-                root_round: 5000,
+                root_round: if name == "native" { 40_000 } else { 5000 },
                 root_epoch: 1,
                 reference_time: time,
                 tree_root: B256::repeat_byte(0xc0),
@@ -362,6 +366,10 @@ fn published_and_recovery_rosters_are_derived_from_block_state() {
 
 #[test]
 fn complete_governed_block_and_cold_replay_match() {
+    complete_block("mixed", true);
+}
+
+fn complete_block(name: &str, service: bool) {
     use crate::{
         block::BlockProfile,
         block_executor::{
@@ -378,7 +386,7 @@ fn complete_governed_block_and_cold_replay_match() {
         crypto::secp256k1::sign_message, SealedHeader, SignedTransaction,
     };
     use std::sync::Arc;
-    let mut case = Case::new("mixed");
+    let mut case = Case::new(name);
     let mut provider = provider::FixtureProvider::from_cache(&case.db);
     let mut genesis: alloy_genesis::Genesis =
         serde_json::from_str(include_str!("../../../testdata/signed-beacon-genesis.json")).unwrap();
@@ -494,7 +502,8 @@ fn complete_governed_block_and_cold_replay_match() {
         built.parent.for_local_storage(),
         replay(job.reply().unwrap()).unwrap().parent.for_local_storage()
     );
-    assert!(replay(None).is_err());
+    assert_eq!(job.reply().unwrap().is_some(), service);
+    assert!(replay((!service).then(|| case.pair.clone())).is_err());
 }
 
 #[test]
@@ -608,6 +617,32 @@ fn refused_evidence_and_unfinished_jobs_cannot_be_served() {
     let job = Job::build(&case.input, case.pair.clone()).unwrap();
     assert!(case.execute(&job, 200_000_000).is_err());
     assert!(job.reply().is_err());
+}
+
+#[test]
+fn native_without_a_bindable_change_completes_and_replays() {
+    // Removing the excluded seat leaves exactly four. Binding the scheduled
+    // removal as well would cross the minimum. The contract rolls back its
+    // tentative reservation, records consumption and returns NotDue.
+    complete_block("native", false);
+    let case = Case::new("native");
+    let build = Job::build(&case.input, case.pair.clone()).unwrap();
+    let (out, after) = case.execute(&build, 230_000_000).unwrap();
+    let hook = out.governed_hook.unwrap();
+    assert_eq!(hook.elected, Some(1));
+    assert_eq!(hook.reader_gas, 0);
+    assert_eq!(build.reply().unwrap(), None);
+    let sealed = Job::sealed(&case.input, &case.sealed(None)).unwrap();
+    let (again, db) = case.execute(&sealed, 230_000_000).unwrap();
+    assert_eq!(out, again);
+    assert_eq!(trie(&after), trie(&db));
+    let extra = Job::sealed(&case.input, &case.sealed(Some(case.pair.clone()))).unwrap();
+    assert!(matches!(
+        case.execute(&extra, 230_000_000),
+        Err(ExecutionError::Hook(crate::hook::HookError::Quality(Error::Proof(Reason::Extra))))
+    ));
+    assert!(check_outcome(2, Completion::Outcome(1)).is_err());
+    assert!(check_outcome(3, Completion::Outcome(0)).is_err());
 }
 
 #[test]

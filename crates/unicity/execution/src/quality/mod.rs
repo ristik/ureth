@@ -317,7 +317,10 @@ pub(crate) const fn check_outcome(path: u8, completion: Completion) -> Result<()
     match (path, completion) {
         (0, Completion::Outcome(0)) |
         (1, Completion::Outcome(1)) |
-        (2 | 3, Completion::Outcome(2 | 3)) |
+        (2, Completion::Outcome(2 | 3)) |
+        // Native may consume the ordinary gate yet bind no scheduled change.
+        // VR undoes that reservation and returns NotDue with the receipt set.
+        (3, Completion::Outcome(1..=3)) |
         (4, Completion::Outcome(0..=3)) |
         (2 | 4, Completion::ContainedFault) => (),
         _ => return Err(Error::Output(Reason::Mismatch)),
