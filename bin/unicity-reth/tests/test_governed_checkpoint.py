@@ -286,6 +286,9 @@ class QualificationTests(unittest.TestCase):
             responses["frozenMembers(bytes32)"] = [32, 16] + [word for i in range(1, 17) for word in [i, 1, 2, 2, 3]]
             with self.assertRaises(AssertionError):
                 gc.check_assessment(None, item, 8, load)
+            rehearsal = gc.check_assessment(None, item, 8, load, rehearsal=True)
+            self.assertFalse(rehearsal["strictMixedQualified"])
+            self.assertEqual(rehearsal["selectedChallengers"], [])
 
     def test_expected_head_refuses_agreement_on_wrong_finality(self):
         item = block()

@@ -379,7 +379,7 @@ def last_attempt(node, block_hash):
     return raw[raw[1] // 32] if raw[0] else 0
 
 
-def check_assessment(node, block, previous_attempt, load):
+def check_assessment(node, block, previous_attempt, load, rehearsal=False):
     """Verify the persisted mixed Service snapshot and a real reserved challenger."""
     h = block["hash"]
     raw = view(node, "lastAssessment()", h)
@@ -421,10 +421,12 @@ def check_assessment(node, block, previous_attempt, load):
     frozen = view(node, "frozenMembers(bytes32)", h, f"0x{election:040x}", (rid,))
     assert frozen[0] == 32 and 4 <= frozen[1] <= 16 and len(frozen) == 2 + frozen[1] * 5
     selected = {frozen[2 + 5 * i] for i in range(frozen[1])} - seat_ids
-    assert selected and selected <= set(workload["eligibleIds"]), selected
+    assert selected <= set(workload["eligibleIds"]), selected
+    assert selected or rehearsal, selected
     return {**workload, "attempt": assessment[0], "mode": assessment[9], "outcome": assessment[10],
             "classes": assessment[12:19], "affectedSeats": affected, "departures": changed,
-            "selectedChallengers": sorted(selected), "evaluatedClock": clock, "resultId": f"0x{rid:064x}"}
+            "selectedChallengers": sorted(selected), "strictMixedQualified": bool(selected),
+            "evaluatedClock": clock, "resultId": f"0x{rid:064x}"}
 
 
 def record_at(node, h, index):
@@ -673,7 +675,8 @@ def check_timing_result(cfg, node, block, load):
               "b1Entries": len(info["b1Entries"]), "state": state}
     if label == "timing-service":
         assert state["caughtUp"]
-        result["assessment"] = check_assessment(node, block, load["previousAttempt"], load)
+        result["assessment"] = check_assessment(node, block, load["previousAttempt"], load,
+                                                rehearsal=getattr(cfg, "mixed_rehearsal", False))
     return result
 
 
@@ -1008,7 +1011,7 @@ def assemble(source, output):
         json.dump(document, file)
 
 
-def run(source, work, case, timing, timing_profile="package-60m", forwarding=False, record_probe_height=None, timing_cases=None):
+def run(source, work, case, timing, timing_profile="package-60m", forwarding=False, record_probe_height=None, timing_cases=None, mixed_rehearsal=False):
     work.mkdir(parents=True, exist_ok=True)
     assert not list(work.iterdir()), "work directory must be empty"
     assert sum(map(bool, (timing, forwarding, record_probe_height))) <= 1, "run one measurement mode at a time"
@@ -1024,6 +1027,8 @@ def run(source, work, case, timing, timing_profile="package-60m", forwarding=Fal
     selected_cases = TIMING_CASES if timing_cases is None else set(timing_cases)
     assert timing_cases is None or timing or forwarding
     assert not forwarding or selected_cases - {"timing-gap"}
+    assert not mixed_rehearsal or (timing or forwarding) and selected_cases == {"timing-service"}
+    cfg.mixed_rehearsal = mixed_rehearsal
     labels = check_trace(cfg, fixture, case, timing or forwarding, timing_profile, selected_cases)
     report = {"case": case, "replayPassed": False, "samplesCollected": None,
               "timeLimitPassed": None, "checkpointPassed": None}
@@ -1036,7 +1041,7 @@ def run(source, work, case, timing, timing_profile="package-60m", forwarding=Fal
                                helperSha256=cp.digest(Path(shutil.which(cp.CHAIN) or cp.CHAIN)))
     measurements = []
     if timing or forwarding:
-        report.update(selectedCases=sorted(selected_cases), fullWorkloadQualified=False)
+        report.update(selectedCases=sorted(selected_cases), fullWorkloadQualified=False, mixedRehearsal=mixed_rehearsal)
     if timing:
         report.update(samplesCollected=False, samples=measurements)
     if forwarding or record_probe_height:
@@ -1134,10 +1139,12 @@ if __name__ == "__main__":
     parser.add_argument("--forwarding", action="store_true", help="measure cap margins separately from timing")
     parser.add_argument("--timing-case", choices=sorted(TIMING_CASES), action="append",
                         help="measure only the named strict workload arm, reporting partial qualification")
+    parser.add_argument("--mixed-rehearsal", action="store_true",
+                        help="measure a reserved mixed Service with no admitted challenger as a rehearsal only")
     parser.add_argument("--record-probe-height", type=int, help="search one real record batch, without full-workload qualification")
     parser.add_argument("--assemble", action="store_true", help="assemble a captured readback into the replay fixture")
     args = parser.parse_args()
     if args.assemble:
         assemble(args.fixture.resolve(), args.work.resolve())
     else:
-        run(args.fixture.resolve(), args.work.resolve(), args.case, args.timing, args.timing_profile, args.forwarding, args.record_probe_height, args.timing_case)
+        run(args.fixture.resolve(), args.work.resolve(), args.case, args.timing, args.timing_profile, args.forwarding, args.record_probe_height, args.timing_case, args.mixed_rehearsal)
