@@ -13,7 +13,8 @@ Use a private generation's original inputs and signed witnesses; no test substit
 for the actual genesis, custody state, governance records or B1 transitions.
 Each block also has proof (expected boolean); selected blocks have a check label:
 genesis, primary-gap, primary-ack, recovery-gap, recovery-ack, service. Optional
-measurement labels are timing-ack and timing-ordinary (see measure_load).
+measurement labels are timing-ack and timing-ordinary, or timing-combined when
+the complete load is legal in one block (see measure_load).
 The trace may be split into separate complete chains using the same fixture format
 if the two handoff paths are mutually exclusive. In that case run each with its
 own --case primary/recovery; the combined run requires both.
@@ -21,6 +22,7 @@ own --case primary/recovery; the combined run requires both.
 
 import argparse
 import copy
+import hashlib
 import json
 from pathlib import Path
 import time
@@ -42,20 +44,21 @@ def words(raw):
     return [int.from_bytes(data[i:i + 32], "big") for i in range(0, len(data), 32)]
 
 
-def quality_view(node, signature, block_hash):
+def view(node, signature, block_hash, address=REGISTRY):
     selector = node.rpc("web3_sha3", "0x" + signature.encode().hex())[:10]
-    return words(node.rpc("eth_call", {"to": REGISTRY, "data": selector},
+    return words(node.rpc("eth_call", {"to": address, "data": selector},
                           {"blockHash": block_hash, "requireCanonical": True}))
 
 
 def quality_state(node, block_hash):
-    status = quality_view(node, "qualityStatus()", block_hash)
-    assignment = quality_view(node, "qualityAssignment()", block_hash)
+    status = view(node, "qualityStatus()", block_hash)
+    assignment = view(node, "qualityAssignment()", block_hash)
     assert len(status) == 21 and status[19] != 0, status
     assert assignment[4] == 5 * 32 and 4 <= assignment[5] <= 16, assignment[:6]
     assert len(assignment) == 6 + assignment[5] * 11 and assignment[3] == status[4]
     assert status[3] in (0, 1)
-    return {"acknowledged": bool(status[3]), "rootEpoch": assignment[1],
+    return {"acknowledged": bool(status[3]), "healthy": status[0] == 0,
+            "caughtUp": bool(status[2]), "rootEpoch": assignment[1],
             "shardEpoch": assignment[2], "digest": status[4], "seats": assignment[5]}
 
 
@@ -117,7 +120,7 @@ def check_trace(cfg, fixture, case, timing):
     required = {"genesis", "service"}
     for handoff in ("primary", "recovery") if case == "both" else (case,):
         required.update({f"{handoff}-gap", f"{handoff}-ack"})
-    if timing:
+    if timing and "timing-combined" not in labels:
         required.update({"timing-ack", "timing-ordinary"})
     assert required <= labels.keys(), required - labels.keys()
     genesis = labels["genesis"]
@@ -133,8 +136,9 @@ def check_trace(cfg, fixture, case, timing):
         assert gap["info"]["shardEpoch"] == ack["info"]["shardEpoch"]
         records = ack["info"]["records"]
         boundary = next(record for record in records if record["kind"] == BOUNDARY)
-        matching = next(record for record in records if record["kind"] == kind)
         fields = words(boundary["data"])
+        matching = next(record for record in records if record["kind"] == kind
+                        and words(record["data"])[0] == fields[0])
         assert len(fields) == 7 and matching["index"] < boundary["index"]
         assert words(matching["data"])[0] == fields[0]
         assert fields[2:4] == [ack["info"]["rootEpoch"], ack["info"]["shardEpoch"]]
@@ -158,6 +162,7 @@ def build(node, block, negative=False):
         del missing["qualityPair"]
         result = node.engine("engine_forkchoiceUpdatedWithSealV1", choice, block["attributes"], missing)
         assert result["payloadStatus"]["status"] == "INVALID" and result["payloadId"] is None, result
+        assert "missing certified qualityPair" in result["payloadStatus"]["validationError"], result
     # Queue the exact ordinary transactions before measuring. The captured order must be
     # reproduced by the actual payload builder (e.g. use one sender for the full-load fixture).
     for raw in block["payload"]["transactions"]:
@@ -182,6 +187,7 @@ def import_block(node, block, negative=False):
             wrong["qualityProof"] = block["input"]["qualityPair"]
         result = node.engine("engine_newPayloadWithSealV1", *args, wrong)
         assert result["status"] == "INVALID", result
+        assert "Proof(" + ("Missing" if block["proof"] else "Extra") + ")" in result["validationError"], result
         assert node.rpc("unicity_getSealCompanionV1", block["hash"])["status"] == "unknown"
     began = time.perf_counter()
     result = node.engine("engine_newPayloadWithSealV1", *args, block["companion"])
@@ -212,8 +218,9 @@ def check_state(node, block, labels):
         assert not state["acknowledged"], state
         span = 2 if label.startswith("recovery") else 1
         assert state["rootEpoch"] + span == state["installedRootEpoch"], state
-    elif label.endswith("-ack") or label in ("genesis", "service"):
-        assert state["acknowledged"] and state["rootEpoch"] == state["installedRootEpoch"], state
+    elif label in ("primary-ack", "recovery-ack", "genesis", "service"):
+        assert state["acknowledged"] and state["healthy"] and state["caughtUp"], state
+        assert state["rootEpoch"] == state["installedRootEpoch"], state
         assert state["shardEpoch"] == state["installedShardEpoch"], state
         if label == "recovery-ack":
             assert state["digest"] == labels["recovery-gap"]["state"]["digest"], state
@@ -233,17 +240,24 @@ def measure_load(cfg, node, block):
     info = block["info"]
     parent = block["payload"]["parentHash"]
     seats = quality_state(node, parent)["seats"]
-    queue = quality_view(node, "qualityQueue()", parent)
+    queue = view(node, "qualityQueue()", parent)
     assert queue[0] == 32
     offers = queue[1 + queue[1] // 32]
     assert seats == 16 and offers == 20, (seats, offers)
-    assert len(info["records"]) == cfg.records
-    assert any(r["kind"] == BOUNDARY for r in info["records"])
-    if label == "timing-ack":
+    before, = view(node, "recordCursor()", parent)
+    # H controls the applied custody prefix; the source import cap is 32.
+    # With H=16, importing 32 fresh records cannot also be caught up for
+    # Service in this block. Check the applied count from the post-state below.
+    assert cfg.records <= len(info["records"]) <= 32
+    assert any(r["kind"] == BOUNDARY and before <= r["index"] < before + cfg.records
+               for r in info["records"]), "Boundary must be applied in this block"
+    if label in ("timing-ack", "timing-combined"):
         assert len(info["b1Entries"]) == cfg.epochs == 2
         assert all(entry["members"] == 16 for entry in info["b1Entries"])
-    else:
+    if label in ("timing-ordinary", "timing-combined"):
         assert not info["transitions"] and block["payload"]["transactions"]
+        assert block["proof"], "the full ordinary arm must exercise the Service gate"
+    block["recordCursorBefore"] = before
     cp.log(label, "cold parent fixture", info, "seats", seats, "offers", offers)
 
 
@@ -282,6 +296,41 @@ def check_sparse(cfg, full, blocks, n):
     cp.log("governed sparse checkpoint parent receipts, cold rebuild and import PASS", n)
 
 
+def assemble(source, output):
+    """Turn private-lane readbacks into exact Engine inputs without a proxy or key access.
+
+    Capture the header via eth_getBlockByNumber, raw transactions by hash, and
+    companion via unicity_getSealCompanionV1. The independent root history lookup
+    supplies qualityPairs keyed by SHA-256 of the companion's canonical TR.
+    Expected proof flags and case labels are explicit fixture inputs.
+    """
+    cp.H = cp.Helper()
+    document = json.loads(source.read_text())
+    pairs = document.pop("qualityPairs")
+    document["genesis"] = str((source.parent / document["genesis"]).resolve())
+    for block in document["blocks"]:
+        header = block.pop("header")
+        transactions = block.pop("transactions")
+        assert len(transactions) == len(header["transactions"])
+        payload = {key: header[key] for key in (
+            "parentHash", "stateRoot", "receiptsRoot", "logsBloom", "gasLimit", "gasUsed",
+            "timestamp", "extraData", "baseFeePerGas", "withdrawals", "blobGasUsed", "excessBlobGas",
+        )}
+        payload.update(blockHash=header["hash"], blockNumber=header["number"],
+                       feeRecipient=header["miner"], prevRandao=header["mixHash"], transactions=transactions)
+        attributes = {"timestamp": payload["timestamp"], "prevRandao": payload["prevRandao"],
+                      "suggestedFeeRecipient": payload["feeRecipient"], "withdrawals": payload["withdrawals"],
+                      "parentBeaconBlockRoot": header["parentBeaconBlockRoot"],
+                      "commitment": payload["extraData"]}
+        tr = bytes.fromhex(block["companion"]["witnesses"][1].removeprefix("0x"))
+        pair = pairs[hashlib.sha256(tr).hexdigest()]
+        block["input"] = cp.H("recoverBuild", companion=block["companion"],
+                              attributes=attributes, qualityPair=pair)["input"]
+        block["attributes"], block["executionPayload"] = attributes, payload
+    with output.open("x") as file:
+        json.dump(document, file)
+
+
 def run(source, work, case, timing):
     work.mkdir(parents=True, exist_ok=True)
     assert not list(work.iterdir()), "work directory must be empty"
@@ -316,12 +365,16 @@ def run(source, work, case, timing):
                 receipts = follower.rpc("eth_getBlockReceipts", block["hash"])
                 ordinary = int(receipts[-1]["cumulativeGasUsed"], 16) if receipts else 0
                 gross = int(block["payload"]["gasUsed"], 16)
-                if label == "timing-ordinary":
+                cursor, = view(follower, "recordCursor()", block["hash"])
+                assert cursor - block["recordCursorBefore"] == cfg.records
+                if label in ("timing-ordinary", "timing-combined"):
                     # Fill the ordinary capacity to within the smallest possible transaction.
                     assert 0 <= cfg.max_gas - cfg.system - ordinary < 21_000, ordinary
                 measurements.append({"case": label, "block": block["hash"], "buildSeconds": built_in,
                                      "importSeconds": imported_in, "ordinaryGas": ordinary,
-                                     "systemGas": gross - ordinary})
+                                     "systemGas": gross - ordinary, "importedRecords": len(block["info"]["records"]),
+                                     "appliedRecords": cursor - block["recordCursorBefore"],
+                                     "b1Entries": len(block["info"]["b1Entries"])})
                 cp.log(measurements[-1])
             else:
                 restart(follower, cfg, block)
@@ -340,5 +393,9 @@ if __name__ == "__main__":
     parser.add_argument("work", type=Path)
     parser.add_argument("--case", choices=("both", "primary", "recovery"), default="both")
     parser.add_argument("--timing", action="store_true")
+    parser.add_argument("--assemble", action="store_true", help="assemble a captured readback into the replay fixture")
     args = parser.parse_args()
-    run(args.fixture.resolve(), args.work.resolve(), args.case, args.timing)
+    if args.assemble:
+        assemble(args.fixture.resolve(), args.work.resolve())
+    else:
+        run(args.fixture.resolve(), args.work.resolve(), args.case, args.timing)

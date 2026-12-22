@@ -57,6 +57,13 @@ enum Request {
         max_gas: u64,
         state: State,
     },
+    /// Reconstruct the build request of a certified block from its retained input and pair.
+    #[serde(rename_all = "camelCase")]
+    RecoverBuild {
+        companion: SealCompanion,
+        attributes: UnicityPayloadAttributes,
+        quality_pair: Bytes,
+    },
     /// Inspect the exact committed inputs of a governed integration-test block.
     Inspect { input: SealBuildInput },
     /// The binding a pair presents for an existing block: the retained one, naming the block.
@@ -227,6 +234,30 @@ fn answer(request: Request) -> serde_json::Value {
             };
             serde_json::json!({"attributes": attributes, "input": input,
                 "state": state_json(tail, assigned)})
+        }
+        Request::RecoverBuild { companion, attributes, quality_pair } => {
+            let root = RootInputV2::from_canonical_cbor(&companion.root_input).unwrap();
+            assert_eq!(root.input_commitment().unwrap(), attributes.commitment);
+            let pair = reth_unicity_execution::quality::Pair::decode(&quality_pair).unwrap();
+            assert_eq!(pair.stat_hash(), root.technical.stat_hash);
+            let mut binding = PairBinding::from_canonical_cbor(&companion.pair_binding).unwrap();
+            binding.subject = PairSubject::Build {
+                attributes_digest: attributes_digest(
+                    attributes.inner.timestamp,
+                    attributes.inner.prev_randao,
+                    attributes.inner.suggested_fee_recipient,
+                    attributes.inner.parent_beacon_block_root.unwrap(),
+                ),
+            };
+            let input = SealBuildInput {
+                root_input: companion.root_input,
+                transitions: root.transitions.into_iter().map(Into::into).collect(),
+                b1_update: companion.b1_update,
+                records: companion.records,
+                pair_binding: binding.canonical_cbor().into(),
+                quality_pair: Some(quality_pair),
+            };
+            serde_json::json!({"input": input})
         }
         Request::Inspect { input } => {
             use reth_unicity_b1::cbor::one;
