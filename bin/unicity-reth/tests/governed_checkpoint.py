@@ -29,7 +29,8 @@ qualifies the first two certified blocks and a compact checkpoint while the long
 including at least one proof-bearing block and a compact omission checkpoint.
 --case sparse independently replays a proof-bearing >=273 base and its child.
 --case timing --forwarding separately searches the configured per-record and
-election caps for the same finalized outcomes on copies of the captured parents.
+election reserves for the same finalized outcomes on copies of the captured
+parents. Build the node explicitly with --features checkpoint-test-hooks,forwarding-test-hooks.
 """
 
 import argparse
@@ -483,7 +484,15 @@ def measure_load(cfg, node, block):
             "module": f"0x{module[0]:040x}", "moduleCodeHash": f"0x{module[1]:064x}",
             "moduleGasBounds": module[6:14]}
     custody, = view(node, "CUSTODY()", parent, load["module"])
+    election, = view(node, "ELECTION()", parent, load["module"])
     load["custody"] = f"0x{custody:040x}"
+    load["election"] = f"0x{election:040x}"
+    load["runtimeCodeHashes"] = {
+        role: node.rpc("web3_sha3", node.rpc("eth_getCode", address, {"blockHash": parent, "requireCanonical": True}))
+        for role, address in (("registry", REGISTRY), ("seal", SEAL), ("adapter", load["module"]),
+                              ("custody", load["custody"]), ("election", load["election"]))
+    }
+    assert load["runtimeCodeHashes"]["adapter"] == load["moduleCodeHash"]
     assert view(node, "recordCursor()", parent, load["custody"]) == [before]
     if label == "timing-gap":
         assert state["acknowledged"] and state["caughtUp"]
@@ -620,7 +629,7 @@ def cgroup_limits(group, root=Path("/sys/fs/cgroup")):
     return {"cpuQuotaCores": min(cpus, default=None), "memoryMaxBytes": min(memory, default=None)}
 
 
-def timed_node(cfg, source, name, mode, action):
+def timed_node(cfg, source, name, mode, action, environment=()):
     """Clone a stopped preparation node; each measured stage gets its own process."""
     target = cfg.work / name
     # Sequential copies avoid concurrent DB work and excess disk usage. GNU cp
@@ -631,6 +640,8 @@ def timed_node(cfg, source, name, mode, action):
     if mode == "deployed":
         launcher = ["systemd-run", "--user", "--scope", "--quiet", f"--unit={scope}",
                     "-p", "CPUQuota=100%", "-p", f"MemoryMax={DEPLOYED_MEMORY}", "--"]
+    if environment:
+        launcher += ["env", *environment]
     node = cp.Node(cfg, name, target, extra=cfg.node_extra, launcher=launcher)
     try:
         began = time.perf_counter()
@@ -710,6 +721,8 @@ def minimum_matching_cap(maximum, matches):
     """Search positive caps; check the passing and failing adjacent values."""
     low, high = 0, maximum
     assert matches(high), "configured cap does not reproduce the reference block"
+    assert not matches(1), "calibration hook did not constrain a real forwarded call"
+    low = 1
     while high - low > 1:
         middle = (low + high) // 2
         if matches(middle):
@@ -717,36 +730,40 @@ def minimum_matching_cap(maximum, matches):
         else:
             low = middle
     assert matches(high)
-    if low:
-        assert not matches(low)
+    assert not matches(low)
     return high
 
 
 def calibrate_case(cfg, builder, follower, previous, block, report, save):
-    """Change one forwarding cap on disposable parent copies, separately from timing."""
+    """Constrain one real forwarded call on disposable parent copies."""
     load = measure_load(cfg, follower, block)
     builder.stop()
     follower.stop()
     election = block["check"] == "timing-service"
-    flag = "--unicity.elect-gas" if election else "--unicity.hook-record-gas"
-    maximum = cfg.elect_gas if election else cfg.record_gas
+    origin = block["info"]["origin"]
+    assert cp.H("inspect", input=previous["input"])["origin"] != origin
+    component = "election" if election else "records"
+    # record_gas is a profile reservation, not the gas forwarded to the record
+    # call. The calibration-only binary caps applyRootRecords itself, or the
+    # entire election budget including its gate/reader, at this exact origin.
+    reserved = cfg.elect_gas if election else cfg.records * cfg.record_gas
+    maximum = cfg.elect_gas if election else cfg.system
     result = {"case": block["check"], "block": block["hash"], "parent": previous["hash"],
-              "stateRoot": block["payload"]["stateRoot"], "flag": flag, "configuredCap": maximum,
+              "stateRoot": block["payload"]["stateRoot"], "component": component,
+              "configuredReserve": reserved, "searchUpperCap": maximum,
               "load": load, "probes": [], "minimumMatchingCap": None}
     report["measurements"].append(result)
     save()
 
     def matches(cap):
-        variant = copy.copy(cfg)
-        variant.unicity = [f"{flag}={cap}" if arg.startswith(flag + "=") else arg for arg in cfg.unicity]
-        assert variant.unicity != cfg.unicity or cap == maximum
+        environment = (f"UNICITY_TEST_FORWARDING_CAP={origin}:{component}:{cap}",)
         probe = {"cap": cap}
         result["probes"].append(probe)
         name = f"forward-{block['check']}-{len(result['probes'])}"
 
         def attempt(node):
-            # Parent admission itself must succeed at the trial cap. An admission
-            # error is an inconclusive trial, never evidence of a child threshold.
+            # The cap is scoped to the child origin. Parent admission is ordinary
+            # authenticated replay at the pinned budgets; any error aborts the search.
             node.admit(previous)
             status = node.engine("engine_newPayloadWithSealV1", block["payload"], [],
                                  block["beaconRoot"], block["companion"])
@@ -761,18 +778,15 @@ def calibrate_case(cfg, builder, follower, previous, block, report, save):
             return True
 
         try:
-            valid, _, _ = timed_node(variant, follower.datadir, name, "host", attempt)
+            valid, _, _ = timed_node(cfg, follower.datadir, name, "host", attempt, environment)
             return valid
         finally:
             save()
 
     minimum = minimum_matching_cap(maximum, matches)
     result["minimumMatchingCap"] = minimum
-    result["capReserve"] = maximum - minimum
-    if not election:
-        result["batchReservation"] = cfg.records * maximum
-        result["minimumMatchingBatchReservation"] = cfg.records * minimum
-        result["batchReservationReserve"] = cfg.records * (maximum - minimum)
+    result["capReserve"] = reserved - minimum
+    result["reserveAfter25Percent"] = reserved - (5 * minimum + 3) // 4
     save()
     for node in (builder, follower):
         start(node, cfg)
@@ -905,7 +919,7 @@ def run(source, work, case, timing, timing_profile="package-60m", forwarding=Fal
     if timing:
         report.update(samplesCollected=False, samples=measurements)
     if forwarding:
-        report.update(measurements=[], forwardingPassed=False)
+        report.update(measurements=[], forwardingMeasured=False, forwardingCapsSufficient=None)
 
     def save():
         report_path.write_text(json.dumps(report, indent=2) + "\n")
@@ -966,7 +980,9 @@ def run(source, work, case, timing, timing_profile="package-60m", forwarding=Fal
             assert report["samplesCollected"] and report["timeLimitPassed"]
         if forwarding:
             assert len(report["measurements"]) == 3 and all(m["minimumMatchingCap"] is not None for m in report["measurements"])
-            report["forwardingPassed"] = True
+            report["forwardingMeasured"] = True
+            report["forwardingCapsSufficient"] = all(m["capReserve"] >= 0 for m in report["measurements"])
+            assert report["forwardingCapsSufficient"], "a configured forwarding reserve is insufficient"
         cp.log("GOVERNED", case.upper(), "PASSED", len(blocks), "blocks")
     finally:
         save()

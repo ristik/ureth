@@ -302,6 +302,8 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(calls[-2:], [73, 72])
         with self.assertRaises(AssertionError):
             gc.minimum_matching_cap(100, lambda _: False)
+        with self.assertRaises(AssertionError):
+            gc.minimum_matching_cap(100, lambda _: True)
 
     def test_primary_boundary_requires_actual_healthy_installation_and_changes(self):
         cfg = SimpleNamespace(ordinary=60_000_000, system=230_000_000, records=16,
