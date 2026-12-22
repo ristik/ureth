@@ -12,7 +12,11 @@ mod tests;
 pub use codec::{Assignment, Member, Pair};
 pub use envelope::{BuildReply, SealBuildInput, SealCompanion};
 
-use crate::{encode_technical, sha256, RootInputV2};
+use crate::{
+    encode_technical, sha256,
+    wire::{decode_technical, CanonicalCborError, Decoder},
+    RootInputV2,
+};
 use alloy_primitives::{Bytes, B256};
 use alloy_sol_types::{sol, SolValue};
 use codec::Record;
@@ -217,15 +221,35 @@ impl SealCompanion {
 
 fn execute(input: Input<'_>, mut host: impl SystemHook) -> Result<bool, Error> {
     let (root, pair) = input.decode()?;
-    let tr = &root.technical;
-    if tr.round == 0 || !(1..=128).contains(&tr.leader.len()) {
+    // On replay the supplied witness has its own canonicality and statistics checks.
+    // A build has only the embedded record until Go attaches the UC and TR.
+    let witness;
+    let tr = match input.route {
+        Route::Build(_) => &root.technical,
+        Route::Sealed { tr, .. } => {
+            let mut reader = Decoder::new(tr);
+            witness = decode_technical(&mut reader).map_err(|e| {
+                Error::TrHash(match e {
+                    CanonicalCborError::InvalidUtf8 => Reason::Bounds,
+                    CanonicalCborError::WrongByteStringLength { .. } => Reason::Length,
+                    other => other.into(),
+                })
+            })?;
+            reader.finish().map_err(|e| Error::TrHash(e.into()))?;
+            &witness
+        }
+    };
+    if tr.leader.len() > 128 {
+        return Err(Error::TrHash(Reason::Length))
+    }
+    if tr.round == 0 || tr.leader.is_empty() {
         return Err(Error::TrHash(Reason::Bounds))
     }
     if pair.as_ref().is_some_and(|p| p.stat_hash() != tr.stat_hash) {
         return Err(Error::StatHash)
     }
     let mut encoded = Vec::new();
-    encode_technical(&mut encoded, tr);
+    encode_technical(&mut encoded, &root.technical);
     let hash = sha256(&encoded);
     if hash != root.origin.tr_hash {
         return Err(Error::TrHash(Reason::Mismatch))

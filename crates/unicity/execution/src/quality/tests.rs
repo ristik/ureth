@@ -440,6 +440,36 @@ fn strict_governed_envelopes_cannot_cross_routes() {
 }
 
 #[test]
+fn sealed_witness_is_checked_before_the_origin_and_uc() {
+    let (raw, root, history) = genesis();
+    let mut trailing = Vec::new();
+    encode_technical(&mut trailing, &root.technical);
+    trailing.push(0);
+    let mut changed = root.technical.clone();
+    changed.stat_hash = B256::ZERO;
+    let mut wrong_stat = Vec::new();
+    encode_technical(&mut wrong_stat, &changed);
+    changed.stat_hash = root.technical.stat_hash;
+    changed.round += 1;
+    let mut wrong_round = Vec::new();
+    encode_technical(&mut wrong_round, &changed);
+    for (bytes, expected) in [
+        (trailing, Error::TrHash(Reason::Canonical)),
+        (wrong_stat, Error::StatHash),
+        (wrong_round, Error::TrHash(Reason::Mismatch)),
+    ] {
+        let mut data = sealed(&root, Some(&raw));
+        data["witnesses"][1] = json!(Bytes::from(bytes));
+        let input: SealCompanion = serde_json::from_value(data).unwrap();
+        let mut log = Log::default();
+        let host = Stub::new(&mut log, &root, history.clone(), 2);
+        assert_eq!(input.execute(host), Err(expected));
+        assert!(!log.opened);
+        assert_eq!((log.gates, log.entries), (0, 0));
+    }
+}
+
+#[test]
 fn first_refusal_precedes_authentication_gate_and_containment() {
     let (raw, root, history) = genesis();
     let mut log = Log::default();
@@ -468,7 +498,7 @@ fn first_refusal_precedes_authentication_gate_and_containment() {
     let swapped: SealCompanion = serde_json::from_value(canonical).unwrap();
     assert_eq!(
         swapped.execute(Stub::new(&mut log, &root, history.clone(), 2)),
-        Err(Error::TrHash(Reason::Mismatch))
+        Err(Error::TrHash(Reason::Canonical))
     );
     let mut stub = Stub::new(&mut log, &root, history.clone(), 2);
     stub.uc_hash = B256::ZERO;

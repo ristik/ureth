@@ -148,7 +148,19 @@ fn run(input: &Value, expected: &Value) -> Result<(), Error> {
     root.technical.epoch = root.authorized_epoch;
     root.technical.leader = input["bindings"][0]["evmNodeID"].as_str().unwrap().into();
     root.technical.fee_hash = B256::ZERO;
-    let tr = if auth["tr"].is_null() { &expected["tr"] } else { &auth["tr"] };
+    // An override changes only the wire witness. Decode it in the sealed reader.
+    if !auth["tr"].is_null() {
+        root.origin.tr_hash = technical_record_hash(&root.technical);
+        let mut data = sealed(&root, Some(&raw));
+        data["witnesses"][1] = auth["tr"].clone();
+        let companion: SealCompanion = serde_json::from_value(data).unwrap();
+        let mut log = Log::default();
+        let result = companion.execute(Stub::new(&mut log, &root, history(input), 2));
+        assert!(!log.opened);
+        assert_eq!((log.gates, log.entries), (0, 0));
+        return result
+    }
+    let tr = &expected["tr"];
     if !tr.is_null() {
         let bytes = binary(tr);
         let mut reader = wire::Decoder::new(&bytes);
@@ -190,7 +202,7 @@ fn run(input: &Value, expected: &Value) -> Result<(), Error> {
 fn shared_validator_quality_vectors() {
     assert_eq!(
         sha256(MANIFEST),
-        b256!("80fa74eb55e2acc9e379a406bdee2933bbf7ca54baaef644edc9a37d3c45446d")
+        b256!("af2cb34d3cc5ddd2466d6c99081c22b2643d1d67bae3ce063d791a6494a0e713")
     );
     let manifest: Value = serde_json::from_slice(MANIFEST).unwrap();
     assert_eq!(manifest["modelCommit"], "fa1c9977cebd02b7808c8e6211d339aa11da2205");
@@ -218,6 +230,7 @@ fn shared_validator_quality_vectors() {
             Err(Error::Frame(Reason::Length)) => ("frame", "length"),
             Err(Error::Record(Reason::Canonical)) => ("record", "canonical"),
             Err(Error::Record(Reason::Bounds)) => ("record", "bounds"),
+            Err(Error::TrHash(Reason::Canonical)) => ("trHash", "canonical"),
             Err(Error::StatHash) => ("statHash", "mismatch"),
             Err(Error::Context(Reason::Mismatch)) => ("context", "mismatch"),
             Err(Error::Context(Reason::Bounds)) => ("context", "bounds"),
