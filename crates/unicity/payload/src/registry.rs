@@ -148,6 +148,11 @@ impl SealJobRegistry {
             .and_then(|job| job.pair_binding)
     }
 
+    /// Resolve all fields together. An eviction cannot mix two attempts in a single reply.
+    pub(crate) fn snapshot(&self, payload_id: &PayloadId) -> Option<ResolvedPayloadJob> {
+        self.lock().jobs.iter().find(|job| job.payload_id == *payload_id).cloned()
+    }
+
     /// Installs `job`, accepting an identical retry without replacing the existing job.
     ///
     /// If the registry is full, the entry of the lowest block number is evicted first. Eviction

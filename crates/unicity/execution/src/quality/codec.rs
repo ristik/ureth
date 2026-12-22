@@ -20,6 +20,7 @@ pub(super) const MAX_PAIR: usize = 848;
 pub struct Pair<'a> {
     pub(super) raw: &'a [u8],
     previous_end: usize,
+    #[cfg(test)]
     pub(super) previous: Record,
     pub(super) current: Record,
 }
@@ -37,7 +38,15 @@ impl<'a> Pair<'a> {
         }
         let previous = Record::decode(&raw[2..previous_end]).map_err(Error::Record)?;
         let current = Record::decode(&raw[previous_end..]).map_err(Error::Record)?;
-        Ok(Self { raw, previous_end, previous, current })
+        #[cfg(not(test))]
+        drop(previous);
+        Ok(Self {
+            raw,
+            previous_end,
+            #[cfg(test)]
+            previous,
+            current,
+        })
     }
 
     /// The length prefix belongs only to the transport.
@@ -138,6 +147,7 @@ impl Assignment {
 
 #[derive(Debug)]
 pub(super) struct Record {
+    #[cfg(test)]
     pub counters: [u64; 7],
     pub profile: u8,
     pub root_epoch: u64,
@@ -221,6 +231,7 @@ impl Record {
             rows.push(item);
         }
         Ok(Self {
+            #[cfg(test)]
             counters,
             profile,
             samples,

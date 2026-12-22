@@ -1,18 +1,13 @@
-//! The mandatory records hook (briefs/p85-pr1c-control-records.md section 6, step 1).
+//! Ordered system calls for records and election.
 //!
-//! After finalize and the stock EIP-4788 call, the block reads custody's record cursor and the
-//! registry's record count and target, and when the registry holds more records than custody has
-//! applied it makes exactly one `applyRootRecords(min(H, available))` call, then requires the
-//! cursor to have advanced by exactly that amount. Every read and the call run under the EVM
-//! meter from the system budget that import and finalize left; their gross gas is `G_hooks`, which
-//! joins the system total and stays out of the outcome commitment. An unexpected revert, a cursor
-//! that does not advance, an out-of-gas call or an inconsistent registry invalidates the block.
-//!
-//! Activation and election (steps 2 to 4) are not here: their contracts do not exist yet. The hook
-//! never loops and never retries with a smaller batch.
+//! Governed blocks apply one bounded batch after seal imports, read the installed
+//! roster and prepare one gate. The matching consuming call must finish before
+//! finalize. The legacy profile keeps its post-finalize ordering. A failed call,
+//! short budget or inconsistent cursor invalidates the block without a retry.
 
-use crate::{ExecutionError, SEAL_REGISTRY, SYSTEM_CALLER};
+use crate::{quality, ExecutionError, SEAL_REGISTRY, SYSTEM_CALLER};
 use alloy_primitives::{Address, Bytes, B256, U256};
+use alloy_sol_types::SolCall;
 use revm::{
     context::{BlockEnv, TxEnv},
     context_interface::{Block, ContextSetters, ContextTr, JournalTr},
@@ -100,10 +95,7 @@ impl HookEnv {
     }
 }
 
-/// The mandatory hooks a profile pins: the records hook (the custody contract, `H_records` and the
-/// gross gas reserved for applying one record; zero custody means a chain without it) and the
-/// election hook (the election module and the gross gas reserved for one `elect` call; zero
-/// election means a chain without it).
+/// The profile pins the two call targets, record batch and gas allowances.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RecordsHook {
     /// The custody contract the records are applied to.
@@ -112,11 +104,9 @@ pub struct RecordsHook {
     pub h_records: u32,
     /// Gross gas reserved for applying one record.
     pub record_gas: u64,
-    /// The election module whose `elect(origin)` the block's hook calls after the records are
-    /// applied.
+    /// Election target. Governed profiles use the validator registry for both calls.
     pub election: Address,
-    /// Gross gas reserved for the `elect` call, sized for the profile's worst case on a threshold
-    /// block.
+    /// Gross allowance including roster reads, gate, evidence and the consuming call.
     pub elect_gas: u64,
 }
 
@@ -158,6 +148,8 @@ pub enum HookError {
         /// Custody's `limits.maxBatch`.
         max_batch: u64,
     },
+    /// An error outside election containment invalidates the block.
+    Quality(quality::Error),
     /// The system budget cannot pay for the next call.
     Budget,
 }
@@ -165,6 +157,16 @@ pub enum HookError {
 /// What the hook did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HookOutcome {
+    /// The prepared registry path for a governed block.
+    pub path: Option<u8>,
+    /// Gross records gas, including the cursor reads.
+    pub records_gas: u64,
+    /// Gross roster and binding reads before the gate.
+    pub assignment_gas: u64,
+    /// Gross gate call cost.
+    pub gate_gas: u64,
+    /// Charged only for a service assessment.
+    pub reader_gas: u64,
     /// Gross gas of every read and the call.
     pub gas_spent: u64,
     /// Records applied (zero when custody was caught up).
@@ -244,10 +246,7 @@ where
     run_hooks(db, hook, env, B256::ZERO, budget)
 }
 
-/// Runs the mandatory hooks on `db` within `budget` gross gas (the system budget import and
-/// finalize left), in the approved order: the records hook (step 1), then the election (step 4)
-/// with the block's authenticated root origin identity. Activation (step 3) has no module until
-/// governance exists: a profile without one makes no call.
+/// Run a legacy records batch and optional election within the remaining system budget.
 pub fn run_hooks<DB>(
     db: &mut DB,
     hook: &RecordsHook,
@@ -258,7 +257,27 @@ pub fn run_hooks<DB>(
 where
     DB: Database + DatabaseCommit,
 {
+    run_ordered(db, hook, env, origin, budget, None)
+}
+
+pub(crate) fn run_ordered<DB>(
+    db: &mut DB,
+    hook: &RecordsHook,
+    env: &HookEnv,
+    origin: B256,
+    budget: u64,
+    governed: Option<(&crate::RootInputV2, &quality::Job)>,
+) -> Result<HookOutcome, ExecutionError>
+where
+    DB: Database + DatabaseCommit,
+{
     let hook_err = ExecutionError::Hook;
+    let invalid = |e| hook_err(HookError::Quality(e));
+    if governed.is_some() &&
+        (hook.custody != crate::VALIDATOR_REGISTRY || hook.election != crate::VALIDATOR_REGISTRY)
+    {
+        return Err(hook_err(HookError::Profile("governed hook requires the validator registry")))
+    }
     hook.validate().map_err(hook_err)?;
     if !hook.enabled() {
         return Ok(HookOutcome::default());
@@ -362,20 +381,73 @@ where
     // never reverts for a chain-state reason (a failed election is a stored NoCandidate); a call
     // that errors, reverts or runs out of the reserved gas invalidates the block, as for the
     // records.
+    let mut usage = HookOutcome { records_gas: spent, applied, ..Default::default() };
     let elected = if hook.election_enabled() {
         limit = budget.min(spent.saturating_add(hook.elect_gas));
-        let mut data = ELECT.to_vec();
-        data.extend_from_slice(origin.as_slice());
+        let ordinary = || [ELECT.as_slice(), origin.as_slice()].concat();
+        let mut decision = None;
+        let data = if let Some((root, job)) = governed {
+            // These reads run on both paths even when replay has no pair. Build-only
+            // availability must never change gasUsed or the post-state.
+            let pair = job.verify(root).map_err(invalid)?;
+            let roster = quality::live_assignment(root, |target, data| {
+                Ok(call!("quality assignment", target, &data, false))
+            })?;
+            usage.assignment_gas = spent - usage.records_gas;
+            if let Some(p) = &pair {
+                if p.profile() != roster.profile {
+                    return Err(invalid(quality::Error::Context(quality::Reason::Mismatch)))
+                }
+                p.check_current(root, &roster.installed).map_err(invalid)?;
+            }
+            let request = quality::qualityGateCall { origin }.abi_encode();
+            let raw = call!("qualityGate", hook.election, &request, true);
+            let gate = quality::Gate::checked(&raw, root).map_err(invalid)?;
+            usage.gate_gas = spent - usage.records_gas - usage.assignment_gas;
+            usage.path = Some(gate.path);
+            if roster.acknowledged != gate.acknowledgedDigest ||
+                roster.count != usize::from(gate.n) ||
+                (!roster.caught_up && gate.path != 0) ||
+                ((gate.required || gate.profile != 0) && gate.profile != roster.profile)
+            {
+                return Err(invalid(quality::Error::Gate(quality::Reason::Mismatch)))
+            }
+            job.check_presence(gate.required).map_err(invalid)?;
+            decision = Some(gate.path);
+            if gate.required {
+                let mut remaining =
+                    limit.checked_sub(spent).ok_or_else(|| hook_err(HookError::Budget))?;
+                let evidence = quality::read_validator_quality(
+                    origin,
+                    root,
+                    pair.ok_or_else(|| invalid(quality::Error::Proof(quality::Reason::Missing)))?,
+                    &gate,
+                    &mut remaining,
+                )
+                .map_err(invalid)?;
+                usage.reader_gas = limit - remaining - spent;
+                spent = limit - remaining;
+                quality::electWithQualityCall { origin, evidence }.abi_encode()
+            } else {
+                ordinary()
+            }
+        } else {
+            ordinary()
+        };
         let out = call!("elect", hook.election, &data, true);
         let outcome = word("elect", out).map_err(hook_err)?;
         if outcome > 3 {
             return Err(hook_err(HookError::BadOutcome(outcome)));
         }
+        if let Some(path) = decision {
+            quality::check_outcome(path, quality::Completion::Outcome(outcome as u8))
+                .map_err(invalid)?;
+        }
         Some(outcome as u8)
     } else {
         None
     };
-    Ok(HookOutcome { gas_spent: spent, applied, elected })
+    Ok(HookOutcome { gas_spent: spent, elected, ..usage })
 }
 
 #[cfg(test)]

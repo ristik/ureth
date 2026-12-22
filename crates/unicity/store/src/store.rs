@@ -246,6 +246,22 @@ impl CompanionStore {
         // drop the old index entry first so no stale `by_number` key survives.
         if let Some(existing) = txn.get::<Vec<u8>>(self.companions.dbi(), block_hash.as_slice())? {
             let old_number = stored_number(&existing)?;
+            let previous = decode(&existing[NUMBER_LEN..])?;
+            if previous.quality_proof != companion.quality_proof {
+                return Err(StoreError::MalformedRecord("conflicting quality proof for block"))
+            }
+            // A late getPayload retry must not replace the locally bound sealed
+            // companion with an unwitnessed build reply.
+            if previous.witnesses.len() == 2 && companion.witnesses.is_empty() {
+                if old_number != block_number ||
+                    previous.root_input != companion.root_input ||
+                    previous.b1_update != companion.b1_update ||
+                    previous.records != companion.records
+                {
+                    return Err(StoreError::MalformedRecord("conflicting build retry"))
+                }
+                return Ok(())
+            }
             if old_number != block_number {
                 txn.del(self.by_number.dbi(), index_key(old_number, &block_hash), None)?;
             }
@@ -483,6 +499,7 @@ mod tests {
     fn a_full_store_resumes_writing_after_its_map_grows() -> Result<(), StoreError> {
         let dir = tempfile::tempdir()?;
         let companion = SealCompanion {
+            quality_proof: None,
             root_input: Bytes::new(),
             b1_update: Bytes::new(),
             records: Bytes::new(),

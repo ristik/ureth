@@ -22,8 +22,7 @@
 //! sequence and the exact parent snapshot remain caller prerequisites as the crate docs state, and
 //! this module adds no verdict over them.
 //!
-//! Nothing here is registered, advertised or reachable from a node. The module is a library
-//! boundary only.
+//! Engine admission and replay use the same canonical decoder.
 
 use crate::{
     block::{BlockAccountingError, BlockProfile},
@@ -34,7 +33,7 @@ use crate::{
 use alloy_consensus::Header;
 use alloy_primitives::{Address, Bytes, B256};
 use reth_primitives_traits::SealedHeader;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// Maximum encoded size of one compact EVM transition body in `D[]`.
 pub const MAX_EPOCH_TRANSITION_BYTES: usize = 16 * 1024;
@@ -58,9 +57,12 @@ pub const MAX_LEADER_BYTES: usize = 256;
 /// [`SealBuildInput::decode_root_input`] to get a validated [`RootInputV2`]. `transitions` repeats
 /// the committed-body array inside root input; decoding refuses any mismatch. The caller still
 /// authenticates the transition bodies before execution.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SealBuildInput {
+    /// Framed validator records. Omission is distinct from an empty or null value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quality_pair: Option<Bytes>,
     /// Canonical CBOR bytes for one root input.
     pub root_input: Bytes,
     /// Byte-for-byte copy of root input's committed transition array.
@@ -105,13 +107,14 @@ impl SealBuildInput {
 /// Import-path parameter `sealCompanion = { rootInput, witnesses, provenance }`.
 ///
 /// This is the JSON envelope carried by `engine_newPayloadWithSealV1`. `witnesses` is opaque to
-/// this crate: the certificate binding and the authenticated transition sequence are verified by
-/// the caller. `provenance` records where the companion came from as the design's
-/// `"build" | "newPayload" | "devp2p" | "reexec"` label; this type does not enforce that set
-/// because the label is not a commitment field.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// legacy profiles. Governed admission checks the UC projection and exact TR before replay.
+/// The provenance label is outside the commitment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SealCompanion {
+    /// Framed validator records. Omission is distinct from an empty or null value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quality_proof: Option<Bytes>,
     /// Canonical CBOR bytes for one root input.
     pub root_input: Bytes,
     /// Canonical B1 update bytes whose `SHA-256` the root input commits to. They are retained
@@ -124,7 +127,7 @@ pub struct SealCompanion {
     /// produced for the exact block this companion accompanies. It is retained with the
     /// companion, so recovery re-checks the same binding rather than trusting the stored input.
     pub pair_binding: Bytes,
-    /// Authentication witness byte strings; opaque to this crate.
+    /// Governed sealed input requires the canonical authorizing UC and TR, in order.
     pub witnesses: Vec<Bytes>,
     /// Companion provenance label.
     pub provenance: String,
@@ -980,6 +983,7 @@ mod tests {
     #[test]
     fn seal_build_input_round_trips_as_json() {
         let value = SealBuildInput {
+            quality_pair: None,
             root_input: sample().canonical_cbor().unwrap().into(),
             transitions: vec![],
             b1_update: Bytes::from_static(SAMPLE_UPDATE),
@@ -995,6 +999,7 @@ mod tests {
     #[test]
     fn build_transition_envelope_must_match_committed_root_input() {
         let value = SealBuildInput {
+            quality_pair: None,
             root_input: sample().canonical_cbor().unwrap().into(),
             transitions: vec![Bytes::from(vec![0xaa])],
             b1_update: Bytes::from_static(SAMPLE_UPDATE),
@@ -1014,6 +1019,7 @@ mod tests {
         let mismatch =
             CanonicalCborError::InvalidRootInput("B1 update does not hash to the committed value");
         let build = SealBuildInput {
+            quality_pair: None,
             root_input: sample().canonical_cbor().unwrap().into(),
             transitions: vec![],
             b1_update: Bytes::from_static(b"another update"),
@@ -1022,6 +1028,7 @@ mod tests {
         };
         assert_eq!(build.decode_root_input(), Err(mismatch.clone()));
         let companion = SealCompanion {
+            quality_proof: None,
             root_input: sample().canonical_cbor().unwrap().into(),
             b1_update: Bytes::new(),
             records: Bytes::from_static(SAMPLE_RECORDS),
@@ -1060,6 +1067,7 @@ mod tests {
             "root-record import does not hash to the committed value",
         );
         let build = SealBuildInput {
+            quality_pair: None,
             root_input: sample().canonical_cbor().unwrap().into(),
             transitions: vec![],
             b1_update: Bytes::from_static(SAMPLE_UPDATE),
@@ -1068,6 +1076,7 @@ mod tests {
         };
         assert_eq!(build.decode_root_input(), Err(mismatch.clone()));
         let companion = SealCompanion {
+            quality_proof: None,
             root_input: sample().canonical_cbor().unwrap().into(),
             b1_update: Bytes::from_static(SAMPLE_UPDATE),
             records: Bytes::new(),
@@ -1093,6 +1102,7 @@ mod tests {
     #[test]
     fn seal_companion_round_trips_as_json() {
         let value = SealCompanion {
+            quality_proof: None,
             root_input: sample().canonical_cbor().unwrap().into(),
             b1_update: Bytes::from_static(SAMPLE_UPDATE),
             records: Bytes::from_static(SAMPLE_RECORDS),
@@ -1173,6 +1183,7 @@ mod tests {
     #[test]
     fn non_canonical_nested_root_inputs_are_refused_through_the_envelope() {
         let build = SealBuildInput {
+            quality_pair: None,
             root_input: vec![0x80].into(),
             transitions: vec![],
             b1_update: Bytes::new(),
@@ -1185,6 +1196,7 @@ mod tests {
         );
 
         let companion = SealCompanion {
+            quality_proof: None,
             root_input: vec![0x01].into(),
             b1_update: Bytes::new(),
             records: Bytes::from_static(SAMPLE_RECORDS),
@@ -1292,6 +1304,7 @@ mod tests {
     #[test]
     fn the_build_envelope_refuses_more_transitions_than_the_profile_carries() {
         let build = SealBuildInput {
+            quality_pair: None,
             root_input: encoded_sample().into(),
             transitions: vec![vec![1].into(), vec![2].into()],
             b1_update: Bytes::from_static(SAMPLE_UPDATE),
@@ -1312,6 +1325,39 @@ mod tests {
         format!(
             r#"{{"rootInput":"0x80","b1Update":"0x80","records":"0x80","transitions":[],"pairBinding":"0x80"{extra}}}"#
         )
+    }
+
+    #[test]
+    fn quality_fields_are_bounded_and_route_specific() {
+        let build = |extra: &str| serde_json::from_str::<SealBuildInput>(&envelope_json(extra));
+        let sealed = |extra: &str| {
+            serde_json::from_str::<SealCompanion>(
+                &envelope_json(extra)
+                    .replace(r#""transitions":[]"#, r#""witnesses":[],"provenance":"peer""#),
+            )
+        };
+        assert!(serde_json::from_str::<SealBuildInput>(r#"[null,"0x80",[],"0x80","0x80","0x80"]"#)
+            .is_err());
+        assert!(serde_json::from_str::<SealCompanion>(
+            r#"[null,"0x80","0x80","0x80","0x80",[],"build"]"#
+        )
+        .is_err());
+        assert!(serde_json::from_str::<SealBuildInput>(&envelope_json("").replace("0x80", "80"))
+            .is_err());
+        for n in [0, 301, 302, 848, 849] {
+            let bytes = "ab".repeat(n);
+            let pair = format!(r#","qualityPair":"0x{bytes}""#);
+            let proof = format!(r#","qualityProof":"0x{bytes}""#);
+            let valid = (302..=848).contains(&n);
+            assert_eq!(build(&pair).is_ok(), valid);
+            assert_eq!(sealed(&proof).is_ok(), valid);
+            assert!(build(&proof).is_err());
+            assert!(sealed(&pair).is_err());
+            assert!(build(&pair.repeat(2)).is_err());
+            assert!(sealed(&proof.repeat(2)).is_err());
+        }
+        assert!(build(r#","qualityPair":null"#).is_err());
+        assert!(sealed(r#","qualityProof":null"#).is_err());
     }
 
     #[test]

@@ -218,6 +218,8 @@ where
     let RetainedBlock { hash, root, parent, companion, .. } =
         check_retained(provider, store, seal, genesis, number)?;
     eyre::ensure!(hash == block.hash(), "RPC replay block is no longer canonical");
+    let quality =
+        crate::rpc::sealed_quality(&chain, &root, &companion).map_err(eyre::Report::msg)?;
     let b1 = B1Job { context: seal.b1, update: companion.b1_update, records: companion.records };
     let fees = fee_state(provider, &chain, parent.hash(), seal)?;
     let child = fees.for_block(number);
@@ -250,7 +252,7 @@ where
         )
     }
     .map_err(|error| eyre::eyre!("RPC replay input refused: {error:?}"))?;
-    Ok(crate::rules_head::with_parent_spec(provider, parent.hash(), bound)?)
+    Ok(crate::rules_head::with_parent_spec(provider, parent.hash(), bound.with_quality(quality))?)
 }
 
 fn rpc_accounting_from_receipts(
@@ -363,8 +365,12 @@ pub fn admit_recovered_head<P>(
     limit: u64,
 ) -> eyre::Result<()>
 where
-    P: BlockReader<Block = Block, Header = Header, Transaction = TransactionSigned>
-        + ChainSpecProvider<ChainSpec = ChainSpec>
+    P: BlockReader<
+            Block = Block,
+            Header = Header,
+            Transaction = TransactionSigned,
+            Receipt = Receipt,
+        > + ChainSpecProvider<ChainSpec = ChainSpec>
         + StateProviderFactory,
 {
     let head = provider.best_block_number()?;
@@ -398,7 +404,17 @@ where
     // Only now is any cached or replayed accounting consulted.
     let profile = block_profile(provider, &chain, &retained.header, seal.profile)?;
     let cached = tokens.restore_exact(&retained.header, chain.chain().id(), genesis, profile)?;
-    if cached.is_none() {
+    if let Some(token) = cached {
+        if crate::rpc::governed(&chain) {
+            // A sparse checkpoint can lack the preceding token. Re-execute against the
+            // parent state and receipts, even when the head gas split is already cached.
+            let verified = derive_base_accounting(provider, store, seal, head)?;
+            eyre::ensure!(
+                verified.accounting == token.for_local_storage(),
+                "cached accounting differs from replay at {head}"
+            );
+        }
+    } else {
         repair_accounting(provider, store, tokens, seal, head, limit)?;
     }
     // The head's own token must outlive the restoration of the window behind it: every restore
@@ -457,6 +473,8 @@ where
     for number in anchor + 1..=target {
         let RetainedBlock { hash, root, parent, companion, .. } =
             check_retained(provider, store, seal, genesis, number)?;
+        let quality =
+            crate::rpc::sealed_quality(&chain, &root, &companion).map_err(eyre::Report::msg)?;
         let b1 = B1Job { context: b1, update: companion.b1_update, records: companion.records };
         let parent_hash = parent.hash();
         let block = provider
@@ -491,7 +509,11 @@ where
             )
         }
         .map_err(|error| eyre::eyre!("parent accounting binding failed at {number}: {error:?}"))?;
-        let bound = crate::rules_head::with_parent_spec(provider, parent_hash, bound)?;
+        let bound = crate::rules_head::with_parent_spec(
+            provider,
+            parent_hash,
+            bound.with_quality(quality),
+        )?;
         let state = provider.state_by_block_hash(parent_hash)?;
         let config =
             UnicityEvmConfig::new(unicity_eth_config(chain.clone(), &pin_context), Arc::new(bound));

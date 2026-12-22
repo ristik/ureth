@@ -7,7 +7,7 @@ use crate::{
     },
     derive_beacon_root, derive_prev_randao, derive_timestamp,
     evm_factory::{UnicityEvmFactory, UnicityInnerEvmConfig},
-    execute_registry_transition_on_db,
+    transition_with_hook,
     update::B1Job,
     ExecutionConfig, RootInputV2, UpdateInput, SYSTEM_CALLER,
 };
@@ -69,6 +69,7 @@ pub struct BoundExecutionInput {
     parent_execution: ParentExecutionOutcome,
     fee_collector: Address,
     b1: B1Job,
+    quality: Option<crate::quality::Job>,
     /// The rule resolver every site of this job asks (the process-wide one by default).
     rules: crate::rules::UnicityRules,
     /// The EVM spec the job's environment runs under, resolved from the parent state by
@@ -79,6 +80,12 @@ pub struct BoundExecutionInput {
 }
 
 impl BoundExecutionInput {
+    /// Attach only after checking the local pair binding and parent.
+    pub fn with_quality(mut self, job: Option<crate::quality::Job>) -> Self {
+        self.quality = job;
+        self
+    }
+
     /// The same job resolved by `rules` instead of the process-wide resolver (tests, embedders).
     /// A spec resolved under the previous resolver is dropped; resolve it again with
     /// [`Self::with_parent_spec`].
@@ -162,6 +169,7 @@ impl BoundExecutionInput {
             parent_execution,
             fee_collector,
             b1,
+            quality: None,
             rules: crate::rules::UnicityRules::global(),
             spec: None,
         })
@@ -215,6 +223,7 @@ impl BoundExecutionInput {
             parent_execution: completed.0,
             fee_collector,
             b1,
+            quality: None,
             rules: crate::rules::UnicityRules::global(),
             spec: None,
         })
@@ -223,6 +232,11 @@ impl BoundExecutionInput {
     /// Returns the authenticated structured input this immutable job is bound to.
     pub fn root_input(&self) -> &RootInputV2 {
         &self.input
+    }
+
+    /// Validator evidence supplied to this exact execution job.
+    pub const fn quality_job(&self) -> Option<&crate::quality::Job> {
+        self.quality.as_ref()
     }
 
     /// Returns the exact committed update bytes and pinned B1 bindings of this job.
@@ -617,6 +631,11 @@ impl UnicityEvmConfig {
         self.bound.profile.ordinary_capacity().ok()
     }
 
+    /// Validator evidence supplied to this exact execution job.
+    pub fn quality_job(&self) -> Option<&crate::quality::Job> {
+        self.bound.quality.as_ref()
+    }
+
     /// Returns the exact committed update bytes this immutable job executes.
     pub fn b1_update(&self) -> &[u8] {
         &self.bound.b1.update
@@ -833,7 +852,10 @@ where
             )));
         }
         bound.profile.validate().map_err(|e| BlockExecutionError::msg(format!("{e:?}")))?;
-        let result = execute_registry_transition_on_db(
+        let hook_env = crate::hook::HookEnv::from_evm(&self.inner.evm)
+            .with_root_epoch(bound.input.origin.root_epoch)
+            .with_rules(bound.rules.clone());
+        let result = transition_with_hook(
             &bound.input,
             UpdateInput {
                 bytes: &bound.b1.update,
@@ -843,32 +865,35 @@ where
             self.inner.evm.db_mut(),
             &bound.rules,
             ExecutionConfig { system_gas_limit: bound.profile.system_gas, b1: bound.b1.context },
+            bound.quality.as_ref().map(|job| (&hook_env, job)),
         )
         .map_err(|e| BlockExecutionError::msg(format!("{e:?}")))?;
 
         // Approved ordering: the stock Cancun EIP-4788 call follows finalize. Its gas is excluded
         // from both system and ordinary accounting. EIP-2935 is inactive in the bounded profile.
         self.inner.apply_pre_execution_changes()?;
-        // The mandatory records hook follows EIP-4788. Its gross gas joins the system total (and so
+        // The legacy records hook follows EIP-4788. Its gross gas joins the system total (and so
         // header gasUsed and the parent's recovered ordinary gas) but not the outcome commitment,
         // which finalize wrote before it ran.
         let mut system = result.total_gas_spent;
         let hook = bound.b1.context.hook;
-        if hook.enabled() {
+        if hook.enabled() && bound.quality.is_none() {
             let remaining = bound.profile.system_gas.checked_sub(system).ok_or_else(|| {
                 BlockExecutionError::msg("system gas exhausted before the records hook")
             })?;
-            let env = crate::hook::HookEnv::from_evm(&self.inner.evm)
-                .with_root_epoch(bound.input.origin.root_epoch)
-                .with_rules(bound.rules.clone());
             // the election is called with the identity of the block's authenticated root origin
             let origin = bound
                 .input
                 .origin_identity()
                 .map_err(|e| BlockExecutionError::msg(format!("{e:?}")))?;
-            let outcome =
-                crate::hook::run_hooks(self.inner.evm.db_mut(), &hook, &env, origin, remaining)
-                    .map_err(|e| BlockExecutionError::msg(format!("{e:?}")))?;
+            let outcome = crate::hook::run_hooks(
+                self.inner.evm.db_mut(),
+                &hook,
+                &hook_env,
+                origin,
+                remaining,
+            )
+            .map_err(|e| BlockExecutionError::msg(format!("{e:?}")))?;
             system = system.checked_add(outcome.gas_spent).ok_or_else(|| {
                 BlockExecutionError::msg("system gas overflow after the records hook")
             })?;

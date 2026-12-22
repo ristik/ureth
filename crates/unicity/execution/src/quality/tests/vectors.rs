@@ -177,6 +177,9 @@ fn run(input: &Value, expected: &Value) -> Result<(), Error> {
     }
     root.origin.tr_hash = technical_record_hash(&root.technical);
     let history = history(input);
+    // Shared vectors also cover the paired Go node's history-dependent checks.
+    // Run that reference predicate only here, outside the execution reader.
+    pair.verify(&root, &history)?;
     let mut log = Log { gas: 169_568, ..Default::default() };
     let n = input["old"].as_array().unwrap().len() as u8;
     let mut host = Stub::new(&mut log, &root, history.clone(), 2);

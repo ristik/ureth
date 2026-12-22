@@ -185,10 +185,9 @@ impl SystemHook for Stub<'_> {
         Ok(self.opened)
     }
 
-    fn history(&self, hash: B256) -> Result<History, Reason> {
+    fn assignment(&mut self) -> Result<Assignment, Reason> {
         assert!(self.log.opened);
-        assert_eq!(hash, self.uc_hash);
-        Ok(self.history.clone())
+        Ok(self.history.current.assignment.clone())
     }
 
     fn quality_gate(&mut self, origin: B256) -> Result<Bytes, Reason> {
@@ -334,6 +333,18 @@ fn row_invariants_and_weight_checks_are_separate() {
 }
 
 #[test]
+fn execution_does_not_consult_local_history() {
+    let (raw, root, mut history) = genesis();
+    history.previous = context(7, 2);
+    history.known_pair = Some(Bytes::from_static(b"unrelated local history"));
+    assert!(Pair::decode(&raw).unwrap().verify(&root, &history).is_err());
+    let input: SealBuildInput = serde_json::from_value(build(&root, &raw)).unwrap();
+    let mut log = Log { gas: 88_832, ..Default::default() };
+    input.execute(Stub::new(&mut log, &root, history, 2)).unwrap();
+    assert_eq!(log.entries, 1);
+}
+
+#[test]
 fn only_service_emits_and_requires_the_identical_proof() {
     let (raw, root, history) = genesis();
     for path in 0..=4 {
@@ -379,8 +390,8 @@ fn strict_governed_envelopes_cannot_cross_routes() {
     let (raw, root, _) = genesis();
     let b = build(&root, &raw);
     let s = sealed(&root, Some(&raw));
-    assert!(serde_json::from_value::<wire::SealBuildInput>(b.clone()).is_err());
-    assert!(serde_json::from_value::<wire::SealCompanion>(s.clone()).is_err());
+    assert!(serde_json::from_value::<wire::SealBuildInput>(b.clone()).is_ok());
+    assert!(serde_json::from_value::<wire::SealCompanion>(s.clone()).is_ok());
     for (wire, field, other) in
         [(&b, "qualityPair", "qualityProof"), (&s, "qualityProof", "qualityPair")]
     {

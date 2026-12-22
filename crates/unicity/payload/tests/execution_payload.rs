@@ -1156,6 +1156,7 @@ fn seal_input(
     attrs: &UnicityPayloadAttributes,
 ) -> SealBuildInput {
     SealBuildInput {
+        quality_pair: None,
         root_input: root.canonical_cbor().unwrap().into(),
         transitions: root.transitions.iter().cloned().map(Into::into).collect(),
         b1_update: b1::job(root).update,
@@ -1168,6 +1169,7 @@ fn seal_input(
 fn import_companion(parent: &SealedHeader, root: &RootInputV2, block_hash: B256) -> SealCompanion {
     let binding = pair_binding(parent, root, ExpectedSubject::Import { block_hash });
     SealCompanion {
+        quality_proof: None,
         root_input: root.canonical_cbor().unwrap().into(),
         b1_update: b1::job(root).update,
         records: b1::job(root).records,
@@ -1182,6 +1184,7 @@ fn seal_build_rejects_non_canonical_root_input_as_invalid() {
     let (client, _parent, _root, attrs, context, validator) = seal_fixture();
     let state = ForkchoiceState::same_hash(genesis_hash());
     let bad = SealBuildInput {
+        quality_pair: None,
         root_input: vec![0x80].into(),
         transitions: vec![],
         b1_update: Default::default(),
@@ -1675,6 +1678,7 @@ async fn capture_route_history_with_paid_tx(
             &forkchoice,
             Some(&attrs),
             &SealBuildInput {
+                quality_pair: None,
                 root_input: root.canonical_cbor().unwrap().into(),
                 transitions: root.transitions.iter().cloned().map(Into::into).collect(),
                 b1_update: b1_update.clone(),
@@ -1753,6 +1757,7 @@ async fn capture_route_history_with_paid_tx(
         )
         .unwrap();
         let import_companion = SealCompanion {
+            quality_proof: None,
             pair_binding: pair_binding(
                 &parent_for_block,
                 &root,
@@ -2362,6 +2367,7 @@ async fn captured_paid_idle_transition_fixture_covers_enabled_routes_and_mutatio
     let attrs = attributes(&first.root, first.parent.timestamp);
     // The binding names the original root input, so the substituted one cannot ride under it.
     let wrong_input = SealBuildInput {
+        quality_pair: None,
         root_input: wrong_root.canonical_cbor().unwrap().into(),
         transitions: vec![],
         b1_update: b1::job(&wrong_root).update,
@@ -2400,6 +2406,7 @@ async fn captured_paid_idle_transition_fixture_covers_enabled_routes_and_mutatio
     assert!(missing_parent_build.registry.is_empty());
 
     let wrong_context_companion = SealCompanion {
+        quality_proof: None,
         root_input: wrong_root.canonical_cbor().unwrap().into(),
         b1_update: b1::job(&wrong_root).update,
         records: b1::job(&wrong_root).records,
@@ -3061,6 +3068,7 @@ async fn new_payload_with_seal_rejects_a_malformed_root_input() {
     let (execution_payload, _companion, beacon_root) =
         payload_for_import(&payload, &parent, &root, |_| {});
     let malformed = SealCompanion {
+        quality_proof: None,
         root_input: vec![0x80].into(),
         b1_update: Default::default(),
         records: Default::default(),
@@ -3907,6 +3915,7 @@ async fn apply_go_subset(
     }
     let beacon_root = B256::from_slice(&go_hex(&vector["parent_beacon_block_root"]));
     let mut build_input = SealBuildInput {
+        quality_pair: None,
         root_input: root_input.clone().into(),
         transitions: vec![go_hex(&vector["transition"]).into()],
         b1_update: b1_update.clone().into(),
@@ -3914,6 +3923,7 @@ async fn apply_go_subset(
         pair_binding: Default::default(),
     };
     let mut companion = SealCompanion {
+        quality_proof: None,
         root_input: root_input.clone().into(),
         b1_update: b1_update.into(),
         records: records.into(),

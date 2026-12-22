@@ -76,6 +76,7 @@ use reth_unicity_execution::{
         attributes_digest, verify_pair_binding, ExpectedSubject, PairBinding, PairBindingError,
         PairContext,
     },
+    quality,
     update::B1Job,
     wire::{bind_validated_genesis, CanonicalCborError, SealBuildInput, SealCompanion},
     RootInputV2,
@@ -137,10 +138,8 @@ pub trait UnicityEngineApi {
     ///
     /// Validates and records one imported seal block. This is the follower and re-execution path,
     /// and it is what lets a node that followed round N lead round N+1 by recording the imported
-    /// block's accounting token. It does not verify witnesses: the shard-node adapter runs
-    /// `VerifyCompanionWitnesses` before calling this method and reth accepts that verdict over the
-    /// JWT-authenticated channel. `sealCompanion.rootInput` is taken as the structured input to
-    /// execute against, nothing more.
+    /// block's accounting token. Go authenticates the certificate. On the governed
+    /// route ureth checks the UC projection, TR and evidence against the opened state.
     #[method(name = "newPayloadWithSealV1")]
     async fn new_payload_with_seal_v1(
         &self,
@@ -438,6 +437,18 @@ where
         },
     )
     .map_err(SealBuildError::PairBinding)?;
+    let quality = match (governed(&chain_spec), &seal_build_input.quality_pair) {
+        (true, Some(raw)) => Some(
+            quality::Job::build(&root, raw.clone())
+                .map_err(|e| SealBuildError::Attributes(format!("invalid qualityPair: {e:?}")))?,
+        ),
+        (true, None) => {
+            tracing::warn!(target:"unicity::seal", round=root.authorized_round, "declining governed build without certified qualityPair");
+            return Err(SealBuildError::Attributes("missing certified qualityPair".into()))
+        }
+        (false, Some(_)) => return Err(SealBuildError::Attributes("unexpected qualityPair".into())),
+        (false, None) => None,
+    };
     let b1 = B1Job {
         context: context.seal.b1,
         update: seal_build_input.b1_update.clone(),
@@ -466,8 +477,9 @@ where
         )
         .map_err(SealBuildError::Binding)?
     };
-    let bound = crate::rules_head::with_parent_spec(provider, parent.hash(), bound)
-        .map_err(|error| SealBuildError::Provider(error.to_string()))?;
+    let bound =
+        crate::rules_head::with_parent_spec(provider, parent.hash(), bound.with_quality(quality))
+            .map_err(|error| SealBuildError::Provider(error.to_string()))?;
 
     let builder_config =
         context.builder_config.get().ok_or(SealBuildError::BuilderConfigUnavailable)?;
@@ -483,6 +495,33 @@ where
 
 /// Provenance label for a companion produced by the local build path, matching D2.
 pub const BUILD_PROVENANCE: &str = "build";
+
+/// Genesis selects this operation. Caller-controlled field presence cannot activate it.
+pub(crate) fn governed(chain: &ChainSpec) -> bool {
+    use reth_unicity_execution::{SEAL_REGISTRY, VALIDATOR_REGISTRY};
+    let alloc = &chain.genesis().alloc;
+    alloc.contains_key(&VALIDATOR_REGISTRY) &&
+        alloc
+            .get(&SEAL_REGISTRY)
+            .and_then(|a| a.code.as_ref())
+            .is_some_and(|code| alloy_primitives::keccak256(code) == quality::SEAL_HASH)
+}
+
+pub(crate) fn sealed_quality(
+    chain: &ChainSpec,
+    root: &reth_unicity_execution::RootInputV2,
+    companion: &SealCompanion,
+) -> Result<Option<quality::Job>, String> {
+    if governed(chain) {
+        return quality::Job::sealed(root, companion)
+            .map(Some)
+            .map_err(|e| format!("invalid sealed quality evidence: {e:?}"))
+    }
+    if companion.quality_proof.is_some() {
+        return Err("unexpected qualityProof".into())
+    }
+    Ok(None)
+}
 
 /// Failure to re-encode a job's root input while building its companion.
 ///
@@ -540,6 +579,7 @@ pub fn build_seal_companion(
     let root_input =
         root_input.canonical_cbor().map_err(|error| SealCompanionError(format!("{error:?}")))?;
     Ok(SealCompanion {
+        quality_proof: None,
         root_input: root_input.into(),
         b1_update: Bytes::copy_from_slice(b1_update),
         records: Bytes::copy_from_slice(records),
@@ -755,28 +795,33 @@ where
         // The companion needs the job's decoded input. The job is still in the registry while its
         // payload is being served. A bounded registry can evict it before getPayload, and the
         // payload store may still resolve the payload; that is its own verdict, not an unknown id.
-        let root_input = self
+        let job = self
             .context
             .registry
-            .root_input(&payload_id)
+            .snapshot(&payload_id)
             .ok_or_else(|| companion_not_retained_error(payload_id))?;
-        let b1_update = self
-            .context
-            .registry
-            .b1_update(&payload_id)
-            .ok_or_else(|| companion_not_retained_error(payload_id))?;
-        let records = self
-            .context
-            .registry
-            .records(&payload_id)
-            .ok_or_else(|| companion_not_retained_error(payload_id))?;
-        let pair_binding = self
-            .context
-            .registry
-            .pair_binding(&payload_id)
-            .ok_or_else(|| companion_not_retained_error(payload_id))?;
-        let seal_companion = build_seal_companion(&root_input, &b1_update, &records, &pair_binding)
-            .map_err(|error| EngineApiError::Internal(Box::new(error)))?;
+        let config = &job.evm_config;
+        let binding = job.pair_binding.ok_or_else(|| companion_not_retained_error(payload_id))?;
+        let mut seal_companion = build_seal_companion(
+            config.root_input(),
+            config.b1_update(),
+            config.records(),
+            &binding,
+        )
+        .map_err(|error| EngineApiError::Internal(Box::new(error)))?;
+        if let Some(quality) = config.quality_job() {
+            if payload.block().header().extra_data.as_ref() !=
+                config
+                    .root_input()
+                    .input_commitment()
+                    .map_err(|_| companion_not_retained_error(payload_id))?
+                    .as_slice()
+            {
+                return Err(companion_not_retained_error(payload_id))
+            }
+            seal_companion.quality_proof =
+                quality.reply().map_err(|_| companion_not_retained_error(payload_id))?;
+        }
 
         // Capture the key before the payload is consumed by the conversion. The store key is the
         // same block hash the import path will compute for this block.
@@ -818,8 +863,8 @@ where
     /// The pre-checks run before the forward and keep their verdicts: VALID is not assumed, an
     /// unknown parent or a parent without a token is SYNCING, and a malformed or unbound payload is
     /// INVALID with the refusal in `validationError`. A provider read failure is an internal error.
-    /// The method does not verify witnesses; the shard-node adapter has already authenticated the
-    /// companion over the JWT channel. It never constructs `ACCEPTED`.
+    /// The paired adapter authenticates the UC before submission. The governed
+    /// executor checks both witnesses and proof presence before forwarding.
     pub async fn new_payload_with_seal(
         &self,
         payload: ExecutionPayloadV3,
@@ -988,7 +1033,9 @@ where
         };
         let bound = crate::rules_head::with_parent_spec(&self.provider, parent_hash, bound)
             .map_err(|error| SealImportError::Provider(error.to_string()))?;
-        let input = Arc::new(bound);
+        let quality = sealed_quality(&chain_spec, bound.root_input(), seal_companion)
+            .map_err(SealImportError::Payload)?;
+        let input = Arc::new(bound.with_quality(quality));
         let config = UnicityEvmConfig::new(
             unicity_eth_config(chain_spec.clone(), &self.context.seal.b1),
             input.clone(),
@@ -1041,6 +1088,7 @@ where
             Block = reth_ethereum_primitives::Block,
             Header = Header,
             Transaction = reth_ethereum_primitives::TransactionSigned,
+            Receipt = reth_ethereum_primitives::Receipt,
         > + HeaderProvider<Header = Header>
         + BlockNumReader
         + ChainSpecProvider<ChainSpec = ChainSpec>
@@ -1260,6 +1308,7 @@ where
             Block = reth_ethereum_primitives::Block,
             Header = Header,
             Transaction = reth_ethereum_primitives::TransactionSigned,
+            Receipt = reth_ethereum_primitives::Receipt,
         > + HeaderProvider<Header = Header>
         + BlockNumReader
         + ChainSpecProvider<ChainSpec = ChainSpec>

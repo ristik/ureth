@@ -53,6 +53,7 @@ fn apply(witnesses: Vec<Vec<u8>>) -> Outcome {
     let root_input = root.canonical_cbor().unwrap();
     // Builder wire shape and follower wire shape decode through the one codec and must agree.
     let build = SealBuildInput {
+        quality_pair: None,
         root_input: root_input.clone().into(),
         transitions: root.transitions.iter().cloned().map(Into::into).collect(),
         b1_update: job.update.clone(),
@@ -60,6 +61,7 @@ fn apply(witnesses: Vec<Vec<u8>>) -> Outcome {
         pair_binding: Default::default(),
     };
     let companion = SealCompanion {
+        quality_proof: None,
         root_input: root_input.into(),
         b1_update: job.update.clone(),
         records: job.records.clone(),

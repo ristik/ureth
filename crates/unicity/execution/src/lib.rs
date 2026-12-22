@@ -314,7 +314,9 @@ pub struct ExecutionResult {
     pub finalize_gas_spent: u64,
     /// Finalize refund observed but not credited to the privileged gas budget.
     pub finalize_gas_refunded: u64,
-    /// Checked sum of admission, open, import and finalize gross gas.
+    /// Pre-finalization hook usage for a governed transition.
+    pub governed_hook: Option<hook::HookOutcome>,
+    /// Gross admission, open, import, governed hook and finalize costs.
     pub total_gas_spent: u64,
     /// Locally derived root-input commitment.
     pub input_commitment: B256,
@@ -690,6 +692,18 @@ pub(crate) fn execute_registry_transition_on_db<DB>(
 where
     DB: Database + DatabaseCommit,
 {
+    transition_with_hook(input, update, db, rules, config, None)
+}
+
+/// Governed hooks share the block journal and run before the receipt check in finalize.
+pub(crate) fn transition_with_hook<DB: Database + DatabaseCommit>(
+    input: &RootInputV2,
+    update: UpdateInput<'_>,
+    db: &mut DB,
+    rules: &rules::UnicityRules,
+    config: ExecutionConfig,
+    governed: Option<(&hook::HookEnv, &quality::Job)>,
+) -> Result<ExecutionResult, ExecutionError> {
     if config.system_gas_limit == 0 {
         return Err(ExecutionError::InvalidInput("system gas limit must be positive"));
     }
@@ -700,7 +714,8 @@ where
         .basic(SEAL_REGISTRY)
         .map_err(|e| ExecutionError::Database(format!("{e:?}")))?
         .ok_or(ExecutionError::InvalidInput("SealRegistry account missing from parent state"))?;
-    if registry.code_hash != SEAL_REGISTRY_CODE_HASH {
+    let seal_hash = if governed.is_some() { quality::SEAL_HASH } else { SEAL_REGISTRY_CODE_HASH };
+    if registry.code_hash != seal_hash {
         return Err(ExecutionError::InvalidInput(
             "SealRegistry parent code hash does not match pinned artifact",
         ));
@@ -820,7 +835,13 @@ where
         .resolve(db, VALIDATOR_REGISTRY, input.origin.root_epoch)
         .map_err(ExecutionError::Rules)?;
     let mut evm = Context::mainnet()
-        .modify_cfg_chained(|cfg| cfg.set_spec_and_mainnet_gas_params(spec))
+        .with_block(governed.map(|(env, _)| env.block.clone()).unwrap_or_default())
+        .modify_cfg_chained(|cfg| {
+            if let Some((env, _)) = governed {
+                cfg.chain_id = env.chain_id;
+            }
+            cfg.set_spec_and_mainnet_gas_params(spec)
+        })
         .with_db(db)
         .build_mainnet();
     let mut open_tx =
@@ -881,9 +902,24 @@ where
             limit: config.system_gas_limit,
         })?;
     let registry_commitment = system_outcome_commitment(staged_gas, prepared.input_commitment);
-    let remaining = config.system_gas_limit.checked_sub(staged_gas).ok_or(
+    let mut remaining = config.system_gas_limit.checked_sub(staged_gas).ok_or(
         ExecutionError::GasBudgetExceeded { spent: staged_gas, limit: config.system_gas_limit },
     )?;
+    let mut governed_hook = None;
+    if let Some((env, job)) = governed {
+        let outcome = hook::run_ordered(
+            &mut **evm.ctx_mut().db_mut(),
+            &config.b1.hook,
+            env,
+            prepared.origin_identity,
+            remaining,
+            Some((input, job)),
+        )?;
+        governed_hook = Some(outcome);
+        remaining = remaining
+            .checked_sub(outcome.gas_spent)
+            .ok_or(ExecutionError::Hook(hook::HookError::Budget))?;
+    }
     let finalize_data = finalizeCall { n: prepared.n, sealRegistryCommitment: registry_commitment }
         .abi_encode()
         .into();
@@ -906,10 +942,9 @@ where
     let finalize_state = evm.ctx_mut().journal_mut().finalize();
     evm.ctx_mut().db_mut().commit(finalize_state);
     let total_gas_spent =
-        staged_gas.checked_add(finalize_gas_spent).ok_or(ExecutionError::GasBudgetExceeded {
-            spent: u64::MAX,
-            limit: config.system_gas_limit,
-        })?;
+        (config.system_gas_limit - remaining).checked_add(finalize_gas_spent).ok_or(
+            ExecutionError::GasBudgetExceeded { spent: u64::MAX, limit: config.system_gas_limit },
+        )?;
     if total_gas_spent > config.system_gas_limit {
         return Err(ExecutionError::GasBudgetExceeded {
             spent: total_gas_spent,
@@ -935,7 +970,12 @@ where
                 .into(),
         ));
     }
+    if let (Some((_, job)), Some(outcome)) = (governed, governed_hook) {
+        job.complete(outcome.path == Some(2))
+            .map_err(|error| ExecutionError::Hook(hook::HookError::Quality(error)))?;
+    }
     Ok(ExecutionResult {
+        governed_hook,
         admission_gas,
         records_admission_gas: records.gas,
         open_gas_spent,
