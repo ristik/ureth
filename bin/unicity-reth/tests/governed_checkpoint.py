@@ -860,7 +860,7 @@ def calibrate_case(cfg, builder, follower, previous, block, report, save, record
     result = {"case": block["check"], "block": block["hash"], "parent": previous["hash"],
               "stateRoot": block["payload"]["stateRoot"], "component": component,
               "configuredReserve": None if record_probe else reserved, "searchUpperCap": maximum,
-              "fullWorkloadQualified": not record_probe,
+              "strictArmQualified": False,
               "load": load, "probes": [], "minimumMatchingCap": None}
     report["measurements"].append(result)
     save()
@@ -896,6 +896,7 @@ def calibrate_case(cfg, builder, follower, previous, block, report, save, record
 
     minimum = minimum_matching_cap(maximum, matches)
     result["minimumMatchingCap"] = minimum
+    result["strictArmQualified"] = not record_probe and not getattr(cfg, "mixed_rehearsal", False)
     result["appliedRecords"] = len(load["appliedPrefix"])
     result["appliedKinds"] = [r["kind"] for r in load["appliedPrefix"]]
     if not record_probe:
