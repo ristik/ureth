@@ -19,7 +19,7 @@ blocks are not due for Service (see measure_load).
 The trace may be split into separate complete chains using the same fixture format
 if the two handoff paths are mutually exclusive. In that case run each with its
 own --case primary/recovery; the combined run requires both. --case genesis
-qualifies just the first certified block while the longer trace is prepared.
+qualifies the first two certified blocks and a compact checkpoint while the longer trace is prepared.
 """
 
 import argparse
@@ -148,7 +148,7 @@ def check_trace(cfg, fixture, case, timing):
     assert genesis["number"] == 1 and genesis["info"]["rootEpoch"] == 1
     assert genesis["info"]["shardEpoch"] == 0 and not genesis["proof"]
     if case == "genesis":
-        assert len(fixture["blocks"]) == 1 and not timing
+        assert len(fixture["blocks"]) == 2 and not timing
         return labels
     assert labels["service"]["proof"]
     for handoff, kind, span in (("primary", ACK, 1), ("recovery", RECOVERY_ACK, 2)):
@@ -292,39 +292,47 @@ def measure_load(cfg, node, block):
     cp.log(label, "cold parent fixture", info, "seats", seats, "offers", offers, "removals", removals, "pendingChanges", pending[1])
 
 
-def check_sparse(cfg, full, blocks, n):
-    head, parent, child = blocks[n - 1], blocks[n - 2], blocks[n]
+def check_checkpoint(cfg, full, blocks, n, sparse):
+    head, parent = blocks[n - 1], blocks[n - 2]
     parent_receipts = full.rpc("eth_getBlockReceipts", parent["hash"])
     head_receipts = full.rpc("eth_getBlockReceipts", head["hash"])
-    assert parent_receipts and int(parent_receipts[-1]["cumulativeGasUsed"], 16) > 0
+    if sparse:
+        assert parent_receipts and int(parent_receipts[-1]["cumulativeGasUsed"], 16) > 0
     full.stop()
-    source, target = cfg.work / "sparse-export", cfg.work / "sparse-import"
+    source, target = cfg.work / "export", cfg.work / "checkpoint"
     assert cp.export(cfg, full.datadir, n, source)["hash"] == head["hash"]
     replay = json.loads((source / "base.json").read_text())["companion"]
     check_proof(replay, head)
-    cp.tool(cp.import_args(cfg, source, target, head["hash"], "--test-static-blocks-per-file", "16"))
-    for segment in SEGMENTS:
-        prefix = f"static_file_{segment}_"
-        files = target / "static_files"
-        assert any(files.glob(prefix + "0_15*")), segment
-        assert not any(files.glob(prefix + "16_31*")), segment
-    args = [arg for segment in SEGMENTS for arg in (f"--static-files.blocks-per-file.{segment}", "16")]
-    sparse = cp.Node(cfg, "sparse", target, extra=[*cfg.node_extra, *args], binary=cp.FOLLOW)
-    start(sparse, cfg)
-    assert sparse.rpc("eth_getBlockReceipts", parent["hash"]) == parent_receipts
-    assert sparse.rpc("eth_getBlockReceipts", head["hash"]) == head_receipts
-    stored = sparse.rpc("unicity_getSealCompanionV1", head["hash"])
+    extra = ["--test-static-blocks-per-file", "16"] if sparse else []
+    cp.tool(cp.import_args(cfg, source, target, head["hash"], *extra))
+    args = list(cfg.node_extra)
+    if sparse:
+        for segment in SEGMENTS:
+            prefix = f"static_file_{segment}_"
+            files = target / "static_files"
+            assert any(files.glob(prefix + "0_15*")), segment
+            assert not any(files.glob(prefix + "16_31*")), segment
+            args += [f"--static-files.blocks-per-file.{segment}", "16"]
+    restored = cp.Node(cfg, "restored", target, extra=args, binary=cp.FOLLOW)
+    start(restored, cfg)
+    assert restored.block("finalized")["hash"] == head["hash"]
+    assert restored.block(n)["stateRoot"] == head["payload"]["stateRoot"]
+    assert restored.rpc("eth_getBlockReceipts", parent["hash"]) == parent_receipts
+    assert restored.rpc("eth_getBlockReceipts", head["hash"]) == head_receipts
+    stored = restored.rpc("unicity_getSealCompanionV1", head["hash"])
     assert stored["status"] == "found"
     check_proof(stored["companion"], head)
     for key in ("witnesses", "pairBinding"):
         assert stored["companion"][key] == head["companion"][key]
-    sparse.admit(head)
-    build(sparse, child)
-    import_block(sparse, child)
-    assert sparse.block("finalized")["hash"] == child["hash"]
-    assert sparse.block(child["number"])["stateRoot"] == child["payload"]["stateRoot"]
-    sparse.stop()
-    cp.log("governed sparse checkpoint parent receipts, cold rebuild and import PASS", n)
+    restored.admit(head)
+    if sparse:
+        child = blocks[n]
+        build(restored, child)
+        import_block(restored, child)
+        assert restored.block("finalized")["hash"] == child["hash"]
+        assert restored.block(child["number"])["stateRoot"] == child["payload"]["stateRoot"]
+    restored.stop()
+    cp.log("governed checkpoint parent receipts and cold admission PASS", n, "sparse", sparse)
 
 
 def assemble(source, output):
@@ -416,10 +424,10 @@ def run(source, work, case, timing):
         previous = block
     follower.stop()
     if case == "genesis":
-        builder.stop()
-        cp.log("GOVERNED GENESIS ENGINE PASSED")
+        check_checkpoint(cfg, builder, blocks, 2, sparse=False)
+        cp.log("GOVERNED GENESIS ENGINE AND CHECKPOINT PASSED")
         return
-    check_sparse(cfg, builder, blocks, fixture["sparseBase"])
+    check_checkpoint(cfg, builder, blocks, fixture["sparseBase"], sparse=True)
     if timing:
         (work / "timings.json").write_text(json.dumps(measurements, indent=2) + "\n")
         assert all(max(m["buildSeconds"], m["importSeconds"]) < 10 for m in measurements), measurements
