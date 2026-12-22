@@ -179,7 +179,8 @@ class QualificationTests(unittest.TestCase):
             files = work / "checkpoint" / "static_files"
             files.mkdir(parents=True)
             for segment in gc.SEGMENTS:
-                (files / f"static_file_{segment}_0_15").touch()
+                (files / f"static_file_{segment}_0_7").touch()
+                (files / f"static_file_{segment}_272_279").touch()
             # The restored node advances to the real child after importing it.
             def import_child(node, actual):
                 self.assertIs(actual, sealed)

@@ -815,16 +815,20 @@ def check_checkpoint(cfg, full, blocks, n, sparse):
     # ReplayInput excludes the separately supplied local admission and provenance.
     replay_keys = {"rootInput", "b1Update", "records", "qualityProof"}
     assert replay == {key: value for key, value in head["companion"].items() if key in replay_keys}
-    extra = ["--test-static-blocks-per-file", "16"] if sparse else []
+    # At the earliest legal sparse base (273), the ancestor window starts at
+    # 17. Eight-block test ranges leave 8..15 wholly absent even at that base.
+    extra = ["--test-static-blocks-per-file", "8"] if sparse else []
     cp.tool(cp.import_args(cfg, source, target, head["hash"], *extra))
     args = list(cfg.node_extra)
     if sparse:
         for segment in SEGMENTS:
             prefix = f"static_file_{segment}_"
             files = target / "static_files"
-            assert any(files.glob(prefix + "0_15*")), segment
-            assert not any(files.glob(prefix + "16_31*")), segment
-            args += [f"--static-files.blocks-per-file.{segment}", "16"]
+            assert any(files.glob(prefix + "0_7*")), segment
+            assert not any(files.glob(prefix + "8_15*")), segment
+            base_range = n // 8 * 8
+            assert any(files.glob(prefix + f"{base_range}_{base_range + 7}*")), segment
+            args += [f"--static-files.blocks-per-file.{segment}", "8"]
     restored = cp.Node(cfg, "restored", target, extra=args, binary=cp.FOLLOW)
     start(restored, cfg)
     expected_head([restored], head)
