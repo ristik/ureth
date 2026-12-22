@@ -16,7 +16,7 @@ fn binary(value: &Value) -> Bytes {
     value.as_str().unwrap().parse().unwrap()
 }
 
-fn roster(seats: &Value, bindings: &Value) -> Assignment {
+fn roster(seats: &Value, bindings: &Value) -> Result<Assignment, Error> {
     let seats = seats.as_array().unwrap();
     let bindings = bindings.as_array().unwrap();
     let keys = bindings
@@ -41,7 +41,7 @@ fn roster(seats: &Value, bindings: &Value) -> Assignment {
             })
             .collect::<Vec<_>>()
     });
-    Assignment::from_projections(&roots, &evms).unwrap()
+    Assignment::from_projections(&roots, &evms)
 }
 
 // Read issuance and roster changes from the input trace independently of the encoded summaries.
@@ -54,7 +54,7 @@ fn history(input: &Value) -> History {
         profile: number(&input["policy"]["profile"]) as u8,
         root_epoch: number(&event["rootEpoch"]),
         shard_epoch: number(&event["shardEpoch"]),
-        assignment: roster(seats, &input["bindings"]),
+        assignment: roster(seats, &input["bindings"]).unwrap(),
         issuance,
     };
     let mut current = context(&events[0], first, Issuance::Genesis);
@@ -127,6 +127,11 @@ fn check_evidence(e: &QualityEvidence, expected: &Value, root: &RootInputV2) {
 
 fn run(input: &Value, expected: &Value) -> Result<(), Error> {
     let auth = &input["authorization"];
+    // A refused assignment has no encoded records to pass to the hook.
+    if auth["previous"].is_null() && expected["pair"].is_null() {
+        roster(&input["old"], &input["bindings"])?;
+        panic!("accepted assignment without a record pair")
+    }
     let raw = if auth["previous"].is_null() {
         binary(&expected["pair"])
     } else {
@@ -202,10 +207,10 @@ fn run(input: &Value, expected: &Value) -> Result<(), Error> {
 fn shared_validator_quality_vectors() {
     assert_eq!(
         sha256(MANIFEST),
-        b256!("af2cb34d3cc5ddd2466d6c99081c22b2643d1d67bae3ce063d791a6494a0e713")
+        b256!("d900241b75d79593e885f2b3427b0e8246d1823282fde791fdaf141c44d9f4bc")
     );
     let manifest: Value = serde_json::from_slice(MANIFEST).unwrap();
-    assert_eq!(manifest["modelCommit"], "fa1c9977cebd02b7808c8e6211d339aa11da2205");
+    assert_eq!(manifest["modelCommit"], "1b003bee6e4cebcae285c5eb6b03753ef87c50c9");
     assert_eq!(manifest["sourceSha256"], json!(sha256(SOURCE)));
     assert_eq!(manifest["vectorsSha256"], json!(sha256(VECTORS)));
     let source: Value = serde_json::from_slice(SOURCE).unwrap();
@@ -237,6 +242,12 @@ fn shared_validator_quality_vectors() {
             Err(Error::Context(Reason::Stale)) => ("context", "stale"),
             Err(other) => panic!("{id}: {other:?}"),
         };
+        // The size decision follows the reader. Both build and replay must accept the evidence.
+        if input["group"] == "continuity" && e["stage"] == "forward" {
+            assert_eq!(e["error"], "size", "{id}");
+            assert_eq!((stage, reason), ("accept", ""), "{id}");
+            continue
+        }
         assert_eq!(e["stage"], stage, "{id}");
         assert_eq!(e["error"], reason, "{id}");
     }
