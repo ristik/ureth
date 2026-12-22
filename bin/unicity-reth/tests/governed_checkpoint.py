@@ -141,7 +141,7 @@ def check_trace(cfg, fixture, case, timing):
     if timing:
         if "timing-combined" not in labels:
             required.update({"timing-ack", "timing-ordinary"})
-        if not any(block["proof"] for label, block in labels.items() if label.startswith("timing-")):
+        if not any(labels[label]["proof"] for label in ("timing-ordinary", "timing-combined") if label in labels):
             required.add("timing-service")
     assert required <= labels.keys(), required - labels.keys()
     genesis = labels["genesis"]
