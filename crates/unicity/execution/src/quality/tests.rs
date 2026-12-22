@@ -1,0 +1,714 @@
+use super::*;
+use crate::{bytes, technical_record_hash, testing, uint, wire};
+use alloy_primitives::{b256, hex, keccak256};
+use serde_json::{json, Value};
+
+fn assignment(n: usize) -> Assignment {
+    let names =
+        ["root", "evm"].map(|role| (0..n).map(|i| format!("{role}-{i}")).collect::<Vec<_>>());
+    let keys = [2, 3].map(|prefix| {
+        (1..=n)
+            .map(|i| {
+                let mut key = [i as u8; 33];
+                key[0] = prefix;
+                key
+            })
+            .collect::<Vec<_>>()
+    });
+    let [root, evm] = [0, 1].map(|role| {
+        (0..n)
+            .map(|i| {
+                let node = names[role][i].as_str();
+                let key = &keys[role][i];
+                Member {
+                    id: i as u64 + 1,
+                    weight: 1,
+                    node,
+                    key,
+                    node_word: keccak256(node.as_bytes()),
+                    key_hash: keccak256(key),
+                }
+            })
+            .collect::<Vec<_>>()
+    });
+    Assignment::from_projections(&root, &evm).unwrap()
+}
+
+fn context(n: usize, profile: u8) -> RecordContext {
+    RecordContext {
+        profile,
+        root_epoch: 1,
+        shard_epoch: 0,
+        assignment: assignment(n),
+        issuance: Issuance::Genesis,
+    }
+}
+
+fn record(c: &RecordContext, n: usize, counter: u64) -> Vec<u8> {
+    let mut summary = vec![c.profile];
+    summary.extend(c.root_epoch.to_be_bytes());
+    summary.extend(c.shard_epoch.to_be_bytes());
+    let round = if let Issuance::Resolution(r) = c.issuance { r.get() } else { 0 };
+    summary.extend(round.to_be_bytes());
+    summary.extend(c.assignment.digest());
+    summary.push(n as u8);
+    summary.extend([0; 10]);
+    for _ in 0..n {
+        summary.extend(hex!("0000 0000 0001 0001 0001 00 00 00000000 00 00"));
+    }
+    let mut out = vec![0x88];
+    for _ in 0..7 {
+        uint(&mut out, counter);
+    }
+    bytes(&mut out, &summary);
+    out
+}
+
+fn frame(previous: &[u8], current: &[u8]) -> Vec<u8> {
+    [&(previous.len() as u16).to_be_bytes()[..], previous, current].concat()
+}
+
+fn root(pair: &[u8]) -> RootInputV2 {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../testdata/pair-binding-vectors.json")).unwrap();
+    let mut root = RootInputV2::from_canonical_cbor(
+        &hex::decode(fixture["rootInput"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    root.technical.stat_hash = sha256(&pair[2..]);
+    root.origin.tr_hash = technical_record_hash(&root.technical);
+    root.b1_update_hash = sha256(&[1]);
+    root.root_records_hash = sha256(&[2]);
+    root
+}
+
+fn build(root: &RootInputV2, pair: &[u8]) -> Value {
+    json!({
+        "rootInput": Bytes::from(root.canonical_cbor().unwrap()),
+        "transitions": root.transitions.iter().map(|t| Bytes::copy_from_slice(t)).collect::<Vec<_>>(),
+        "b1Update": "0x01", "records": "0x02", "pairBinding": "0x03",
+        "qualityPair": Bytes::copy_from_slice(pair)
+    })
+}
+
+fn sealed(root: &RootInputV2, proof: Option<&[u8]>) -> Value {
+    let mut input = build(root, &[]);
+    input.as_object_mut().unwrap().remove("qualityPair");
+    input.as_object_mut().unwrap().remove("transitions");
+    let mut tr = Vec::new();
+    encode_technical(&mut tr, &root.technical);
+    input["witnesses"] = json!(["0x04", Bytes::from(tr)]);
+    input["provenance"] = json!("reexec");
+    if let Some(raw) = proof {
+        input["qualityProof"] = json!(Bytes::copy_from_slice(raw));
+    }
+    input
+}
+
+#[derive(Default)]
+struct Log {
+    opened: bool,
+    gates: usize,
+    entries: usize,
+    evidence: Option<QualityEvidence>,
+    gas: u64,
+}
+
+struct Stub<'a> {
+    log: &'a mut Log,
+    opened: Opened,
+    history: History,
+    gate: Gate,
+    uc_hash: B256,
+    reject: bool,
+    after_import: Option<u8>,
+    completion: Option<Result<Completion, Reason>>,
+}
+
+impl<'a> Stub<'a> {
+    fn new(log: &'a mut Log, root: &RootInputV2, history: History, path: u8) -> Self {
+        let gate = Gate {
+            path,
+            required: path == 2,
+            health: u8::from(path == 3),
+            acknowledgedDigest: history.current.assignment.digest(),
+            trHash: root.origin.tr_hash,
+            rootEpoch: root.origin.root_epoch,
+            shardEpoch: root.technical.epoch,
+            authorizedRound: root.authorized_round,
+            profile: history.current.profile,
+            n: 4,
+            nowClock: Clock { progress: 600, ucTime: 1200 },
+            policyDigest: B256::repeat_byte(7),
+        };
+        Self {
+            log,
+            history,
+            gate,
+            opened: Opened {
+                input_commitment: root.input_commitment().unwrap(),
+                origin: root.origin_identity().unwrap(),
+            },
+            uc_hash: root.origin.tr_hash,
+            reject: false,
+            after_import: None,
+            completion: None,
+        }
+    }
+}
+
+impl SystemHook for Stub<'_> {
+    fn uc_tr_hash(&self, uc: &[u8]) -> Result<B256, Reason> {
+        if uc != [4] {
+            return Err(Reason::Mismatch)
+        }
+        Ok(self.uc_hash)
+    }
+
+    fn authenticate_and_open(&mut self, input: Admission<'_>) -> Result<Opened, Reason> {
+        assert!(!self.log.opened);
+        if self.reject || input.binding != [3] {
+            return Err(Reason::Authority)
+        }
+        self.log.opened = true;
+        if let Some(path) = self.after_import {
+            assert_eq!(input.records, [2]);
+            self.gate.path = path;
+            self.gate.required = path == 2;
+        }
+        Ok(self.opened)
+    }
+
+    fn history(&self, hash: B256) -> Result<History, Reason> {
+        assert!(self.log.opened);
+        assert_eq!(hash, self.uc_hash);
+        Ok(self.history.clone())
+    }
+
+    fn quality_gate(&mut self, origin: B256) -> Result<Bytes, Reason> {
+        assert!(self.log.opened);
+        assert_eq!(origin, self.opened.origin);
+        self.log.gates += 1;
+        Ok(self.gate.abi_encode().into())
+    }
+
+    fn remaining_gas(&mut self) -> &mut u64 {
+        &mut self.log.gas
+    }
+
+    fn elect(self, origin: B256, entry: Entry) -> Result<Completion, Reason> {
+        assert_eq!(origin, self.opened.origin);
+        assert_eq!(self.log.gates, 1);
+        assert_eq!(self.log.entries, 0);
+        self.log.entries += 1;
+        match entry {
+            Entry::Ordinary => assert!(!self.gate.required),
+            Entry::Service(evidence) => {
+                assert!(self.gate.required);
+                self.log.evidence = Some(evidence);
+            }
+        }
+        self.completion.unwrap_or_else(|| Ok(Completion::Outcome(self.gate.path.min(3))))
+    }
+}
+
+fn genesis() -> (Vec<u8>, RootInputV2, History) {
+    let current = context(4, 1);
+    let r = record(&current, 4, 0);
+    let pair = frame(&r, &r);
+    let root = root(&pair);
+    (pair, root, History { previous: current.clone(), current, known_pair: None })
+}
+
+#[test]
+fn digest_and_stat_hash_match_native_go_codec() {
+    // Independent smoke values from bft-core 5516629fd, before any model vector import.
+    let (raw, _, history) = genesis();
+    assert_eq!(raw.len(), 302);
+    assert_eq!(
+        history.current.assignment.digest(),
+        b256!("ec2c5d9184e70e8a8e25bf7790974a6ae9ba5bc23acdc8fc939226fc9218d30e")
+    );
+    let pair = Pair::decode(&raw).unwrap();
+    assert_eq!(
+        pair.stat_hash(),
+        b256!("f8e1ab999c33be21c3488955c3771315497e6e712909f33576dac2deee2b7887")
+    );
+    assert_ne!(pair.stat_hash(), sha256(&raw));
+    assert_eq!(pair.previous_bytes(), pair.current_bytes());
+}
+
+#[test]
+fn lengths_and_canonical_forms_are_checked_on_both_sides() {
+    let (raw, _, _) = genesis();
+    let r = &raw[2..152];
+    for len in 0..raw.len() {
+        assert_eq!(Pair::decode(&raw[..len]).unwrap_err(), Error::Frame(Reason::Length));
+    }
+    for prefix in [0u16, 149, 151, 424, u16::MAX] {
+        let mut bad = raw.clone();
+        bad[..2].copy_from_slice(&prefix.to_be_bytes());
+        assert_eq!(Pair::decode(&bad).unwrap_err(), Error::Frame(Reason::Length));
+    }
+    assert!(Pair::decode(&[0; 849]).is_err());
+    let mut malformed = vec![
+        [&[0x98, 8][..], &r[1..]].concat(),
+        [&[0x88, 0x18, 0][..], &r[2..]].concat(),
+        [&r[..8], &[0x59, 0, 140], &r[10..]].concat(),
+        [r, &[0]].concat(),
+    ];
+    for (offset, value) in [
+        (0, 0x87),
+        (0, 0x89),
+        (0, 0x9f),
+        (1, 0x20),
+        (1, 0xf9),
+        (1, 0xc0),
+        (8, 0x5f),
+        (8, 0x78),
+        (9, 139),
+        (9, 141),
+        (10, 0),
+        (67, 3),
+        (67, 5),
+        (67, 17),
+    ] {
+        let mut bad = r.to_vec();
+        bad[offset] = value;
+        malformed.push(bad);
+    }
+    for bad in malformed {
+        for data in [frame(&bad, r), frame(r, &bad)] {
+            assert!(matches!(Pair::decode(&data), Err(Error::Record(_))));
+        }
+    }
+}
+
+#[test]
+fn row_invariants_and_weight_checks_are_separate() {
+    let (raw, root, history) = genesis();
+    let r = &raw[2..152];
+    // Offsets relative to the 68-byte header. All counters have one-byte encodings.
+    let check = |changes: &[(usize, u8)]| {
+        let mut current = r.to_vec();
+        for &(i, v) in changes {
+            current[10 + i] = v;
+        }
+        let raw = frame(r, &current);
+        Pair::decode(&raw)?.verify(&root, &history)
+    };
+    for bad in [
+        &[(59, 33)][..],
+        &[(67, 1)],
+        &[(69, 1)],
+        &[(73, 0)],
+        &[(73, 2)],
+        &[(75, 0), (77, 2)],
+        &[(71, 1), (75, 0)],
+        &[(78, 9)],
+        &[(79, 1)],
+        &[(78, 1)],
+        &[(83, 1)],
+        &[(84, 9)],
+        &[(85, 1)],
+        &[(59, 4), (71, 2), (73, 4)],
+        &[(59, 4), (71, 3), (73, 4), (75, 2), (77, 3)],
+    ] {
+        assert_eq!(check(bad), Err(Error::Record(Reason::Bounds)), "{bad:?}");
+    }
+    for bad in [
+        &[(59, 1)][..],
+        &[(59, 4), (67, 5)],
+        &[(59, 4), (67, 2), (71, 1)],
+        &[(78, 1), (83, 5)],
+        &[(78, 1), (83, 1)],
+    ] {
+        assert_eq!(check(bad), Err(Error::Context(Reason::Bounds)), "{bad:?}");
+    }
+}
+
+#[test]
+fn only_service_emits_and_requires_the_identical_proof() {
+    let (raw, root, history) = genesis();
+    for path in 0..=4 {
+        let input: SealBuildInput = serde_json::from_value(build(&root, &raw)).unwrap();
+        let mut log = Log { gas: 88_832, ..Default::default() };
+        let reply = input.execute(Stub::new(&mut log, &root, history.clone(), path)).unwrap();
+        let reply = serde_json::to_value(reply).unwrap();
+        assert_eq!(reply["witnesses"], json!([]));
+        assert_eq!(reply["pairBinding"], "0x03");
+        assert_eq!(reply.get("qualityProof").is_some(), path == 2);
+        if path == 2 {
+            assert_eq!(reply["qualityProof"], json!(Bytes::copy_from_slice(&raw)));
+        }
+        assert_eq!(log.gas, if path == 2 { 0 } else { 88_832 });
+        assert_eq!(log.entries, 1);
+        for proof in [None, Some(raw.as_slice())] {
+            let wire = sealed(&root, proof);
+            let input: SealCompanion = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&input).unwrap(), wire);
+            for cold in [false, true] {
+                let mut h = history.clone();
+                h.known_pair = (!cold).then(|| Bytes::copy_from_slice(&raw));
+                let mut replay = Log { gas: 88_832, ..Default::default() };
+                let result = input.execute(Stub::new(&mut replay, &root, h, path));
+                match (path, proof) {
+                    (2, None) => assert_eq!(result, Err(Error::Proof(Reason::Missing))),
+                    (2, Some(_)) | (_, None) => {
+                        result.unwrap();
+                        assert_eq!(log.evidence, replay.evidence);
+                        assert_eq!(log.gas, replay.gas);
+                    }
+                    (_, Some(_)) => assert_eq!(result, Err(Error::Proof(Reason::Extra))),
+                }
+                assert_eq!(replay.gates, 1);
+                assert_eq!(replay.entries, usize::from((path == 2) == proof.is_some()));
+            }
+        }
+    }
+}
+
+#[test]
+fn strict_governed_envelopes_cannot_cross_routes() {
+    let (raw, root, _) = genesis();
+    let b = build(&root, &raw);
+    let s = sealed(&root, Some(&raw));
+    assert!(serde_json::from_value::<wire::SealBuildInput>(b.clone()).is_err());
+    assert!(serde_json::from_value::<wire::SealCompanion>(s.clone()).is_err());
+    for (wire, field, other) in
+        [(&b, "qualityPair", "qualityProof"), (&s, "qualityProof", "qualityPair")]
+    {
+        let accepts = |json: &str| {
+            if field == "qualityPair" {
+                serde_json::from_str::<SealBuildInput>(json).is_ok()
+            } else {
+                serde_json::from_str::<SealCompanion>(json).is_ok()
+            }
+        };
+        let good = wire.to_string();
+        assert!(accepts(&good));
+        for key in [field, other, "unknown", "rootInput"] {
+            let duplicate = format!(r#"{{"{key}":{},{}"#, wire[field], &good[1..]);
+            assert!(!accepts(&duplicate));
+        }
+        let mut bad = wire.clone();
+        bad.as_object_mut().unwrap().remove(field);
+        assert_eq!(accepts(&bad.to_string()), field == "qualityProof");
+        let digits = hex::encode(&raw);
+        for value in [
+            Value::Null,
+            json!("0x"),
+            json!([]),
+            json!(digits),
+            json!(format!("0X{digits}")),
+            json!(format!("0x{digits}1")),
+            json!(format!("0x{digits}xx")),
+            json!(format!("0x0x{digits}")),
+            json!(format!("0x{}", "ab".repeat(301))),
+            json!(format!("0x{}", "ab".repeat(849))),
+        ] {
+            bad[field] = value;
+            assert!(!accepts(&bad.to_string()));
+        }
+        for key in ["rootInput", "records", "b1Update", "pairBinding"] {
+            let mut bad = wire.clone();
+            bad[key] = json!("0x");
+            assert!(!accepts(&bad.to_string()));
+        }
+    }
+    for witnesses in
+        [json!([]), json!(["0x04"]), json!(["0x04", "0x01", "0x02"]), json!(["0x", "0x01"])]
+    {
+        let mut bad = s.clone();
+        bad["witnesses"] = witnesses;
+        assert!(serde_json::from_value::<SealCompanion>(bad).is_err());
+    }
+    let mut bad = b.clone();
+    bad["transitions"] = json!(["0x01", "0x02"]);
+    assert!(serde_json::from_value::<SealBuildInput>(bad).is_err());
+    let mut raw = raw;
+    raw[3] = 1;
+    let a: SealBuildInput = serde_json::from_value(b).unwrap();
+    let other: SealBuildInput = serde_json::from_value(build(&root, &raw)).unwrap();
+    assert_ne!(a, other);
+}
+
+#[test]
+fn first_refusal_precedes_authentication_gate_and_containment() {
+    let (raw, root, history) = genesis();
+    let mut log = Log::default();
+    let mut data = raw.clone();
+    for (at, value, expected) in [
+        (0, 1, Error::Frame(Reason::Length)),
+        (2, 0x87, Error::Record(Reason::Canonical)),
+        (3, 1, Error::StatHash),
+    ] {
+        data.copy_from_slice(&raw);
+        data[at] = value;
+        let mut host = Stub::new(&mut log, &root, history.clone(), 1);
+        host.reject = true;
+        host.uc_hash = B256::ZERO;
+        let input: SealCompanion = serde_json::from_value(sealed(&root, Some(&data))).unwrap();
+        assert_eq!(input.execute(host), Err(expected));
+        let input: SealBuildInput = serde_json::from_value(build(&root, &data)).unwrap();
+        assert_eq!(
+            input.execute(Stub::new(&mut log, &root, history.clone(), 1)).unwrap_err(),
+            expected
+        );
+    }
+    let mut canonical = sealed(&root, Some(&raw));
+    let input: SealCompanion = serde_json::from_value(canonical.clone()).unwrap();
+    canonical["witnesses"].as_array_mut().unwrap().swap(0, 1);
+    let swapped: SealCompanion = serde_json::from_value(canonical).unwrap();
+    assert_eq!(
+        swapped.execute(Stub::new(&mut log, &root, history.clone(), 2)),
+        Err(Error::TrHash(Reason::Mismatch))
+    );
+    let mut stub = Stub::new(&mut log, &root, history.clone(), 2);
+    stub.uc_hash = B256::ZERO;
+    assert_eq!(input.execute(stub), Err(Error::TrHash(Reason::Mismatch)));
+    let mut stub = Stub::new(&mut log, &root, history.clone(), 2);
+    stub.reject = true;
+    assert_eq!(input.execute(stub), Err(Error::Certificate(Reason::Authority)));
+    assert!(!log.opened);
+    for field in ["b1Update", "records", "pairBinding"] {
+        let mut bad = sealed(&root, Some(&raw));
+        bad[field] = json!("0x99");
+        let bad: SealCompanion = serde_json::from_value(bad).unwrap();
+        assert!(matches!(
+            bad.execute(Stub::new(&mut log, &root, history.clone(), 2)),
+            Err(Error::Certificate(_))
+        ));
+    }
+    let mut stub = Stub::new(&mut log, &root, history, 2);
+    stub.opened.origin = B256::ZERO;
+    assert_eq!(input.execute(stub), Err(Error::Certificate(Reason::Mismatch)));
+    assert_eq!((log.gates, log.entries), (0, 0));
+}
+
+#[test]
+fn post_import_decision_and_checked_gate_abi() {
+    let (raw, root, history) = genesis();
+    for (before, after) in [(1, 2), (2, 0)] {
+        let mut log = Log { gas: 88_832, ..Default::default() };
+        let mut stub = Stub::new(&mut log, &root, history.clone(), before);
+        stub.after_import = Some(after);
+        let b: SealBuildInput = serde_json::from_value(build(&root, &raw)).unwrap();
+        let reply = serde_json::to_value(b.execute(stub).unwrap()).unwrap();
+        assert_eq!(reply.get("qualityProof").is_some(), after == 2);
+    }
+    let mut log = Log::default();
+    let mut abi = Stub::new(&mut log, &root, history.clone(), 2).gate.abi_encode();
+    assert_eq!(Gate::checked(&abi[..415], &root), Err(Error::Gate(Reason::Length)));
+    abi[0] = 1;
+    assert_eq!(Gate::checked(&abi, &root), Err(Error::Gate(Reason::Canonical)));
+    for index in 0..10 {
+        let mut log = Log { gas: 88_832, ..Default::default() };
+        let mut stub = Stub::new(&mut log, &root, history.clone(), 2);
+        let gate = &mut stub.gate;
+        match index {
+            0 => gate.required = false,
+            1 => gate.path = 5,
+            2 => gate.health = 1,
+            3 => gate.trHash = B256::ZERO,
+            4 => gate.rootEpoch += 1,
+            5 => gate.shardEpoch += 1,
+            6 => gate.authorizedRound += 1,
+            7 => gate.acknowledgedDigest = B256::ZERO,
+            8 => gate.profile = 2,
+            _ => gate.n = 5,
+        }
+        let input: SealCompanion = serde_json::from_value(sealed(&root, Some(&raw))).unwrap();
+        let expected =
+            if index < 7 { Error::Gate(Reason::Mismatch) } else { Error::Proof(Reason::Mismatch) };
+        assert_eq!(input.execute(stub), Err(expected));
+        assert_eq!(log.entries, 0);
+    }
+}
+
+#[test]
+fn shard_handoff_uses_authorizing_epoch_and_exact_historical_roster() {
+    let previous = context(5, 2);
+    let mut current = context(4, 1);
+    current.root_epoch = 3;
+    current.shard_epoch = 2;
+    current.issuance = Issuance::Reset([0; 7]);
+    let raw = frame(&record(&previous, 5, 0), &record(&current, 4, 0));
+    let mut root = root(&raw);
+    root.origin.root_epoch = 3;
+    testing::rotate(&mut root, testing::genesis_assignment());
+    assert_ne!(root.certified_epoch, root.technical.epoch);
+    let history = History { previous, current, known_pair: Some(Bytes::copy_from_slice(&raw)) };
+    let mut log = Log { gas: 100_000, ..Default::default() };
+    let input: SealBuildInput = serde_json::from_value(build(&root, &raw)).unwrap();
+    input.execute(Stub::new(&mut log, &root, history.clone(), 2)).unwrap();
+    let e = log.evidence.unwrap();
+    assert_eq!((e.shardEpoch, e.rootEpoch, e.n, e.rows.len()), (2, 3, 4, 4));
+    let pair = Pair::decode(&raw).unwrap();
+    for i in 0..5 {
+        let mut h = history.clone();
+        match i {
+            0 => h.previous.profile = 1,
+            1 => h.previous.assignment = h.current.assignment.clone(),
+            2 => h.current.shard_epoch = root.certified_epoch,
+            3 => h.current.root_epoch = 1,
+            _ => h.known_pair = Some(Bytes::from_static(&[1])),
+        }
+        assert_eq!(pair.verify(&root, &h), Err(Error::Context(Reason::Mismatch)));
+    }
+}
+
+#[test]
+fn empty_reset_differs_from_zero_qc_turns_and_reissues_keep_first_round() {
+    let previous = context(4, 1);
+    let mut current = previous.clone();
+    current.root_epoch = 2;
+    current.issuance = Issuance::Reset([11; 7]);
+    let old = record(&previous, 4, 0);
+    let reset = record(&current, 4, 11);
+    let pair = frame(&old, &reset);
+    let mut input = root(&pair);
+    input.origin.root_epoch = 2;
+    let mut h = History { previous, current, known_pair: None };
+    Pair::decode(&pair).unwrap().verify(&input, &h).unwrap();
+    h.current.issuance = Issuance::Reset([0; 7]);
+    assert_eq!(
+        Pair::decode(&pair).unwrap().verify(&input, &h),
+        Err(Error::Context(Reason::Mismatch))
+    );
+    h.current.issuance = Issuance::Resolution(NonZeroU64::new(9).unwrap());
+    assert_eq!(Pair::decode(&pair).unwrap().verify(&input, &h), Err(Error::Context(Reason::Stale)));
+    let mut next = record(&h.current, 4, 11);
+    next[88..96].copy_from_slice(&hex!("0100000000010101"));
+    let data = frame(&old, &next);
+    let mut input = root(&data);
+    input.origin.root_epoch = 2;
+    let pair = Pair::decode(&data).unwrap();
+    for seal in [9, 10, 100] {
+        input.origin.root_round = seal;
+        pair.verify(&input, &h).unwrap();
+    }
+    input.origin.root_round = 8;
+    assert_eq!(pair.verify(&input, &h), Err(Error::Context(Reason::Stale)));
+}
+
+#[test]
+fn maximum_gas_exact_quorum_and_full_width_fields() {
+    let mut current = context(16, 2);
+    current.issuance = Issuance::Resolution(NonZeroU64::new(10).unwrap());
+    let mut r = record(&current, 16, u64::MAX);
+    assert_eq!(r.len(), 423);
+    let summary = &mut r[67..];
+    summary[58..60].copy_from_slice(&1024u16.to_be_bytes());
+    summary[67] = 9;
+    for (i, row) in summary[68..].as_chunks_mut::<18>().0.iter_mut().enumerate() {
+        if i < 11 {
+            row.copy_from_slice(&hex!("0400 03fe 03ff 03ff 0400 40 3f 00000010 40 40"));
+        }
+    }
+    let data = frame(&r, &r);
+    let root = root(&data);
+    let h = History { previous: current.clone(), current, known_pair: None };
+    let s: SealCompanion = serde_json::from_value(sealed(&root, Some(&data))).unwrap();
+    for gas in [169_567, 169_568] {
+        let mut log = Log { gas, ..Default::default() };
+        let mut host = Stub::new(&mut log, &root, h.clone(), 2);
+        host.gate.n = 16;
+        let result = s.execute(host);
+        if gas < 169_568 {
+            assert_eq!(result, Err(Error::Proof(Reason::Bounds)));
+            assert_eq!(log.entries, 0);
+        } else {
+            result.unwrap();
+            assert_eq!(log.gas, 0);
+            let e = log.evidence.unwrap();
+            assert_eq!(e.rows[0].lowerNum, 1022);
+            assert_eq!(e.rows[0].rootSuccesses, 63);
+            assert_eq!(e.rows[0].nextCollectorWeight, 16);
+            assert_eq!(e.rows[0].evmSuccesses, 64);
+            assert_eq!(e.samples, 1024);
+        }
+    }
+    r[135..137].copy_from_slice(&1023u16.to_be_bytes());
+    assert_eq!(
+        Pair::decode(&frame(&r, &r)).unwrap().verify(&root, &h),
+        Err(Error::Context(Reason::Bounds))
+    );
+}
+
+#[test]
+fn binding_preimages_roles_and_total_are_checked() {
+    let nodes = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    let keys = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| {
+        let mut key = [i; 33];
+        key[0] = 2;
+        key
+    });
+    let [root, evm] = [0, 4].map(|base| {
+        [0, 1, 2, 3].map(|i| {
+            let node = nodes[base + i];
+            let key = &keys[base + i];
+            Member {
+                id: i as u64 + 1,
+                weight: 16_384,
+                node,
+                key,
+                node_word: keccak256(node),
+                key_hash: keccak256(key),
+            }
+        })
+    });
+    assert!(Assignment::from_projections(&root, &evm).is_ok());
+    for case in 0..8 {
+        let (mut r, mut e) = (root.clone(), evm.clone());
+        match case {
+            0 => r[1].id = 0,
+            1 => e[0].weight -= 1,
+            2 => e[1].node_word = B256::ZERO,
+            3 => r[0].key_hash = B256::ZERO,
+            4 => {
+                r[0].weight += 1;
+                e[0].weight += 1;
+            }
+            5 => e[1] = r[1].clone(),
+            6 => {
+                r.swap(0, 1);
+                e.swap(0, 1);
+            }
+            _ => {
+                r[0].id = 0;
+                e[0].id = 0;
+            }
+        }
+        assert!(Assignment::from_projections(&r, &e).is_err());
+    }
+}
+
+#[test]
+fn service_proof_survives_no_candidate_and_contained_fault_but_never_a_skipped_entry() {
+    let (raw, root, history) = genesis();
+    for completion in [
+        Ok(Completion::Outcome(0)),
+        Ok(Completion::Outcome(1)),
+        Ok(Completion::Outcome(2)),
+        Ok(Completion::Outcome(3)),
+        Ok(Completion::ContainedFault),
+        Err(Reason::Authority),
+    ] {
+        let mut log = Log { gas: 88_832, ..Default::default() };
+        let mut host = Stub::new(&mut log, &root, history.clone(), 2);
+        host.completion = Some(completion);
+        let request: SealBuildInput = serde_json::from_value(build(&root, &raw)).unwrap();
+        let result = request.execute(host);
+        match completion {
+            Ok(Completion::Outcome(2 | 3) | Completion::ContainedFault) => assert_eq!(
+                serde_json::to_value(result.unwrap()).unwrap()["qualityProof"],
+                json!(Bytes::copy_from_slice(&raw))
+            ),
+            _ => assert!(matches!(result, Err(Error::Output(_)))),
+        }
+        assert_eq!((log.gates, log.entries, log.gas), (1, 1, 0));
+    }
+}
+
+mod vectors;

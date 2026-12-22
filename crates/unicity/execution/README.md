@@ -48,6 +48,34 @@ coverage checks run inside the metered `open` call, so they cost gas like any ot
 scan old storage natively. The paired Go node authenticates the root history; this crate does not
 repeat that, and a peer's boolean or a JWT cannot authorize a projection.
 
+## Governed validator evidence
+
+The `quality` module supplies the Rust reader and a single-use `SystemHook` interface.
+It is inactive. The deployed Engine route, journal format, precompiles, contract pins and
+gas reservations are unchanged. Only the system operation calls the private reader.
+
+On the governed route, deserialize the original JSON directly into `quality::SealBuildInput`
+or `quality::SealCompanion` so duplicate keys remain visible. A build always supplies
+`qualityPair`. Compare the entire request on cached job reuse. The local reply has an empty
+witness list until the paired verifier adds the authorizing UC and TR. A sealed companion
+requires those two witnesses in order. The local `pairBinding` identifies the authenticated
+job or block and stays separate from the statistical evidence.
+
+The host must authenticate the ordinary input, verify the pairing and parent, perform the
+open and imports, and supply both historical and current installation and issuance context.
+Keep this work and election in one rollback scope. The reader checks the opened commitments,
+the native records and both assignment bindings. The registry prepares one gate after imports.
+Only Service consumes evidence and debits `60,000 + 6,000 × current members + 16 × pair bytes`
+from the remaining system budget. Even a contained module fault keeps that proof. Replay
+must use the retained companion exactly as received. Never repair missing evidence from cache.
+
+Run `cargo test --locked -p reth-unicity-execution --features test-utils --lib quality`.
+The shared test pins the manifest, source and vectors from
+`bft-core/core/continuity/testdata/validator_quality` under `testdata/validator_quality`.
+Copy the three files byte for byte together when updating the model. The codec and window
+cases use a stub for the absent UC, opened root input and gate. Local tests also exercise
+sealed replay, malformed envelopes, gas exhaustion and post-import decisions.
+
 ## Gross system accounting
 
 The system reservation `g_sys` is `G_admit + G_open + G_finalize`, all gross and pre-refund:
