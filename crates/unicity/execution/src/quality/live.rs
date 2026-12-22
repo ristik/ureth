@@ -4,12 +4,13 @@ use crate::{
     encode_technical, hook::HookError, sha256, wire::SealCompanion, ExecutionError, RootInputV2,
     SEAL_REGISTRY, VALIDATOR_REGISTRY,
 };
-use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
+use alloy_primitives::{b256, keccak256, Address, Bytes, B256, U256};
 use alloy_sol_types::{sol, SolCall, SolValue};
 use std::sync::{Arc, OnceLock};
 
-/// No deployed runtime selects this route until the contracts artifact is pinned.
-pub const SEAL_HASH: B256 = B256::ZERO;
+/// `SealRegistry` with a mandatory per-block VR consumption receipt.
+pub const SEAL_HASH: B256 =
+    b256!("428192412625b96143d970fe0f75ebdd4fd8d46332ad7523d77569c261dea47a");
 
 /// The input is immutable. Concurrent attempts must agree on the deterministic gate result.
 #[derive(Clone, Debug)]

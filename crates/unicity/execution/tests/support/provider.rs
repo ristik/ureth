@@ -32,6 +32,20 @@ pub(crate) struct FixtureProvider {
 }
 
 impl FixtureProvider {
+    /// Import the cold EVM snapshot without dropping nonces or binding preimages.
+    #[allow(dead_code)]
+    pub(crate) fn from_cache(db: &revm::database::CacheDB<revm::database::EmptyDB>) -> Self {
+        let mut provider = Self::default();
+        for (addr, account) in &db.cache.accounts {
+            provider.accounts.insert(*addr, account.info.clone());
+            for (slot, value) in &account.storage {
+                provider.set_storage(*addr, *slot, *value);
+            }
+        }
+        provider.code.extend(db.cache.contracts.iter().map(|(h, c)| (*h, c.clone())));
+        provider
+    }
+
     pub(crate) fn from_json(json: &str) -> Self {
         let genesis: serde_json::Value = serde_json::from_str(json).unwrap();
         let mut this = Self::default();

@@ -77,23 +77,23 @@ const FIXTURE_POS_STANDING: &str = include_str!("../testdata/vr-hook-pos-standin
 /// `test/vr/fixtures/vr-hook.json` at `FIXTURE_SOURCE`, whose CI regenerates that file and compares
 /// it byte for byte. A changed copy here, or a regenerated file there, shows as a mismatch.
 const FIXTURE_SHA256_POA: B256 =
-    alloy_primitives::b256!("a2f3b96289ec7d6f6cb16b8f1eb99d935af65576dcd65ebcca3e92add9f84ac0");
+    alloy_primitives::b256!("ecbc9dadc43c96d08dbec4a73898db7cb84635d5707e3c3555e4d128535ba329");
 /// SHA-256 of `testdata/vr-hook-pos.json`, the copy of `test/vr/fixtures/vr-hook-pos.json` (the
 /// generator under `VR_BUILD=pos`: the PoS-capable VR build, H = 16).
 const FIXTURE_SHA256_POS: B256 =
-    alloy_primitives::b256!("3bd7e03c51abe0e547d10650cc1cfb82da18fd8fe4223d12ade4cddb3f925dc3");
+    alloy_primitives::b256!("716fca0b0613676a5709342dc23240a4b3dd11f9483f4308601d35962a5faaf7");
 /// SHA-256 of `testdata/vr-hook-pos-standing.json`, the copy of
 /// `test/vr/fixtures/vr-hook-pos-standing.json` (`VR_BUILD=pos VR_STANDING=1`: the `PoS16` build
 /// with a standing facet and a custody, the custody being holder 0).
 const FIXTURE_SHA256_POS_STANDING: B256 =
-    alloy_primitives::b256!("ab76fb064c00fd2ef58529f4007ebd3dd4c7e0dcd01096bed2477de91f38b74c");
+    alloy_primitives::b256!("8f6403b522f9002124615fc143660be5cd6b37c4fc53821827083ec4fdd4e82a");
 /// The unicity-pos-contracts commit the fixture was copied from.
 const FIXTURE_SOURCE: &str =
-    "unicity-pos-contracts 40897069dc592e81c1e5b0e2475d6039d0e23c4d (PR #126 merge, PoA)";
+    "unicity-pos-contracts 4ad9fc717aa61292650e95b314d72c277d087f71 (PR #129, PoA)";
 const FIXTURE_SOURCE_POS: &str =
-    "unicity-pos-contracts 40897069dc592e81c1e5b0e2475d6039d0e23c4d (PR #126 merge, PoS, H = 16)";
+    "unicity-pos-contracts 4ad9fc717aa61292650e95b314d72c277d087f71 (PR #129, PoS, H = 16)";
 const FIXTURE_SOURCE_POS_STANDING: &str =
-    "unicity-pos-contracts 40897069dc592e81c1e5b0e2475d6039d0e23c4d (PR #126 merge, PoS standing, H = 16)";
+    "unicity-pos-contracts 4ad9fc717aa61292650e95b314d72c277d087f71 (PR #129, PoS standing, H = 16)";
 /// Every scenario the generator (`test/vr/VRHookState.t.sol`) dumps, exactly.
 const SCENARIOS: [&str; 39] = [
     "attach-revert",
@@ -370,15 +370,15 @@ const POA: Build = Build {
     cap_elect: 4_000_000,
     cap_output: 1_000_000,
     cap_record: 1_500_000,
-    elect_requirement: 8_769_113,
-    record_requirement: 17_998_663,
-    batch_requirement: 52_282_032,
+    elect_requirement: 8_785_359,
+    record_requirement: 18_314_297,
+    batch_requirement: 52_295_033,
     retire_requirement: 0,
-    combined_requirement: 67_771_881,
+    combined_requirement: 68_090_849,
     combined_worst: "mixed-first",
-    expected_hook_record_gas: 2745340,
+    expected_hook_record_gas: 2758177,
     expected_elect_gas: 15_890_148,
-    expected_envelope: 103891028,
+    expected_envelope: 104301812,
 };
 
 const POS: Build = Build {
@@ -388,18 +388,18 @@ const POS: Build = Build {
     fixture_source: FIXTURE_SOURCE_POS,
     standing: false,
     h: 16,
-    cap_elect: 7_000_000,
+    cap_elect: 10_000_000,
     cap_output: 1_500_000,
     cap_record: 2_500_000,
-    elect_requirement: 12_381_115,
-    record_requirement: 19_955_429,
-    batch_requirement: 43_335_124,
-    retire_requirement: 43_620_609,
-    combined_requirement: 59_935_963,
+    elect_requirement: 15_493_355,
+    record_requirement: 20_271_551,
+    batch_requirement: 43_347_488,
+    retire_requirement: 43_632_889,
+    combined_requirement: 60_256_077,
     combined_worst: "mixed-first",
-    expected_hook_record_gas: 4966878,
-    expected_elect_gas: 19_760_140,
-    expected_envelope: 99380188,
+    expected_hook_record_gas: 4992535,
+    expected_elect_gas: 23630133,
+    expected_envelope: 103660693,
 };
 
 const POS_STANDING: Build = Build {
@@ -410,14 +410,14 @@ const POS_STANDING: Build = Build {
     standing: true,
     // custody generation: the custody (holder 0) takes the records, so the retirement batch is
     // cheaper than the closure batch and the switching Boundary dearer
-    record_requirement: 20_010_130,
-    batch_requirement: 43_356_911,
-    retire_requirement: 42_218_421,
-    combined_requirement: 100_988_938,
+    record_requirement: 20_324_410,
+    batch_requirement: 43_367_334,
+    retire_requirement: 42_231_382,
+    combined_requirement: 101_308_930,
     combined_worst: "standing-foreign-split-staged",
-    expected_hook_record_gas: 7889761,
-    expected_elect_gas: 19_760_140,
-    expected_envelope: 146146316,
+    expected_hook_record_gas: 7914761,
+    expected_elect_gas: 23630133,
+    expected_envelope: 150416309,
     ..POS
 };
 
@@ -1513,7 +1513,7 @@ fn elect_gas_covers_the_custody_repair_step_with_the_margin() {
     assert!(b().elect_gas() >= pin(n), "ElectGas {} below pin({n})", b().elect_gas());
     let want = match b().name {
         "poa" => (12_712_118, 15_890_148),
-        _ => (15_808_112, 19_760_140),
+        _ => (18904106, 23630133),
     };
     assert_eq!((n, pin(n)), want, "the contracts' figures for {}", b().name);
     println!(

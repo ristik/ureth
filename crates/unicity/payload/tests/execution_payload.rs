@@ -4141,6 +4141,45 @@ fn assert_build_refused(
 }
 
 #[test]
+fn missing_build_availability_never_installs_a_governed_job() {
+    use reth_unicity_execution::{SEAL_REGISTRY, VALIDATOR_REGISTRY};
+    let (mut client, parent, root, attrs, context, validator) = seal_fixture();
+    let mut input = seal_input(&parent, &root, &attrs);
+    let submit = |client: &Client, input: &SealBuildInput| {
+        prepare_seal_build(
+            client,
+            &context,
+            &validator,
+            &ForkchoiceState::same_hash(genesis_hash()),
+            Some(&attrs),
+            input,
+        )
+    };
+    // Presence must be refused on the existing ungoverned chain.
+    input.quality_pair = Some(vec![0; 302].into());
+    assert!(
+        matches!(submit(&client,&input),Err(SealBuildError::Attributes(e)) if e.contains("unexpected qualityPair"))
+    );
+    // Keep the fixture's verified parent binding, switching only the profile
+    // selector. Refusal must precede fee reads and execution.
+    let seal: serde_json::Value =
+        serde_json::from_str(include_str!("../../execution/testdata/quality-seal-registry.json"))
+            .unwrap();
+    let alloc = &mut Arc::make_mut(&mut client.chain_spec).genesis.alloc;
+    alloc.entry(VALIDATOR_REGISTRY).or_default().code = Some(vec![1].into());
+    alloc.entry(SEAL_REGISTRY).or_default().code =
+        Some(seal["runtimeBytecode"].as_str().unwrap().parse().unwrap());
+    assert!(
+        matches!(submit(&client,&input),Err(SealBuildError::Attributes(e)) if e.contains("invalid qualityPair"))
+    );
+    input.quality_pair = None;
+    assert!(
+        matches!(submit(&client,&input),Err(SealBuildError::Attributes(e)) if e.contains("missing certified qualityPair"))
+    );
+    assert!(context.registry.is_empty());
+}
+
+#[test]
 fn a_build_names_its_pair_binding_and_retains_it_on_the_job() {
     let (outcome, context) = build_under(
         |_| {},
