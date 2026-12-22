@@ -77,23 +77,23 @@ const FIXTURE_POS_STANDING: &str = include_str!("../testdata/vr-hook-pos-standin
 /// `test/vr/fixtures/vr-hook.json` at `FIXTURE_SOURCE`, whose CI regenerates that file and compares
 /// it byte for byte. A changed copy here, or a regenerated file there, shows as a mismatch.
 const FIXTURE_SHA256_POA: B256 =
-    alloy_primitives::b256!("374c5444b7ced80cd44f4c1b497c718ad3f4dae73f97fdc0193d9d2648c931b3");
+    alloy_primitives::b256!("042f57c80decd1caec0d203699cc723acb70ddc118c6deb0084715c7684104d6");
 /// SHA-256 of `testdata/vr-hook-pos.json`, the copy of `test/vr/fixtures/vr-hook-pos.json` (the
 /// generator under `VR_BUILD=pos`: the PoS-capable VR build, H = 16).
 const FIXTURE_SHA256_POS: B256 =
-    alloy_primitives::b256!("34c6755db89375b9784e35e92f9f2ee533fb9737e4bb6667ed45e1672a984df7");
+    alloy_primitives::b256!("85f29e3e6af70247995c02cb23758f68b1bd6b565de2913fa03eba9d9f4ccfe7");
 /// SHA-256 of `testdata/vr-hook-pos-standing.json`, the copy of
 /// `test/vr/fixtures/vr-hook-pos-standing.json` (`VR_BUILD=pos VR_STANDING=1`: the `PoS16` build
 /// with a standing facet and a custody, the custody being holder 0).
 const FIXTURE_SHA256_POS_STANDING: B256 =
-    alloy_primitives::b256!("7fbbaa0fc8df2e8f7d807d00badeaea901b6e21d59fd94ee7b2f5e14d2bdd717");
+    alloy_primitives::b256!("4149ac26c78ce771ec635f4cbce7aa1f1922e652e7e58fae5e73534996394759");
 /// The unicity-pos-contracts commit the fixture was copied from.
 const FIXTURE_SOURCE: &str =
-    "unicity-pos-contracts 6340ae9ba60cd80138f179d1488a7ddd751fbab4 (registry feasibility, PoA)";
+    "unicity-pos-contracts 2ec1834f4bfa9e0951a580af0d2a195f657c5c05 (committee progress, PoA)";
 const FIXTURE_SOURCE_POS: &str =
-    "unicity-pos-contracts 6340ae9ba60cd80138f179d1488a7ddd751fbab4 (registry feasibility, PoS, H = 16)";
+    "unicity-pos-contracts 2ec1834f4bfa9e0951a580af0d2a195f657c5c05 (committee progress, PoS, H = 16)";
 const FIXTURE_SOURCE_POS_STANDING: &str =
-    "unicity-pos-contracts 6340ae9ba60cd80138f179d1488a7ddd751fbab4 (registry feasibility, PoS standing, H = 16)";
+    "unicity-pos-contracts 2ec1834f4bfa9e0951a580af0d2a195f657c5c05 (committee progress, PoS standing, H = 16)";
 /// Every scenario the generator (`test/vr/VRHookState.t.sol`) dumps, exactly.
 const SCENARIOS: [&str; 39] = [
     "attach-revert",

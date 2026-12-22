@@ -1,7 +1,7 @@
 """Export cold, pre-gate state from a contracts checkout with its Foundry dependencies.
 
 Run with python3 generate-quality-hook.py /path/to/unicity-pos-contracts
-on contracts c58596c376250518e2797b60c2e08b3bfe57bb5a. Only a temporary copy is instrumented.
+on contracts 2ec1834f4bfa9e0951a580af0d2a195f657c5c05. Only a temporary copy is instrumented.
 """
 
 import json
@@ -61,7 +61,7 @@ def instrument(work):
             require(evidence.excluded(1));
             _advance(vr.activeModule().stallDeadline + 1, 1200);
             // The infeasible removal must leave a healthy module in Service.
-            // Use an independent adapter fault to reach Native for the replay.
+            // An independent adapter fault must not strand a due retry.
             Gate memory service = gate();
             assertEq(service.path, 2);
             QualityEvidence memory proof = sample(service);
@@ -69,11 +69,12 @@ def instrument(work):
             assertEq(consume(proof), VRC.ELECT_NO_CANDIDATE);
             vm.clearMockedCalls();
             assertEq(vr.health(), VRC.FAULTED);
-            _advance(1, 2);
+            _advance(601, 1201);
             uint256 snap = vm.snapshotState();
-            assertEq(gate().path, 3);
-            assertEq(_vrElect(ORIGIN), VRC.ELECT_NOT_DUE);
-            assertEq(vr.openOutput(), bytes32(0));
+            Gate memory retry = gate();
+            assertEq(retry.path, 2);
+            assertEq(consume(sample(retry)), VRC.ELECT_RESERVED);
+            assertTrue(vr.openOutput() != bytes32(0));
             require(vm.revertToState(snap));
         } else if (!vm.envBool("QUALITY_IDLE")) {""")
     s = s.replace("_advance(600, 1200);", 'if (!vm.envBool("QUALITY_NATIVE")) _advance(600, 1200);')
