@@ -19,7 +19,8 @@ reth-cli.workspace = true
 reth-config = { workspace = true, features = ["serde"] }
 reth-prune-types.workspace = true
 reth-unicity-payload.workspace = true
-reth-unicity-execution.workspace = true
+# Keep blst independent of the build host's ADX support, even without default features.
+reth-unicity-execution = { workspace = true, features = ["portable"] }
 reth-cli-util.workspace = true
 
 # checkpoint
