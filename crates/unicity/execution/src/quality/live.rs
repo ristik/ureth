@@ -198,7 +198,7 @@ sol! {
     }
     // Static tuples have the same ABI when grouped at a word boundary.
     struct PolicyLimits {
-        uint128 bondUnit; uint128 minBond; uint64 maxVotes;
+        uint128 bondUnit; uint128 minBond; uint128 maxVotingStake; uint64 maxVotes;
         Rate shareCap; Rate poorRate; Rate healthyRate; Rate turnover;
         uint8 otherPoorMax; Rate routineDistance; Rate repairDistance;
         uint8 firstExclusion; uint8 maxExclusion; uint8 newcomerDeferral;

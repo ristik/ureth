@@ -1,7 +1,7 @@
-"""Export cold, pre-gate state from a #129 checkout with its Foundry dependencies.
+"""Export cold, pre-gate state from a contracts checkout with its Foundry dependencies.
 
 Run with python3 generate-quality-hook.py /path/to/unicity-pos-contracts
-at 21b4d77495e3cdd911ffa1ebbce44aa58f1ff844. Only a temporary copy is instrumented.
+on contracts bb454dce47cf2a0c0e023834eece72e1161e902c. Only a temporary copy is instrumented.
 """
 
 import json
@@ -33,7 +33,7 @@ def instrument(work):
             vm.serializeUint(metaKey,"time",ucTime);
             for (uint256 i=0; i<genesisSize; ++i) {
                 vm.serializeBytes(metaKey,string.concat("key",vm.toString(i)),_rootKey(i));
-                vm.serializeUint(metaKey,string.concat("weight",vm.toString(i)),_initialBond(i)/(100*UCT));
+                vm.serializeUint(metaKey,string.concat("weight",vm.toString(i)),vr.committee()[i].weight);
             }
             QualityStatus memory st = quality.qualityStatus();
             vm.writeJson(vm.serializeBytes32(metaKey,"digest",st.acknowledgedDigest), string.concat(dir,"host-meta.json"));
@@ -60,10 +60,21 @@ def instrument(work):
             vm.store(address(evidence), keccak256(abi.encode(uint64(1), uint256(11))), bytes32(uint256(1)));
             require(evidence.excluded(1));
             _advance(vr.activeModule().stallDeadline + 1, 1200);
+            // The infeasible removal must leave a healthy module in Service.
+            // An independent adapter fault must not strand a due retry.
+            Gate memory service = gate();
+            assertEq(service.path, 2);
+            QualityEvidence memory proof = sample(service);
+            vm.mockCallRevert(ADAPTER, bytes(""), bytes("fault"));
+            assertEq(consume(proof), VRC.ELECT_NO_CANDIDATE);
+            vm.clearMockedCalls();
+            assertEq(vr.health(), VRC.FAULTED);
+            _advance(601, 1201);
             uint256 snap = vm.snapshotState();
-            assertEq(gate().path, 3);
-            assertEq(_vrElect(ORIGIN), VRC.ELECT_NOT_DUE);
-            assertEq(vr.openOutput(), bytes32(0));
+            Gate memory retry = gate();
+            assertEq(retry.path, 2);
+            assertEq(consume(sample(retry)), VRC.ELECT_RESERVED);
+            assertTrue(vr.openOutput() != bytes32(0));
             require(vm.revertToState(snap));
         } else if (!vm.envBool("QUALITY_IDLE")) {""")
     s = s.replace("_advance(600, 1200);", 'if (!vm.envBool("QUALITY_NATIVE")) _advance(600, 1200);')

@@ -1,4 +1,4 @@
-//! Cold #129 registry against a real `SealRegistry`, with the B1 fixture as parent.
+//! Cold governed registry against a real `SealRegistry`, with the B1 fixture as parent.
 use super::*;
 use crate::{
     hook::{HookEnv, RecordsHook},
@@ -620,26 +620,25 @@ fn refused_evidence_and_unfinished_jobs_cannot_be_served() {
 }
 
 #[test]
-fn native_without_a_bindable_change_completes_and_replays() {
-    // Removing the excluded seat leaves exactly four. Binding the scheduled
-    // removal as well would cross the minimum. The contract rolls back its
-    // tentative reservation, records consumption and returns NotDue.
-    complete_block("native", false);
+fn failed_module_without_a_bindable_native_change_retries_service() {
+    // Removing both seats would cross the minimum. At the next due gate
+    // Service must consume its proof and reserve the exclusion alone.
+    complete_block("native", true);
     let case = Case::new("native");
     let build = Job::build(&case.input, case.pair.clone()).unwrap();
     let (out, after) = case.execute(&build, 230_000_000).unwrap();
     let hook = out.governed_hook.unwrap();
-    assert_eq!(hook.elected, Some(1));
-    assert_eq!(hook.reader_gas, 0);
-    assert_eq!(build.reply().unwrap(), None);
-    let sealed = Job::sealed(&case.input, &case.sealed(None)).unwrap();
+    assert_eq!((hook.path, hook.elected), (Some(2), Some(2)));
+    assert!(hook.reader_gas > 0);
+    assert_eq!(build.reply().unwrap(), Some(case.pair.clone()));
+    let sealed = Job::sealed(&case.input, &case.sealed(Some(case.pair.clone()))).unwrap();
     let (again, db) = case.execute(&sealed, 230_000_000).unwrap();
     assert_eq!(out, again);
     assert_eq!(trie(&after), trie(&db));
-    let extra = Job::sealed(&case.input, &case.sealed(Some(case.pair.clone()))).unwrap();
+    let missing = Job::sealed(&case.input, &case.sealed(None)).unwrap();
     assert!(matches!(
-        case.execute(&extra, 230_000_000),
-        Err(ExecutionError::Hook(crate::hook::HookError::Quality(Error::Proof(Reason::Extra))))
+        case.execute(&missing, 230_000_000),
+        Err(ExecutionError::Hook(crate::hook::HookError::Quality(Error::Proof(Reason::Missing))))
     ));
     assert!(check_outcome(2, Completion::Outcome(1)).is_err());
     assert!(check_outcome(3, Completion::Outcome(0)).is_err());
