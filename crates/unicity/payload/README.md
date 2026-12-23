@@ -205,8 +205,9 @@ execution-client pin are unchanged.
 `TransactionsManager` validates, deduplicates and propagates with its bounded announce/fetch
 machinery) and wraps the handle as `TxGossipNetwork`:
 
-- **No downloads.** `fetch_client` returns `NoopFullBlockClient`; the pipeline and the engine's block
-  downloader take their client from there. `NewBlock`/`NewBlockHashes` are already refused after the
+- **No downloads.** `fetch_client` returns a disabled `NoopFullBlockClient`; the engine skips
+  download requests and the pipeline's requests stay pending without retry wakes.
+  `NewBlock`/`NewBlockHashes` are already refused after the
   merge. A block advances the canonical head only through the authenticated seal methods.
 - **The configured peer set.** The network is built with `trusted_nodes_only`: only peers added as
   *trusted* (`--trusted-peers`, `admin_addTrustedPeer`, or the shard node on membership changes;

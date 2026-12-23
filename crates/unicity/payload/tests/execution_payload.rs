@@ -6464,7 +6464,8 @@ async fn rules_v1_publishes_the_verified_bridge_receipt_profile() {
 /// The Unicity node fetches nothing from peers (`TxGossipNetwork::fetch_client`), so an unknown
 /// parent has to be a stateless SYNCING that the shard node resolves by presenting the ancestor
 /// through the same authenticated route. This drives a real launched node over its JWT port and
-/// checks that no SYNCING verdict outlives the arrival of the missing ancestor.
+/// checks that a follower several blocks behind still reports SYNCING, then imports and finalizes
+/// each missing block through the sealed route, reaching the exact captured head.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_follower_given_a_block_before_its_parent_recovers_once_the_parent_arrives(
 ) -> eyre::Result<()> {
@@ -6477,7 +6478,15 @@ async fn a_follower_given_a_block_before_its_parent_recovers_once_the_parent_arr
     };
     use reth_tasks::Runtime;
 
-    let history = capture_route_history(&[(1, 1, true), (2, 1, false), (3, 1, true)]).await;
+    let history = capture_route_history(&[
+        (1, 1, true),
+        (2, 1, false),
+        (3, 1, false),
+        (4, 1, false),
+        (5, 1, false),
+        (6, 1, false),
+    ])
+    .await;
     let (_, _, _, _, context, _) = seal_fixture();
     let unicity = UnicityNode::new(SealJobRegistry::new(), context.seal);
     let mut network = NetworkArgs::default().with_unused_ports();
@@ -6515,6 +6524,13 @@ async fn a_follower_given_a_block_before_its_parent_recovers_once_the_parent_arr
         }
     };
     let hash = |index: usize| history.blocks[index].payload.block().hash();
+    let tip = history.blocks.len() - 1;
+
+    // As in crash recovery, the first FCU can target a certified head several blocks ahead of
+    // the local executor. The entire chain must still arrive with authenticated companions.
+    assert!(commit(hash(tip)).await?.payload_status.is_syncing());
+    assert!(import(&history.blocks[tip]).await?.is_syncing());
+    assert_eq!(node.provider.best_block_number()?, 0);
 
     // The child arrives first: its parent is unknown, so the node answers SYNCING without
     // forwarding it, and a commit of it names a head the node cannot obtain on its own.
@@ -6527,14 +6543,29 @@ async fn a_follower_given_a_block_before_its_parent_recovers_once_the_parent_arr
     assert!(import(&history.blocks[0]).await?.is_valid());
     assert!(import(&history.blocks[1]).await?.is_syncing());
     assert!(commit(hash(0)).await?.payload_status.is_valid());
+    assert_eq!(
+        node.provider.finalized_block_num_hash()?,
+        Some(BlockNumHash { number: 1, hash: hash(0) })
+    );
+    assert!(commit(hash(tip)).await?.payload_status.is_syncing());
 
     // Nothing of the earlier SYNCING verdicts or the unanswerable download persists: the child and
-    // its successor import and commit normally.
+    // all subsequent blocks import and commit normally, even after the far-ahead FCU.
     for index in 1..history.blocks.len() {
         let status = import(&history.blocks[index]).await?;
         assert!(status.is_valid(), "block {}: {status:?}", index + 1);
         let updated = commit(hash(index)).await?;
         assert!(updated.payload_status.is_valid(), "block {}: {updated:?}", index + 1);
+        let number = index as u64 + 1;
+        assert_eq!(node.provider.best_block_number()?, number);
+        assert_eq!(
+            node.provider.finalized_block_num_hash()?,
+            Some(BlockNumHash { number, hash: hash(index) })
+        );
+        assert_eq!(
+            node.provider.header_by_number(number)?.unwrap().state_root,
+            history.blocks[index].payload.block().header().state_root
+        );
     }
     assert_eq!(node.provider.best_block_number()?, history.blocks.len() as u64);
     assert_eq!(node.provider.chain_info()?.best_hash, hash(history.blocks.len() - 1));

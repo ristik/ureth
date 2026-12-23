@@ -70,6 +70,11 @@ pub trait BlockClient:
 {
     /// The Block type that this client fetches.
     type Block: Block;
+
+    /// Whether block downloads are permanently disabled for this client.
+    fn block_downloads_disabled(&self) -> bool {
+        false
+    }
 }
 
 /// The [`BlockClient`] providing Ethereum block parts.
