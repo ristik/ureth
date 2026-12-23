@@ -1,4 +1,4 @@
-//! Separate governed route. The existing Engine methods keep their strict field sets.
+//! Bounded Engine JSON decoding shared by the standalone reader and live admission.
 
 use super::{
     codec::{MAX_PAIR, MIN_PAIR},
@@ -147,6 +147,66 @@ impl<'a> Input<'a> {
         let pair = self.pair.map(Pair::decode).transpose()?;
         Ok((root, pair))
     }
+}
+
+// The live endpoint also carries legacy profiles, and a local build reply has
+// no witnesses yet. Route-specific presence and authentication follow decoding.
+impl<'de> Deserialize<'de> for crate::wire::SealBuildInput {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Fields {
+            root_input: Root,
+            #[serde(deserialize_with = "transitions")]
+            transitions: Vec<Transition>,
+            b1_update: Update,
+            records: Records,
+            pair_binding: Binding,
+            #[serde(default, deserialize_with = "present")]
+            quality_pair: Option<Proof>,
+        }
+        let b: Fields = object(d)?;
+        Ok(Self {
+            root_input: b.root_input.0,
+            transitions: b.transitions.into_iter().map(|t| t.0).collect(),
+            b1_update: b.b1_update.0,
+            records: b.records.0,
+            pair_binding: b.pair_binding.0,
+            quality_pair: b.quality_pair.map(|p| p.0),
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for crate::wire::SealCompanion {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Fields {
+            root_input: Root,
+            b1_update: Update,
+            records: Records,
+            pair_binding: Binding,
+            witnesses: Vec<Hex<0, 1048576>>,
+            provenance: String,
+            #[serde(default, deserialize_with = "present")]
+            quality_proof: Option<Proof>,
+        }
+        let c: Fields = object(d)?;
+        Ok(Self {
+            root_input: c.root_input.0,
+            b1_update: c.b1_update.0,
+            records: c.records.0,
+            pair_binding: c.pair_binding.0,
+            witnesses: c.witnesses.into_iter().map(|w| w.0).collect(),
+            provenance: c.provenance,
+            quality_proof: c.quality_proof.map(|p| p.0),
+        })
+    }
+}
+
+/// Decode a present checkpoint proof using the exact same bounds as the Engine route.
+pub fn quality_bytes<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Bytes>, D::Error> {
+    Proof::deserialize(d).map(|p| Some(p.0))
 }
 
 // Default applies only to omission. Explicit null must reach the strict hex decoder.

@@ -158,6 +158,12 @@ struct BlockData {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ReplayInput {
     #[serde(
+        default,
+        deserialize_with = "reth_unicity_execution::quality::quality_bytes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    quality_proof: Option<Bytes>,
+    #[serde(
         deserialize_with = "bounded_bytes::<_, { reth_unicity_execution::wire::MAX_ROOT_INPUT_BYTES }>"
     )]
     root_input: Bytes,
@@ -171,7 +177,12 @@ struct ReplayInput {
 
 impl From<SealCompanion> for ReplayInput {
     fn from(value: SealCompanion) -> Self {
-        Self { root_input: value.root_input, b1_update: value.b1_update, records: value.records }
+        Self {
+            quality_proof: value.quality_proof,
+            root_input: value.root_input,
+            b1_update: value.b1_update,
+            records: value.records,
+        }
     }
 }
 
@@ -207,6 +218,7 @@ impl Admission {
             "local admission witnesses exceed their byte limit"
         );
         Ok(SealCompanion {
+            quality_proof: input.quality_proof.clone(),
             root_input: input.root_input.clone(),
             b1_update: input.b1_update.clone(),
             records: input.records.clone(),

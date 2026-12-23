@@ -1,16 +1,19 @@
-//! Governed validator evidence, independent of the deployed hook and legacy Engine route.
+//! Governed validator evidence for the live system operation and standalone reader.
 //!
 //! Only the pre-transaction system operation can read evidence. There is no address, public
 //! selector, claimed caller, or cache fallback. The host owns authentication and the block
 //! journal. On any error it must discard the operation, including gate writes.
 
 mod codec;
+mod live;
+pub(crate) use live::live_assignment;
+pub use live::{Job, SEAL_HASH};
 mod envelope;
 #[cfg(test)]
 mod tests;
 
 pub use codec::{Assignment, Member, Pair};
-pub use envelope::{BuildReply, SealBuildInput, SealCompanion};
+pub use envelope::{quality_bytes, BuildReply, SealBuildInput, SealCompanion};
 
 use crate::{
     encode_technical, sha256,
@@ -19,11 +22,18 @@ use crate::{
 };
 use alloy_primitives::{Bytes, B256};
 use alloy_sol_types::{sol, SolValue};
+#[cfg(test)]
 use codec::Record;
 use envelope::{Input, Route};
+#[cfg(test)]
 use std::num::NonZeroU64;
 
 sol! {
+    /// Prepare exactly one decision before the consuming call.
+    function qualityGate(bytes32 origin) external returns (Gate);
+    /// The registry consumes the supplied authenticated rows.
+    function electWithQuality(bytes32 origin, QualityEvidence evidence) external returns (uint8);
+
     /// Certified clocks returned by the registry.
     #[derive(Debug, PartialEq, Eq)]
     struct Clock { uint64 progress; uint64 ucTime; }
@@ -66,8 +76,8 @@ pub trait SystemHook: Sized {
     /// Open once and apply all pre-election imports. Return the actual opened commitments.
     fn authenticate_and_open(&mut self, input: Admission<'_>) -> Result<Opened, Reason>;
 
-    /// Retrieve verified installation and issuance history under this operation's scoped TR.
-    fn history(&self, tr_hash: B256) -> Result<History, Reason>;
+    /// Read the current installed roster after applying the ordered records.
+    fn assignment(&mut self) -> Result<Assignment, Reason>;
 
     /// Execute qualityGate exactly once after imports. Return its bounded static ABI result.
     fn quality_gate(&mut self, origin: B256) -> Result<Bytes, Reason>;
@@ -104,6 +114,7 @@ pub struct Opened {
     pub origin: B256,
 }
 
+#[cfg(test)]
 /// Verified history, independent of any proposed pair.
 #[derive(Debug, Clone)]
 pub struct History {
@@ -115,6 +126,7 @@ pub struct History {
     pub known_pair: Option<Bytes>,
 }
 
+#[cfg(test)]
 /// Authenticated context for exactly one record.
 #[derive(Debug, Clone)]
 pub struct RecordContext {
@@ -130,6 +142,7 @@ pub struct RecordContext {
     pub issuance: Issuance,
 }
 
+#[cfg(test)]
 /// Zero observation rounds are reserved for these two explicit initialization events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Issuance {
@@ -283,7 +296,7 @@ fn execute(input: Input<'_>, mut host: impl SystemHook) -> Result<bool, Error> {
         return Err(invalid)
     }
     if let Some(pair) = &pair {
-        pair.verify(&root, &host.history(hash).map_err(Error::Context)?)?;
+        pair.check_current(&root, &host.assignment().map_err(Error::Context)?)?;
     }
     let gate = Gate::checked(&host.quality_gate(origin).map_err(Error::Gate)?, &root)?;
     let entry = if gate.required {
@@ -296,19 +309,27 @@ fn execute(input: Input<'_>, mut host: impl SystemHook) -> Result<bool, Error> {
         Entry::Ordinary
     };
     let completion = host.elect(origin, entry).map_err(Error::Output)?;
-    match (gate.path, completion) {
+    check_outcome(gate.path, completion)?;
+    Ok(gate.required)
+}
+
+pub(crate) const fn check_outcome(path: u8, completion: Completion) -> Result<(), Error> {
+    match (path, completion) {
         (0, Completion::Outcome(0)) |
         (1, Completion::Outcome(1)) |
-        (2 | 3, Completion::Outcome(2 | 3)) |
+        (2, Completion::Outcome(2 | 3)) |
+        // Native may consume the ordinary gate yet bind no scheduled change.
+        // VR undoes that reservation and returns NotDue with the receipt set.
+        (3, Completion::Outcome(1..=3)) |
         (4, Completion::Outcome(0..=3)) |
         (2 | 4, Completion::ContainedFault) => (),
         _ => return Err(Error::Output(Reason::Mismatch)),
     }
-    Ok(gate.required)
+    Ok(())
 }
 
 impl Gate {
-    fn checked(raw: &[u8], root: &RootInputV2) -> Result<Self, Error> {
+    pub(crate) fn checked(raw: &[u8], root: &RootInputV2) -> Result<Self, Error> {
         if raw.len() != 13 * 32 {
             return Err(Error::Gate(Reason::Length))
         }
@@ -337,6 +358,7 @@ impl Gate {
     }
 }
 
+#[cfg(test)]
 impl Pair<'_> {
     fn verify(&self, root: &RootInputV2, history: &History) -> Result<(), Error> {
         let current = &history.current;
@@ -360,6 +382,7 @@ impl Pair<'_> {
     }
 }
 
+#[cfg(test)]
 impl RecordContext {
     fn bind(&self, record: &Record) -> Result<(), Error> {
         if self.profile != record.profile ||
@@ -399,7 +422,7 @@ impl RecordContext {
 }
 
 // Private and consuming. No election catch can swallow a failed read or turn it into a retry.
-fn read_validator_quality(
+pub(crate) fn read_validator_quality(
     origin: B256,
     root: &RootInputV2,
     pair: Pair<'_>,

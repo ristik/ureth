@@ -10,6 +10,7 @@ use tempfile::tempdir;
 /// A companion whose fields all differ per `tag`, so a mix-up is visible.
 fn companion(tag: u8) -> SealCompanion {
     SealCompanion {
+        quality_proof: None,
         root_input: Bytes::from(vec![tag; 32]),
         b1_update: Bytes::from(vec![tag; 17]),
         records: Bytes::from(vec![tag ^ 0x55; 19]),
@@ -79,6 +80,42 @@ fn conflicting_accounting_for_one_hash_is_refused() {
     wrong_chain.chain_id += 1;
     assert!(matches!(store.put_accounting(wrong_chain), Err(StoreError::Corrupt(_))));
     assert_eq!(store.get_accounting(hash(0x22)).unwrap(), Some(record));
+}
+
+#[test]
+fn a_late_build_reply_does_not_erase_sealed_witnesses() {
+    let (_dir, store) = store();
+    let mut sealed = companion(12);
+    sealed.quality_proof = Some(Bytes::from(vec![1; 302]));
+    let build = SealCompanion {
+        witnesses: vec![],
+        provenance: "build".into(),
+        pair_binding: Bytes::from_static(b"local"),
+        ..sealed.clone()
+    };
+    store.put(hash(12), 7, &build).unwrap();
+    store.put(hash(12), 7, &sealed).unwrap();
+    store.put(hash(12), 7, &build).unwrap();
+    assert_eq!(store.get(hash(12)).unwrap(), Lookup::Found(sealed));
+}
+
+#[test]
+fn proof_is_immutable_across_retries_and_restart() {
+    let (dir, store) = store();
+    let mut value = companion(11);
+    value.quality_proof = Some(Bytes::from(vec![7; 848]));
+    store.put(hash(11), 7, &value).unwrap();
+    store.put(hash(11), 7, &value).unwrap();
+    for proof in [None, Some(Bytes::from(vec![8; 848]))] {
+        let wrong = SealCompanion { quality_proof: proof, ..value.clone() };
+        assert!(store.put(hash(11), 8, &wrong).is_err());
+    }
+    store.put(hash(12), 7, &companion(12)).unwrap();
+    assert!(store.put(hash(12), 7, &value).is_err());
+    drop(store);
+    let reopened = open(dir.path()).unwrap();
+    assert_eq!(reopened.get(hash(11)).unwrap(), Lookup::Found(value));
+    assert_eq!(reopened.get(hash(12)).unwrap(), Lookup::Found(companion(12)));
 }
 
 #[test]

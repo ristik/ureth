@@ -216,6 +216,7 @@ fn answer(request: Request) -> serde_json::Value {
                 },
             };
             let input = SealBuildInput {
+                quality_pair: None,
                 root_input: root.canonical_cbor().unwrap().into(),
                 transitions: root.transitions.iter().cloned().map(Into::into).collect(),
                 b1_update: update,

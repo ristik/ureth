@@ -9,7 +9,7 @@
 //!
 //! Layout, in order:
 //!
-//! 1. one version byte, currently [`RECORD_VERSION`];
+//! 1. one version byte, [`RECORD_VERSION`] or [`PROOF_VERSION`];
 //! 2. `root_input`, one length-prefixed frame;
 //! 3. `b1_update`, one length-prefixed frame, the exact update bytes the root input commits to;
 //! 4. `records`, one length-prefixed frame, the exact root-record import bytes the root input
@@ -18,6 +18,7 @@
 //! 6. the witness count as a four-byte big-endian integer, followed by that many length-prefixed
 //!    frames;
 //! 7. `provenance`, one length-prefixed UTF-8 frame.
+//! 8. Version 3 alone appends one bounded quality proof frame.
 //!
 //! There is no compression and no field is optional, so there is exactly one encoding per value.
 //! An unknown version byte is refused with [`StoreError::UnknownVersion`] rather than skipped,
@@ -30,8 +31,9 @@ use reth_unicity_execution::wire::SealCompanion;
 
 use crate::StoreError;
 
-/// The only record version this crate writes and accepts.
+/// Legacy records and every block that omits its proof remain byte-identical.
 pub(crate) const RECORD_VERSION: u8 = 2;
+const PROOF_VERSION: u8 = 3;
 
 /// Width of every length prefix and of the witness count, in bytes.
 const LENGTH_BYTES: usize = 4;
@@ -51,7 +53,7 @@ const MAX_WITNESS_PREALLOC: usize = 1024;
 /// told what to keep and validating the companion's contents is the caller's job, not the store's.
 pub(crate) fn encode(companion: &SealCompanion) -> Result<Vec<u8>, StoreError> {
     let mut out = Vec::new();
-    out.push(RECORD_VERSION);
+    out.push(if companion.quality_proof.is_some() { PROOF_VERSION } else { RECORD_VERSION });
     put_frame(&mut out, &companion.root_input)?;
     put_frame(&mut out, &companion.b1_update)?;
     put_frame(&mut out, &companion.records)?;
@@ -61,7 +63,18 @@ pub(crate) fn encode(companion: &SealCompanion) -> Result<Vec<u8>, StoreError> {
         put_frame(&mut out, witness)?;
     }
     put_frame(&mut out, companion.provenance.as_bytes())?;
+    if let Some(proof) = &companion.quality_proof {
+        check_proof(proof)?;
+        put_frame(&mut out, proof)?;
+    }
     Ok(out)
+}
+
+fn check_proof(proof: &[u8]) -> Result<(), StoreError> {
+    if !(302..=848).contains(&proof.len()) {
+        return Err(StoreError::MalformedRecord("invalid quality proof length"))
+    }
+    Ok(())
 }
 
 /// Decodes exactly one store record back into a companion.
@@ -73,7 +86,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<SealCompanion, StoreError> {
     let mut reader = Reader { bytes, offset: 0 };
 
     let version = reader.read_u8()?;
-    if version != RECORD_VERSION {
+    if version != RECORD_VERSION && version != PROOF_VERSION {
         return Err(StoreError::UnknownVersion(version));
     }
 
@@ -92,11 +105,26 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<SealCompanion, StoreError> {
         .map_err(|_| StoreError::MalformedRecord("provenance is not valid UTF-8"))?
         .to_owned();
 
+    let quality_proof = if version == PROOF_VERSION {
+        let proof = reader.read_frame()?;
+        check_proof(proof)?;
+        Some(Bytes::copy_from_slice(proof))
+    } else {
+        None
+    };
     if !reader.is_empty() {
         return Err(StoreError::MalformedRecord("trailing bytes after record"));
     }
 
-    Ok(SealCompanion { root_input, b1_update, records, pair_binding, witnesses, provenance })
+    Ok(SealCompanion {
+        quality_proof,
+        root_input,
+        b1_update,
+        records,
+        pair_binding,
+        witnesses,
+        provenance,
+    })
 }
 
 /// Appends one length-prefixed frame.
@@ -177,6 +205,7 @@ mod tests {
 
     fn companion(root_input: &[u8], witnesses: &[&[u8]], provenance: &str) -> SealCompanion {
         SealCompanion {
+            quality_proof: None,
             root_input: Bytes::copy_from_slice(root_input),
             b1_update: Bytes::copy_from_slice(b"opaque-b1-update"),
             records: Bytes::copy_from_slice(b"opaque-records-import"),
@@ -189,6 +218,28 @@ mod tests {
     // The codec is opaque framing, so the root input is an arbitrary blob here. Whether it is
     // canonical CBOR is a property of the companion's producer, not of the store.
     const ROOT_INPUT: &[u8] = b"opaque-root-input";
+
+    #[test]
+    fn only_a_bounded_final_frame_may_follow_a_version_three_record() {
+        let mut value = companion(ROOT_INPUT, &[], "build");
+        let mut legacy = encode(&value).unwrap();
+        assert_eq!(legacy[0], 2);
+        legacy[0] = 3;
+        assert!(decode(&legacy).is_err());
+        for len in [0, 301, 302, 848, 849] {
+            value.quality_proof = Some(vec![1; len].into());
+            let mut raw = legacy.clone();
+            put_frame(&mut raw, &vec![1; len]).unwrap();
+            if (302..=848).contains(&len) {
+                assert_eq!(encode(&value).unwrap(), raw);
+                assert_eq!(decode(&raw).unwrap(), value);
+                raw[0] = 2;
+            } else {
+                assert!(encode(&value).is_err());
+            }
+            assert!(decode(&raw).is_err());
+        }
+    }
 
     #[test]
     fn decode_of_encode_returns_the_same_value() {

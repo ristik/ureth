@@ -349,7 +349,11 @@ impl ResolvedPayloadJob {
         self.parent == other.parent &&
             self.attributes == other.attributes &&
             self.pair_binding == other.pair_binding &&
-            self.evm_config.root_input() == other.evm_config.root_input()
+            self.evm_config.root_input() == other.evm_config.root_input() &&
+            self.evm_config.b1_update() == other.evm_config.b1_update() &&
+            self.evm_config.records() == other.evm_config.records() &&
+            self.evm_config.quality_job().map(|j| j.bytes()) ==
+                other.evm_config.quality_job().map(|j| j.bytes())
     }
 }
 

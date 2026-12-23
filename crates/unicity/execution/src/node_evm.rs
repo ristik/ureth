@@ -135,7 +135,12 @@ impl UnicityBlockExecutionRegistry {
         if let Some(position) =
             inner.entries.iter().position(|(existing, _)| *existing == commitment)
         {
-            if inner.entries[position].1.root_input() == input.root_input() {
+            let existing = &inner.entries[position].1;
+            if existing.root_input() == input.root_input() &&
+                existing.b1() == input.b1() &&
+                existing.quality_job().map(|j| j.bytes()) ==
+                    input.quality_job().map(|j| j.bytes())
+            {
                 return Ok(());
             }
             return Err(BlockExecutionRegistryError::ConflictingInput(commitment));
