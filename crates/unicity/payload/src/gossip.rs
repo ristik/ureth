@@ -325,7 +325,7 @@ impl<N: NetworkPrimitives> BlockDownloaderProvider for TxGossipNetwork<N> {
     /// A client that fetches nothing. The pipeline and the engine's block downloader take their
     /// client from here, so no header or body can be obtained from a peer.
     async fn fetch_client(&self) -> Result<Self::Client, oneshot::error::RecvError> {
-        Ok(NoopFullBlockClient::<N>::default())
+        Ok(NoopFullBlockClient::<N>::disabled())
     }
 }
 

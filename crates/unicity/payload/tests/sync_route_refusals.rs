@@ -3,11 +3,15 @@
 use alloy_genesis::Genesis;
 use alloy_primitives::{Address, B256, B512};
 use reth_chainspec::{ChainSpecBuilder, MAINNET};
-use reth_eth_wire_types::snap::GetAccountRangeMessage;
+use reth_eth_wire_types::{snap::GetAccountRangeMessage, HeadersDirection};
+use reth_ethereum_consensus::EthBeaconConsensus;
 use reth_ethereum_primitives::{EthPrimitives, PooledTransactionVariant};
 use reth_network::primitives::BasicNetworkPrimitives;
 use reth_network_api::{BlockDownloaderProvider, NetworkInfo, Peers, PeersInfo};
-use reth_network_p2p::{error::RequestError, snap::client::SnapClient};
+use reth_network_p2p::{
+    error::RequestError, headers::client::HeadersRequest, snap::client::SnapClient,
+    BlockAccessListsClient, BodiesClient, FullBlockClient, HeadersClient,
+};
 use reth_node_builder::{NodeBuilder, NodeHandle};
 use reth_node_core::{
     args::{NetworkArgs, RpcServerArgs},
@@ -16,7 +20,16 @@ use reth_node_core::{
 use reth_tasks::Runtime;
 use reth_unicity_execution::{block::BlockProfile, pairing::PairPins, update::B1Context};
 use reth_unicity_payload::{SealJobRegistry, TxGossipNetwork, UnicityNode, UnicitySealConfig};
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    future::Future,
+    net::SocketAddr,
+    pin::pin,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    task::{Context, Wake, Waker},
+};
 
 type GossipNet = TxGossipNetwork<BasicNetworkPrimitives<EthPrimitives, PooledTransactionVariant>>;
 
@@ -90,6 +103,55 @@ async fn generic_el_p2p_sync_is_refused() -> eyre::Result<()> {
         network.is_initially_syncing(),
         "the network reports Idle only after authenticated seal progress"
     );
+    Ok(())
+}
+
+/// Even without peers, the stock engine requests an unknown forkchoice head from the network.
+/// Its full-block retry loop must sleep until polled for unrelated engine work.
+#[tokio::test]
+async fn disabled_block_downloads_do_not_wake_the_engine() -> eyre::Result<()> {
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+
+    impl Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let network = launch_unicity_network().await?;
+    let client = network.fetch_client().await?;
+    let full_blocks =
+        FullBlockClient::new(client.clone(), Arc::new(EthBeaconConsensus::new(MAINNET.clone())));
+    let missing = B256::repeat_byte(0x44);
+    let wakes = Arc::new(WakeCount::default());
+    let waker = Waker::from(wakes.clone());
+    let mut cx = Context::from_waker(&waker);
+
+    let mut block = pin!(full_blocks.get_full_block(missing));
+    assert!(block.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 0, "missing-head download self-wakes");
+
+    // Check the raw requests before polling the range retry loop, whose ready-response path
+    // can otherwise retry forever within a single poll.
+    let mut headers = pin!(client.get_headers(HeadersRequest {
+        start: missing.into(),
+        limit: 2,
+        direction: HeadersDirection::Falling,
+    }));
+    let mut bodies = pin!(client.get_block_bodies(vec![missing]));
+    let mut access_lists =
+        pin!(BlockAccessListsClient::get_block_access_lists(&client, vec![missing]));
+    assert!(headers.as_mut().poll(&mut cx).is_pending());
+    assert!(bodies.as_mut().poll(&mut cx).is_pending());
+    assert!(access_lists.as_mut().poll(&mut cx).is_pending());
+    let mut range = pin!(full_blocks.get_full_block_range(missing, 2));
+    assert!(range.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
     Ok(())
 }
 

@@ -62,6 +62,8 @@ where
 {
     /// A downloader that can download full blocks from the network.
     full_block_client: FullBlockClient<Client>,
+    /// Whether this node can ever download blocks from peers.
+    downloads_disabled: bool,
     /// In-flight full block requests in progress.
     inflight_full_block_requests: Vec<FetchFullBlockFuture<Client>>,
     /// In-flight full block _range_ requests in progress.
@@ -83,6 +85,7 @@ where
     /// Create a new instance
     pub fn new(client: Client, consensus: Arc<dyn Consensus<B>>) -> Self {
         Self {
+            downloads_disabled: client.block_downloads_disabled(),
             full_block_client: FullBlockClient::new(client, consensus),
             inflight_full_block_requests: Vec::new(),
             inflight_block_range_requests: Vec::new(),
@@ -102,6 +105,11 @@ where
 
     /// Processes a download request.
     fn download(&mut self, request: DownloadRequest) {
+        // A transaction-only network cannot satisfy these requests. Do not retain a growing
+        // list of unreachable heads while the authenticated import path catches up.
+        if self.downloads_disabled {
+            return;
+        }
         match request {
             DownloadRequest::BlockSet(hashes) => self.download_block_set(hashes),
             DownloadRequest::BlockRange(hash, count) => self.download_block_range(hash, count),
@@ -310,9 +318,27 @@ mod tests {
     use assert_matches::assert_matches;
     use reth_chainspec::{ChainSpecBuilder, MAINNET};
     use reth_ethereum_consensus::EthBeaconConsensus;
-    use reth_network_p2p::test_utils::TestFullBlockClient;
+    use reth_network_p2p::{test_utils::TestFullBlockClient, NoopFullBlockClient};
     use reth_primitives_traits::SealedHeader;
     use std::{future::poll_fn, sync::Arc};
+
+    #[test]
+    fn disabled_downloads_are_not_queued() {
+        let client: NoopFullBlockClient = NoopFullBlockClient::disabled();
+        let consensus = Arc::new(EthBeaconConsensus::new(MAINNET.clone()));
+        let mut downloader = BasicBlockDownloader::new(client, consensus);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+
+        for i in 1..=16 {
+            let hash = B256::repeat_byte(i);
+            downloader.on_action(DownloadAction::Download(DownloadRequest::single_block(hash)));
+            downloader.on_action(DownloadAction::Download(DownloadRequest::BlockRange(hash, 2)));
+            assert!(downloader.poll(&mut cx).is_pending());
+        }
+        assert!(downloader.inflight_full_block_requests.is_empty());
+        assert!(downloader.inflight_block_range_requests.is_empty());
+        assert!(downloader.pending_events.is_empty());
+    }
 
     struct TestHarness {
         block_downloader:

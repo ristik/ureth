@@ -389,6 +389,7 @@ async fn a_hostile_block_announcement_cannot_advance_the_head() -> eyre::Result<
         "a block announced over the network does not move the canonical head"
     );
     // And nothing can be fetched from peers on behalf of the engine.
+    use futures_util::FutureExt;
     use reth_network_api::BlockDownloaderProvider;
     use reth_network_p2p::headers::client::{HeadersClient, HeadersRequest};
     let client = a.network.fetch_client().await?;
@@ -399,8 +400,8 @@ async fn a_hostile_block_announcement_cannot_advance_the_head() -> eyre::Result<
             limit: 1,
             direction: reth_eth_wire_types::HeadersDirection::Rising,
         })
-        .await?;
-    assert!(headers.1.is_empty(), "the engine's downloader gets nothing from a peer");
+        .now_or_never();
+    assert!(headers.is_none(), "the engine's downloader gets nothing from a peer");
     // The hostile peer runs outside a node handle, so it is stopped on its own.
     hostile_handle.shutdown().await.ok();
     stop!(a, exit_a);

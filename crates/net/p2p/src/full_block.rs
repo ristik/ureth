@@ -12,7 +12,10 @@ use alloy_consensus::BlockHeader;
 use alloy_eip7928::bal::RawBal;
 use alloy_primitives::{Bytes, Sealable, B256};
 use core::marker::PhantomData;
-use futures::FutureExt;
+use futures::{
+    future::{self, Either, Pending, Ready},
+    FutureExt,
+};
 use reth_consensus::Consensus;
 use reth_eth_wire_types::{
     BlockAccessLists, EthNetworkPrimitives, HeadersDirection, NetworkPrimitives,
@@ -1014,7 +1017,28 @@ enum RangeResponseResult<H, B> {
 /// A headers+bodies client implementation that does nothing.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
-pub struct NoopFullBlockClient<Net = EthNetworkPrimitives>(PhantomData<Net>);
+pub struct NoopFullBlockClient<Net = EthNetworkPrimitives> {
+    disabled: bool,
+    network: PhantomData<Net>,
+}
+
+type NoopResponse<T> = Either<Ready<PeerRequestResult<T>>, Pending<PeerRequestResult<T>>>;
+
+impl<Net> NoopFullBlockClient<Net> {
+    /// Permanently disables block downloads. Requests stay pending without waking the caller;
+    /// an immediately ready empty response would trigger the downloader's retry loop.
+    pub const fn disabled() -> Self {
+        Self { disabled: true, network: PhantomData }
+    }
+
+    fn response<T>(&self, empty: T) -> NoopResponse<T> {
+        if self.disabled {
+            Either::Right(future::pending())
+        } else {
+            Either::Left(future::ready(Ok(WithPeerId::new(PeerId::random(), empty))))
+        }
+    }
+}
 
 /// Implements the `DownloadClient` trait for the `NoopFullBlockClient` struct.
 impl<Net> DownloadClient for NoopFullBlockClient<Net>
@@ -1046,7 +1070,7 @@ where
 {
     type Body = Net::BlockBody;
     /// Defines the output type of the function.
-    type Output = futures::future::Ready<PeerRequestResult<Vec<Self::Body>>>;
+    type Output = NoopResponse<Vec<Self::Body>>;
 
     /// Retrieves block bodies based on provided hashes and priority.
     ///
@@ -1057,16 +1081,14 @@ where
     ///
     /// # Returns
     ///
-    /// A future containing an empty vector of block bodies and a randomly generated `PeerId`.
+    /// An empty response by default, or an indefinitely pending request when disabled.
     fn get_block_bodies_with_priority_and_range_hint(
         &self,
         _hashes: Vec<B256>,
         _priority: Priority,
         _range_hint: Option<RangeInclusive<u64>>,
     ) -> Self::Output {
-        // Create a future that immediately returns an empty vector of block bodies and a random
-        // PeerId.
-        futures::future::ready(Ok(WithPeerId::new(PeerId::random(), vec![])))
+        self.response(vec![])
     }
 }
 
@@ -1077,11 +1099,11 @@ where
     type Header = Net::BlockHeader;
     /// The output type representing a future containing a peer request result with a vector of
     /// headers.
-    type Output = futures::future::Ready<PeerRequestResult<Vec<Self::Header>>>;
+    type Output = NoopResponse<Vec<Self::Header>>;
 
     /// Retrieves headers with a specified priority level.
     ///
-    /// This implementation does nothing and returns an empty vector of headers.
+    /// This implementation does not contact peers.
     ///
     /// # Arguments
     ///
@@ -1090,14 +1112,13 @@ where
     ///
     /// # Returns
     ///
-    /// Always returns a ready future with an empty vector of headers wrapped in a
-    /// `PeerRequestResult`.
+    /// An empty response by default, or an indefinitely pending request when disabled.
     fn get_headers_with_priority(
         &self,
         _request: HeadersRequest,
         _priority: Priority,
     ) -> Self::Output {
-        futures::future::ready(Ok(WithPeerId::new(PeerId::random(), vec![])))
+        self.response(vec![])
     }
 }
 
@@ -1106,13 +1127,17 @@ where
     Net: NetworkPrimitives,
 {
     type Block = Net::Block;
+
+    fn block_downloads_disabled(&self) -> bool {
+        self.disabled
+    }
 }
 
 impl<Net> BlockAccessListsClient for NoopFullBlockClient<Net>
 where
     Net: NetworkPrimitives,
 {
-    type Output = futures::future::Ready<PeerRequestResult<BlockAccessLists>>;
+    type Output = NoopResponse<BlockAccessLists>;
 
     fn get_block_access_lists_with_priority_and_requirement(
         &self,
@@ -1120,13 +1145,13 @@ where
         _priority: Priority,
         _requirement: BalRequirement,
     ) -> Self::Output {
-        futures::future::ready(Ok(WithPeerId::new(PeerId::random(), BlockAccessLists::default())))
+        self.response(BlockAccessLists::default())
     }
 }
 
 impl<Net> Default for NoopFullBlockClient<Net> {
     fn default() -> Self {
-        Self(PhantomData::<Net>)
+        Self { disabled: false, network: PhantomData }
     }
 }
 
