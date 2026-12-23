@@ -205,7 +205,7 @@ jobs:
       - name: Governed replay harness checks
         run: python3 -m unittest discover -s bin/unicity-reth/tests -p test_governed_checkpoint.py
       - name: Origin-scoped forwarding cap
-        run: cargo test --locked -p reth-unicity-execution --features forwarding-test-hooks cap_is_scoped_to_the_origin_and_component
+        run: cargo test --locked -p reth-unicity-execution --lib --features forwarding-test-hooks cap_is_scoped_to_the_origin_and_component
       - name: Import, restart and compare with full execution replay
         timeout-minutes: 10
         run: |
