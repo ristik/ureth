@@ -41,7 +41,7 @@ serde_json = { workspace = true, features = ["std"], optional = true }
 sha2.workspace = true
 
 [features]
-portable = ["reth-revm/portable"]
+portable = ["reth-revm/portable", "revm/portable"]
 # Builds a binary that does NOT know the harmless test rule (unicity.rule/noop-test-v1), so a
 # scheduled activation of it is refused with UpgradeRequired. Never part of a release build.
 no-test-rule = []
