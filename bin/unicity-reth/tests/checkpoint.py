@@ -136,8 +136,9 @@ class Config:
 
 
 class Node:
-    def __init__(self, cfg, name, datadir=None, extra=(), binary=BIN, websocket=False):
+    def __init__(self, cfg, name, datadir=None, extra=(), binary=BIN, websocket=False, launcher=()):
         self.cfg, self.name, self.extra, self.binary = cfg, name, list(extra), binary
+        self.launcher = list(launcher)
         self.websocket = websocket
         self.datadir = Path(datadir or cfg.work / name)
         self.proc = None
@@ -162,7 +163,7 @@ class Node:
         if self.websocket:
             self.ws_port = free_port()
             command += ["--ws", "--ws.addr", "127.0.0.1", "--ws.port", str(self.ws_port), "--ws.api", "eth"]
-        self.proc = subprocess.Popen(command, stdout=self.logfile.open("w"), stderr=subprocess.STDOUT)
+        self.proc = subprocess.Popen([*self.launcher, *command], stdout=self.logfile.open("w"), stderr=subprocess.STDOUT)
         RUNNING.append(self.proc)
         began = time.time()
         while time.time() - began < self.cfg.start_timeout:

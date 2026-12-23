@@ -57,6 +57,15 @@ enum Request {
         max_gas: u64,
         state: State,
     },
+    /// Reconstruct the build request of a certified block from its retained input and pair.
+    #[serde(rename_all = "camelCase")]
+    RecoverBuild {
+        companion: SealCompanion,
+        attributes: UnicityPayloadAttributes,
+        quality_pair: Bytes,
+    },
+    /// Inspect the exact committed inputs of a governed integration-test block.
+    Inspect { input: SealBuildInput },
     /// The binding a pair presents for an existing block: the retained one, naming the block.
     #[serde(rename_all = "camelCase")]
     Bind { companion: SealCompanion, block_hash: B256 },
@@ -225,6 +234,71 @@ fn answer(request: Request) -> serde_json::Value {
             };
             serde_json::json!({"attributes": attributes, "input": input,
                 "state": state_json(tail, assigned)})
+        }
+        Request::RecoverBuild { companion, attributes, quality_pair } => {
+            let root = RootInputV2::from_canonical_cbor(&companion.root_input).unwrap();
+            assert_eq!(root.input_commitment().unwrap(), attributes.commitment);
+            let pair = reth_unicity_execution::quality::Pair::decode(&quality_pair).unwrap();
+            assert_eq!(pair.stat_hash(), root.technical.stat_hash);
+            let mut binding = PairBinding::from_canonical_cbor(&companion.pair_binding).unwrap();
+            binding.subject = PairSubject::Build {
+                attributes_digest: attributes_digest(
+                    attributes.inner.timestamp,
+                    attributes.inner.prev_randao,
+                    attributes.inner.suggested_fee_recipient,
+                    attributes.inner.parent_beacon_block_root.unwrap(),
+                ),
+            };
+            let input = SealBuildInput {
+                root_input: companion.root_input,
+                transitions: root.transitions.into_iter().map(Into::into).collect(),
+                b1_update: companion.b1_update,
+                records: companion.records,
+                pair_binding: binding.canonical_cbor().into(),
+                quality_pair: Some(quality_pair),
+            };
+            serde_json::json!({"input": input})
+        }
+        Request::Inspect { input } => {
+            use reth_unicity_b1::cbor::one;
+            use reth_unicity_execution::{quality::Pair, records::admit_import};
+
+            let root = input.decode_root_input().unwrap();
+            let records =
+                admit_import(&input.records, root.root_records_hash, u64::MAX).unwrap().import;
+            let update = one(&input.b1_update, &mut 0).unwrap().array::<13>().unwrap();
+            let entries = update[12]
+                .children()
+                .map(|entry| {
+                    let fields = entry.array::<9>().unwrap();
+                    let roster = fields[8].children().map(|member| {
+                        let member = member.array::<3>().unwrap();
+                        serde_json::json!([Bytes::copy_from_slice(member[1].data), member[2].arg])
+                    }).collect::<Vec<_>>();
+                    serde_json::json!({"epoch": fields[0].arg, "members": fields[8].arg, "roster": roster})
+                })
+                .collect::<Vec<_>>();
+            let pair = Pair::decode(input.quality_pair.as_ref().unwrap()).unwrap();
+            assert_eq!(pair.stat_hash(), root.technical.stat_hash);
+            serde_json::json!({
+                "origin": root.origin_identity().unwrap(),
+                "statHash": root.technical.stat_hash,
+                "trHash": root.origin.tr_hash,
+                "authorizedRound": root.authorized_round,
+                "rootEpoch": root.origin.root_epoch,
+                "rootRound": root.origin.root_round,
+                "shardEpoch": root.technical.epoch,
+                "certifiedEpoch": root.certified_epoch,
+                "transitions": root.transitions.len(),
+                "b1Entries": entries,
+                "recordTargetCount": records.target_count,
+                "progress": records.progress,
+                "ucTime": records.uc_time,
+                "records": records.entries.iter().map(|record| serde_json::json!({
+                    "kind": record.kind, "index": record.index,
+                    "data": Bytes::copy_from_slice(&record.data),
+                })).collect::<Vec<_>>(),
+            })
         }
         Request::Bind { mut companion, block_hash } => {
             let mut binding = PairBinding::from_canonical_cbor(&companion.pair_binding).unwrap();

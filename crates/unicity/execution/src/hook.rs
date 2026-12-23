@@ -306,6 +306,12 @@ where
                 .checked_sub(spent)
                 .filter(|r| *r > 0)
                 .ok_or(ExecutionError::Hook(HookError::Budget))?;
+            #[cfg(feature = "forwarding-test-hooks")]
+            let remaining = if $what == "applyRootRecords" {
+                forwarding_calibration::cap(origin, "records", remaining)
+            } else {
+                remaining
+            };
             let mut tx =
                 TxEnv::new_system_tx_with_caller(SYSTEM_CALLER, $to, Bytes::copy_from_slice($data));
             tx.gas_limit = remaining;
@@ -383,7 +389,10 @@ where
     // records.
     let mut usage = HookOutcome { records_gas: spent, applied, ..Default::default() };
     let elected = if hook.election_enabled() {
-        limit = budget.min(spent.saturating_add(hook.elect_gas));
+        let elect_gas = hook.elect_gas;
+        #[cfg(feature = "forwarding-test-hooks")]
+        let elect_gas = forwarding_calibration::cap(origin, "election", elect_gas);
+        limit = budget.min(spent.saturating_add(elect_gas));
         let ordinary = || [ELECT.as_slice(), origin.as_slice()].concat();
         let mut decision = None;
         let data = if let Some((root, job)) = governed {
@@ -448,6 +457,61 @@ where
         None
     };
     Ok(HookOutcome { gas_spent: spent, elected, ..usage })
+}
+
+/// Only explicitly built calibration binaries accept this process-local cap.
+/// The origin scope leaves parent recovery and unrelated blocks at their pinned limits.
+#[cfg(feature = "forwarding-test-hooks")]
+mod forwarding_calibration {
+    use alloy_primitives::B256;
+    use std::sync::OnceLock;
+
+    struct Probe {
+        origin: B256,
+        component: String,
+        gas: u64,
+    }
+
+    impl Probe {
+        fn parse(value: &str) -> Self {
+            let mut fields = value.split(':');
+            let origin = fields.next().unwrap().parse().expect("calibration origin");
+            let component = fields.next().expect("calibration component");
+            assert!(matches!(component, "records" | "election"));
+            let gas = fields.next().expect("calibration gas").parse().expect("positive gas cap");
+            assert!(gas > 0 && fields.next().is_none());
+            Self { origin, component: component.into(), gas }
+        }
+
+        fn cap(&self, origin: B256, component: &str, available: u64) -> u64 {
+            if self.origin == origin && self.component == component {
+                available.min(self.gas)
+            } else {
+                available
+            }
+        }
+    }
+
+    pub(super) fn cap(origin: B256, component: &str, available: u64) -> u64 {
+        static PROBE: OnceLock<Option<Probe>> = OnceLock::new();
+        PROBE
+            .get_or_init(|| {
+                std::env::var_os("UNICITY_TEST_FORWARDING_CAP")
+                    .map(|raw| Probe::parse(raw.to_str().expect("UTF-8 forwarding calibration")))
+            })
+            .as_ref()
+            .map_or(available, |probe| probe.cap(origin, component, available))
+    }
+
+    #[test]
+    fn cap_is_scoped_to_the_origin_and_component() {
+        let origin = B256::repeat_byte(1);
+        let probe = Probe::parse(&format!("{origin}:records:100"));
+        assert_eq!(probe.cap(origin, "records", 150), 100);
+        assert_eq!(probe.cap(origin, "records", 50), 50);
+        assert_eq!(probe.cap(origin, "election", 150), 150);
+        assert_eq!(probe.cap(B256::repeat_byte(2), "records", 150), 150);
+    }
 }
 
 #[cfg(test)]
