@@ -1,6 +1,7 @@
 use super::*;
 use crate::{bytes, technical_record_hash, testing, uint, wire};
-use alloy_primitives::{b256, hex, keccak256};
+use alloy_primitives::{b256, hex, keccak256, U256};
+use alloy_sol_types::SolCall;
 use serde_json::{json, Value};
 
 // Compressed public test points from the shared 16-seat fixture.
@@ -58,7 +59,7 @@ fn record(c: &RecordContext, n: usize, counter: u64) -> Vec<u8> {
     summary.extend(round.to_be_bytes());
     summary.extend(c.assignment.digest());
     summary.push(n as u8);
-    summary.extend([0; 10]);
+    summary.extend([0; 12]);
     for _ in 0..n {
         summary.extend(hex!("0000 0000 0001 0001 0001 00 00 00000000 00 00"));
     }
@@ -227,9 +228,9 @@ fn genesis() -> (Vec<u8>, RootInputV2, History) {
 
 #[test]
 fn digest_and_stat_hash_match_native_go_codec() {
-    // Independent smoke values from the bft-core codec at 57fe4a505.
+    // Independent smoke values from the bft-core codec at e01eb2d58.
     let (raw, _, history) = genesis();
-    assert_eq!(raw.len(), 302);
+    assert_eq!(raw.len(), 306);
     assert_eq!(
         history.current.assignment.digest(),
         b256!("eede32b198fae5c4e9e77c519d0212e470d16b112ac2849f5d55a06660cede4d")
@@ -237,7 +238,7 @@ fn digest_and_stat_hash_match_native_go_codec() {
     let pair = Pair::decode(&raw).unwrap();
     assert_eq!(
         pair.stat_hash(),
-        b256!("7feb39799853a319eb4b7217efc28ef2404f913d4c89d48d5706933d6615bb7e")
+        b256!("ae73fdd95696ba83f6dacda83c66accbedddf4910d8670db66fc629446f461e3")
     );
     assert_ne!(pair.stat_hash(), sha256(&raw));
     assert_eq!(pair.previous_bytes(), pair.current_bytes());
@@ -246,20 +247,20 @@ fn digest_and_stat_hash_match_native_go_codec() {
 #[test]
 fn lengths_and_canonical_forms_are_checked_on_both_sides() {
     let (raw, _, _) = genesis();
-    let r = &raw[2..152];
+    let r = &raw[2..154];
     for len in 0..raw.len() {
         assert_eq!(Pair::decode(&raw[..len]).unwrap_err(), Error::Frame(Reason::Length));
     }
-    for prefix in [0u16, 149, 151, 424, u16::MAX] {
+    for prefix in [0u16, 151, 153, 426, u16::MAX] {
         let mut bad = raw.clone();
         bad[..2].copy_from_slice(&prefix.to_be_bytes());
         assert_eq!(Pair::decode(&bad).unwrap_err(), Error::Frame(Reason::Length));
     }
-    assert!(Pair::decode(&[0; 849]).is_err());
+    assert!(Pair::decode(&[0; 853]).is_err());
     let mut malformed = vec![
         [&[0x98, 8][..], &r[1..]].concat(),
         [&[0x88, 0x18, 0][..], &r[2..]].concat(),
-        [&r[..8], &[0x59, 0, 140], &r[10..]].concat(),
+        [&r[..8], &[0x59, 0, 142], &r[10..]].concat(),
         [r, &[0]].concat(),
     ];
     for (offset, value) in [
@@ -271,8 +272,8 @@ fn lengths_and_canonical_forms_are_checked_on_both_sides() {
         (1, 0xc0),
         (8, 0x5f),
         (8, 0x78),
-        (9, 139),
         (9, 141),
+        (9, 143),
         (10, 0),
         (67, 3),
         (67, 5),
@@ -292,8 +293,8 @@ fn lengths_and_canonical_forms_are_checked_on_both_sides() {
 #[test]
 fn row_invariants_and_weight_checks_are_separate() {
     let (raw, root, history) = genesis();
-    let r = &raw[2..152];
-    // Offsets relative to the 68-byte header. All counters have one-byte encodings.
+    let r = &raw[2..154];
+    // Offsets relative to the start of the summary. All counters have one-byte encodings.
     let check = |changes: &[(usize, u8)]| {
         let mut current = r.to_vec();
         for &(i, v) in changes {
@@ -304,32 +305,114 @@ fn row_invariants_and_weight_checks_are_separate() {
     };
     for bad in [
         &[(59, 33)][..],
+        &[(68, 1)],
+        &[(69, 16)],
         &[(67, 1)],
-        &[(69, 1)],
-        &[(73, 0)],
-        &[(73, 2)],
-        &[(75, 0), (77, 2)],
-        &[(71, 1), (75, 0)],
-        &[(78, 9)],
-        &[(79, 1)],
-        &[(78, 1)],
-        &[(83, 1)],
-        &[(84, 9)],
+        &[(71, 1)],
+        &[(75, 0)],
+        &[(75, 2)],
+        &[(77, 0), (79, 2)],
+        &[(73, 1), (77, 0)],
+        &[(80, 9)],
+        &[(81, 1)],
+        &[(80, 1)],
         &[(85, 1)],
-        &[(59, 4), (71, 2), (73, 4)],
-        &[(59, 4), (71, 3), (73, 4), (75, 2), (77, 3)],
+        &[(86, 9)],
+        &[(87, 1)],
+        &[(59, 4), (73, 2), (75, 4)],
+        &[(59, 4), (73, 3), (75, 4), (77, 2), (79, 3)],
     ] {
         assert_eq!(check(bad), Err(Error::Record(Reason::Bounds)), "{bad:?}");
     }
     for bad in [
         &[(59, 1)][..],
+        &[(69, 15)],
         &[(59, 4), (67, 5)],
-        &[(59, 4), (67, 2), (71, 1)],
-        &[(78, 1), (83, 5)],
-        &[(78, 1), (83, 1)],
+        &[(59, 4), (67, 2), (73, 1)],
+        &[(80, 1), (85, 5)],
+        &[(80, 1), (85, 1)],
     ] {
         assert_eq!(check(bad), Err(Error::Context(Reason::Bounds)), "{bad:?}");
     }
+}
+
+#[test]
+fn counted_members_must_be_measured_and_hold_a_majority() {
+    // Profile 1 has windows of 8 turns and needs 4. All votes and EVM turns are good.
+    let mut current = context(4, 1);
+    current.issuance = Issuance::Resolution(NonZeroU64::new(10).unwrap());
+    let evidence = |samples: u8, counted: u16, changes: &[(usize, usize, u8)]| {
+        let mut r = record(&current, 4, 0);
+        let summary = &mut r[10..];
+        summary[59] = samples;
+        summary[67] = 4;
+        summary[68..70].copy_from_slice(&counted.to_be_bytes());
+        for row in summary[70..].as_chunks_mut::<18>().0 {
+            // Six of eight root turns, so nobody is healthy on root duty.
+            row.copy_from_slice(&hex!("001f 0007 0008 0001 0001 08 06 00000001 08 07"));
+        }
+        for &(i, at, value) in changes {
+            summary[70 + 18 * i + at] = value;
+        }
+        let data = frame(&r, &r);
+        let pair = Pair::decode(&data)?;
+        pair.current.bind(&current.assignment)?;
+        Ok(pair.current.counted)
+    };
+    let refused = Err(Error::Context(Reason::Bounds));
+    for (counted, changes, expected) in [
+        (0, &[][..], Ok(0)),
+        (0b0111, &[], Ok(0b0111)),
+        (0b1110, &[], Ok(0b1110)),
+        (0b1111, &[], Ok(0b1111)),
+        // Exactly half of the weight.
+        (0b0011, &[], refused),
+        (0b1_0111, &[], Err(Error::Record(Reason::Bounds))),
+        // Two healthy members are no majority. Three are, so no mask is needed.
+        (0b0111, &[(0, 11, 7), (1, 11, 7)], Ok(0b0111)),
+        (0b0111, &[(0, 11, 7), (1, 11, 7), (3, 11, 7)], refused),
+        // A healthy member needs enough root turns.
+        (0b0111, &[(0, 11, 7), (1, 11, 7), (3, 10, 3), (3, 11, 3), (3, 15, 0)], Ok(0b0111)),
+        // Three quarters of the votes, for a member that is named and for one that is not.
+        (0b0111, &[(0, 3, 3), (0, 5, 4)], refused),
+        (0b1110, &[(0, 3, 3), (0, 5, 4)], Ok(0b1110)),
+        // EVM turns: too many misses, too few turns.
+        (0b0111, &[(0, 17, 6)], refused),
+        (0b0111, &[(0, 16, 3), (0, 17, 3)], refused),
+        (0b0111, &[(0, 16, 4), (0, 17, 4)], Ok(0b0111)),
+        // Poor root duty: at least four misses and at most half the turns good, before
+        // collectors with more than a third of the weight.
+        (0b0111, &[(0, 11, 4), (0, 15, 2)], refused),
+        (0b0111, &[(0, 11, 4), (0, 15, 1)], Ok(0b0111)),
+        (0b0111, &[(0, 11, 5), (0, 15, 2)], Ok(0b0111)),
+        (0b0111, &[(0, 10, 6), (0, 11, 3), (0, 15, 2)], Ok(0b0111)),
+    ] {
+        assert_eq!(evidence(32, counted, changes), expected, "{counted:#b} {changes:?}");
+    }
+    // Votes are measured only over a full window of 32 blocks.
+    assert_eq!(evidence(31, 0, &[]), Ok(0));
+    assert_eq!(evidence(31, 0b0111, &[]), refused);
+}
+
+#[test]
+fn counted_members_precede_the_rows_in_the_election_call() {
+    let (raw, root, history) = genesis();
+    let mut log = Log { gas: 88_896, ..Default::default() };
+    let input: SealBuildInput = serde_json::from_value(build(&root, &raw)).unwrap();
+    input.execute(Stub::new(&mut log, &root, history, 2)).unwrap();
+    let mut evidence = log.evidence.unwrap();
+    evidence.collectorWeight = 3;
+    evidence.counted = 0x8001;
+    let call = electWithQualityCall { origin: evidence.origin, evidence }.abi_encode();
+    let signature = "electWithQuality(bytes32,(bytes32,bytes32,bytes32,uint64,uint8,uint64,uint64,\
+        uint64,bytes32,uint8,uint16,uint64,uint16,(uint16,uint16,uint16,uint16,uint16,uint8,uint8,\
+        uint32,uint8,uint8)[]))";
+    assert_eq!(call[..4], keccak256(signature)[..4]);
+    let word = |i: usize| U256::from_be_slice(&call[4 + 32 * i..][..32]);
+    // Origin and the offset of the evidence, its 14 words, the row count and four rows of ten.
+    assert_eq!(call.len(), 4 + 32 * (2 + 14 + 1 + 40));
+    assert_eq!([word(1), word(13), word(14)], [64, 3, 0x8001].map(U256::from));
+    assert_eq!([word(15), word(16)], [14 * 32, 4].map(U256::from));
 }
 
 #[test]
@@ -339,7 +422,7 @@ fn execution_does_not_consult_local_history() {
     history.known_pair = Some(Bytes::from_static(b"unrelated local history"));
     assert!(Pair::decode(&raw).unwrap().verify(&root, &history).is_err());
     let input: SealBuildInput = serde_json::from_value(build(&root, &raw)).unwrap();
-    let mut log = Log { gas: 88_832, ..Default::default() };
+    let mut log = Log { gas: 88_896, ..Default::default() };
     input.execute(Stub::new(&mut log, &root, history, 2)).unwrap();
     assert_eq!(log.entries, 1);
 }
@@ -349,7 +432,7 @@ fn only_service_emits_and_requires_the_identical_proof() {
     let (raw, root, history) = genesis();
     for path in 0..=4 {
         let input: SealBuildInput = serde_json::from_value(build(&root, &raw)).unwrap();
-        let mut log = Log { gas: 88_832, ..Default::default() };
+        let mut log = Log { gas: 88_896, ..Default::default() };
         let reply = input.execute(Stub::new(&mut log, &root, history.clone(), path)).unwrap();
         let reply = serde_json::to_value(reply).unwrap();
         assert_eq!(reply["witnesses"], json!([]));
@@ -358,7 +441,7 @@ fn only_service_emits_and_requires_the_identical_proof() {
         if path == 2 {
             assert_eq!(reply["qualityProof"], json!(Bytes::copy_from_slice(&raw)));
         }
-        assert_eq!(log.gas, if path == 2 { 0 } else { 88_832 });
+        assert_eq!(log.gas, if path == 2 { 0 } else { 88_896 });
         assert_eq!(log.entries, 1);
         for proof in [None, Some(raw.as_slice())] {
             let wire = sealed(&root, proof);
@@ -367,7 +450,7 @@ fn only_service_emits_and_requires_the_identical_proof() {
             for cold in [false, true] {
                 let mut h = history.clone();
                 h.known_pair = (!cold).then(|| Bytes::copy_from_slice(&raw));
-                let mut replay = Log { gas: 88_832, ..Default::default() };
+                let mut replay = Log { gas: 88_896, ..Default::default() };
                 let result = input.execute(Stub::new(&mut replay, &root, h, path));
                 match (path, proof) {
                     (2, None) => assert_eq!(result, Err(Error::Proof(Reason::Missing))),
@@ -421,8 +504,8 @@ fn strict_governed_envelopes_cannot_cross_routes() {
             json!(format!("0x{digits}1")),
             json!(format!("0x{digits}xx")),
             json!(format!("0x0x{digits}")),
-            json!(format!("0x{}", "ab".repeat(301))),
-            json!(format!("0x{}", "ab".repeat(849))),
+            json!(format!("0x{}", "ab".repeat(305))),
+            json!(format!("0x{}", "ab".repeat(853))),
         ] {
             bad[field] = value;
             assert!(!accepts(&bad.to_string()));
@@ -537,7 +620,7 @@ fn first_refusal_precedes_authentication_gate_and_containment() {
 fn post_import_decision_and_checked_gate_abi() {
     let (raw, root, history) = genesis();
     for (before, after) in [(1, 2), (2, 0)] {
-        let mut log = Log { gas: 88_832, ..Default::default() };
+        let mut log = Log { gas: 88_896, ..Default::default() };
         let mut stub = Stub::new(&mut log, &root, history.clone(), before);
         stub.after_import = Some(after);
         let b: SealBuildInput = serde_json::from_value(build(&root, &raw)).unwrap();
@@ -550,7 +633,7 @@ fn post_import_decision_and_checked_gate_abi() {
     abi[0] = 1;
     assert_eq!(Gate::checked(&abi, &root), Err(Error::Gate(Reason::Canonical)));
     for index in 0..10 {
-        let mut log = Log { gas: 88_832, ..Default::default() };
+        let mut log = Log { gas: 88_896, ..Default::default() };
         let mut stub = Stub::new(&mut log, &root, history.clone(), 2);
         let gate = &mut stub.gate;
         match index {
@@ -626,7 +709,7 @@ fn empty_reset_differs_from_zero_qc_turns_and_reissues_keep_first_round() {
     h.current.issuance = Issuance::Resolution(NonZeroU64::new(9).unwrap());
     assert_eq!(Pair::decode(&pair).unwrap().verify(&input, &h), Err(Error::Context(Reason::Stale)));
     let mut next = record(&h.current, 4, 11);
-    next[88..96].copy_from_slice(&hex!("0100000000010101"));
+    next[90..98].copy_from_slice(&hex!("0100000000010101"));
     let data = frame(&old, &next);
     let mut input = root(&data);
     input.origin.root_epoch = 2;
@@ -644,11 +727,11 @@ fn maximum_gas_exact_quorum_and_full_width_fields() {
     let mut current = context(16, 2);
     current.issuance = Issuance::Resolution(NonZeroU64::new(10).unwrap());
     let mut r = record(&current, 16, u64::MAX);
-    assert_eq!(r.len(), 423);
+    assert_eq!(r.len(), 425);
     let summary = &mut r[67..];
     summary[58..60].copy_from_slice(&1024u16.to_be_bytes());
     summary[67] = 9;
-    for (i, row) in summary[68..].as_chunks_mut::<18>().0.iter_mut().enumerate() {
+    for (i, row) in summary[70..].as_chunks_mut::<18>().0.iter_mut().enumerate() {
         if i < 11 {
             row.copy_from_slice(&hex!("0400 03fe 03ff 03ff 0400 40 3f 00000010 40 40"));
         }
@@ -657,12 +740,12 @@ fn maximum_gas_exact_quorum_and_full_width_fields() {
     let root = root(&data);
     let h = History { previous: current.clone(), current, known_pair: None };
     let s: SealCompanion = serde_json::from_value(sealed(&root, Some(&data))).unwrap();
-    for gas in [169_567, 169_568] {
+    for gas in [169_631, 169_632] {
         let mut log = Log { gas, ..Default::default() };
         let mut host = Stub::new(&mut log, &root, h.clone(), 2);
         host.gate.n = 16;
         let result = s.execute(host);
-        if gas < 169_568 {
+        if gas < 169_632 {
             assert_eq!(result, Err(Error::Proof(Reason::Bounds)));
             assert_eq!(log.entries, 0);
         } else {
@@ -676,7 +759,7 @@ fn maximum_gas_exact_quorum_and_full_width_fields() {
             assert_eq!(e.samples, 1024);
         }
     }
-    r[135..137].copy_from_slice(&1023u16.to_be_bytes());
+    r[137..139].copy_from_slice(&1023u16.to_be_bytes());
     assert_eq!(
         Pair::decode(&frame(&r, &r)).unwrap().verify(&root, &h),
         Err(Error::Context(Reason::Bounds))
@@ -752,7 +835,7 @@ fn service_proof_survives_no_candidate_and_contained_fault_but_never_a_skipped_e
         Ok(Completion::ContainedFault),
         Err(Reason::Authority),
     ] {
-        let mut log = Log { gas: 88_832, ..Default::default() };
+        let mut log = Log { gas: 88_896, ..Default::default() };
         let mut host = Stub::new(&mut log, &root, history.clone(), 2);
         host.completion = Some(completion);
         let request: SealBuildInput = serde_json::from_value(build(&root, &raw)).unwrap();

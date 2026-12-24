@@ -103,7 +103,8 @@ fn check_evidence(e: &QualityEvidence, expected: &Value, root: &RootInputV2) {
         observationRound,
         n,
         samples,
-        collectorWeight
+        collectorWeight,
+        counted
     );
     let rows = expected["rows"].as_array().unwrap();
     assert_eq!(rows.len(), e.rows.len());
@@ -180,7 +181,13 @@ fn run(input: &Value, expected: &Value) -> Result<(), Error> {
     // Shared vectors also cover the paired Go node's history-dependent checks.
     // Run that reference predicate only here, outside the execution reader.
     pair.verify(&root, &history)?;
-    let mut log = Log { gas: 169_568, ..Default::default() };
+    let installed = &history.current.assignment;
+    let (healthy, _) = pair.current.service(installed);
+    let assessment = &expected["assessment"];
+    assert_eq!(assessment["healthy"], healthy.to_string());
+    let pause = !installed.majority(healthy) && pair.current.counted == 0;
+    assert_eq!(assessment["mode"] == "Hold", pause);
+    let mut log = Log { gas: 169_632, ..Default::default() };
     let n = input["old"].as_array().unwrap().len() as u8;
     let mut host = Stub::new(&mut log, &root, history.clone(), 2);
     host.gate.n = n;
@@ -196,7 +203,7 @@ fn run(input: &Value, expected: &Value) -> Result<(), Error> {
     assert_eq!(expected["assignmentDigest"], json!(pair.current.digest));
     assert_eq!(sha256(&binary(&expected["assignmentPreimage"])), pair.current.digest);
     check_evidence(log.evidence.as_ref().unwrap(), &expected["evidence"], &root);
-    let mut replay = Log { gas: 169_568, ..Default::default() };
+    let mut replay = Log { gas: 169_632, ..Default::default() };
     let mut host = Stub::new(&mut replay, &root, history, 2);
     host.gate.n = n;
     let companion: SealCompanion = serde_json::from_value(sealed(&root, Some(&raw))).unwrap();
@@ -210,7 +217,7 @@ fn run(input: &Value, expected: &Value) -> Result<(), Error> {
 fn shared_validator_quality_vectors() {
     assert_eq!(
         sha256(MANIFEST),
-        b256!("93cfd5f171b2bfcfaaedbe914e0fb635f0ee3afca415de92e6ce1def9f39571b")
+        b256!("e7264b143ee141016b6fb190b3a1d5e335ece0ac57391e5c1d461b72eff15069")
     );
     let manifest: Value = serde_json::from_slice(MANIFEST).unwrap();
     assert_eq!(manifest["modelCommit"], "1b003bee6e4cebcae285c5eb6b03753ef87c50c9");

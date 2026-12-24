@@ -9,11 +9,13 @@ use alloy_primitives::{keccak256, B256};
 use std::collections::BTreeSet;
 
 const MEMBERS: std::ops::RangeInclusive<usize> = 4..=16;
-const RECORD: std::ops::RangeInclusive<usize> = 150..=423;
-const HEADER: usize = 68;
+const RECORD: std::ops::RangeInclusive<usize> = 152..=425;
+const HEADER: usize = 70;
 const ROW: usize = 18;
-pub(super) const MIN_PAIR: usize = 302;
-pub(super) const MAX_PAIR: usize = 848;
+/// Shortest pair, for four members.
+pub const MIN_PAIR: usize = 306;
+/// Longest pair, for sixteen members and counters of eight bytes.
+pub const MAX_PAIR: usize = 852;
 
 /// The exact two records, with the original framing retained for publication or replay.
 #[derive(Debug)]
@@ -139,6 +141,11 @@ impl Assignment {
         Ok(Self { digest: sha256(&encoded), weights, total })
     }
 
+    pub(super) fn majority(&self, members: u16) -> bool {
+        let named = self.weights.iter().enumerate().filter(|(i, _)| members & (1 << i) != 0);
+        2 * named.map(|(_, weight)| weight).sum::<u64>() > self.total
+    }
+
     /// SHA-256 of the native member array, independent of epochs and registry assignment ID.
     pub const fn digest(&self) -> B256 {
         self.digest
@@ -156,6 +163,8 @@ pub(super) struct Record {
     pub digest: B256,
     pub samples: u16,
     pub collector_weight: u64,
+    /// Bit i is row i. See [`Self::bind_counted`].
+    pub counted: u16,
     pub rows: Vec<QualityRow>,
 }
 
@@ -189,15 +198,13 @@ impl Record {
             return Err(Reason::Length)
         }
         let profile = summary[0];
-        let (limit, minimum): (u8, u16) = match profile {
-            1 => (8, 4),
-            2 => (64, 32),
-            _ => return Err(Reason::Bounds),
-        };
+        let (limit, minimum) = limits(profile).ok_or(Reason::Bounds)?;
         let samples = read16(summary, 58);
         let collector_weight = read64(summary, 60);
+        let counted = read16(summary, 68);
         if usize::from(samples) > n * usize::from(limit) ||
-            (samples < minimum && collector_weight != 0)
+            (samples < u16::from(minimum) && collector_weight != 0) ||
+            u32::from(counted) >> n != 0
         {
             return Err(Reason::Bounds)
         }
@@ -236,6 +243,7 @@ impl Record {
             profile,
             samples,
             collector_weight,
+            counted,
             rows,
             root_epoch: read64(summary, 1),
             shard_epoch: read64(summary, 9),
@@ -266,8 +274,66 @@ impl Record {
         if included < u64::from(self.samples) * (2 * total / 3 + 1) {
             return Err(Error::Context(Reason::Bounds))
         }
+        self.bind_counted(assignment)
+    }
+
+    /// The root names these members when the healthy ones hold no majority, but one small group
+    /// of next collectors explains the missed root turns. The rows show that a mask is needed and
+    /// that it names measured members with a majority. Only the root's history shows the group.
+    fn bind_counted(&self, assignment: &Assignment) -> Result<(), Error> {
+        if self.counted == 0 {
+            return Ok(())
+        }
+        let (healthy, serving) = self.service(assignment);
+        if assignment.majority(healthy) ||
+            self.counted & !serving != 0 ||
+            !assignment.majority(self.counted)
+        {
+            return Err(Error::Context(Reason::Bounds))
+        }
         Ok(())
     }
+
+    /// The members healthy on all three duties, and those that pass the vote and EVM tests
+    /// without a poor root duty.
+    pub(super) fn service(&self, assignment: &Assignment) -> (u16, u16) {
+        let Some((limit, minimum)) = limits(self.profile) else { return (0, 0) };
+        // Without a full vote window nobody's votes are measured. Without a majority of
+        // collectors `bind` has already forced a lower rate of zero.
+        if usize::from(self.samples) != self.rows.len() * usize::from(limit) {
+            return (0, 0)
+        }
+        let (mut healthy, mut serving) = (0, 0);
+        for (i, row) in self.rows.iter().enumerate() {
+            let poor = row.rootTurns - row.rootSuccesses >= minimum &&
+                2 * row.rootSuccesses <= row.rootTurns &&
+                u64::from(row.nextCollectorWeight) > (assignment.total - 1) / 3;
+            if poor ||
+                8 * u32::from(row.lowerNum) < 7 * u32::from(row.lowerDen) ||
+                !good_duty(row.evmTurns, row.evmSuccesses, minimum)
+            {
+                continue
+            }
+            serving |= 1 << i;
+            if good_duty(row.rootTurns, row.rootSuccesses, minimum) {
+                healthy |= 1 << i;
+            }
+        }
+        (healthy, serving)
+    }
+}
+
+/// Window length in turns and the smallest number of turns that is enough for a judgement.
+const fn limits(profile: u8) -> Option<(u8, u8)> {
+    match profile {
+        1 => Some((8, 4)),
+        2 => Some((64, 32)),
+        _ => None,
+    }
+}
+
+fn good_duty(turns: u8, successes: u8, minimum: u8) -> bool {
+    turns >= minimum && 8 * u32::from(successes) >= 7 * u32::from(turns)
 }
 
 impl From<CanonicalCborError> for Reason {

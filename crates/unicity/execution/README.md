@@ -63,6 +63,10 @@ published primary. A folded return uses the committee still in contract state.
 Service also requires the acknowledged and installed rosters and epochs to agree.
 The previous statistical record participates in structural checks and the certified
 hash. Only the current record can supply election rows.
+The current record can also name members to count although the healthy ones hold no
+majority, because one small group of next collectors explains the missed root turns.
+The executor checks these members against the rows and the installed weights. The
+paired Go node checks the group, which needs the root's history.
 
 The registry prepares one gate. Service alone debits
 `60,000 + 6,000 × current members + 16 × pair bytes` from the remaining budget.

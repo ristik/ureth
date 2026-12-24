@@ -2,7 +2,10 @@
 
 use alloy_primitives::{Bytes, B256};
 use reth_unicity_execution::{
-    block::BlockProfile, block_executor::LocalParentAccounting, wire::SealCompanion,
+    block::BlockProfile,
+    block_executor::LocalParentAccounting,
+    quality::{MAX_PAIR, MIN_PAIR},
+    wire::SealCompanion,
 };
 use reth_unicity_store::{open, CompanionStore, Lookup, StoreError, StoredAccounting};
 use tempfile::tempdir;
@@ -86,7 +89,7 @@ fn conflicting_accounting_for_one_hash_is_refused() {
 fn a_late_build_reply_does_not_erase_sealed_witnesses() {
     let (_dir, store) = store();
     let mut sealed = companion(12);
-    sealed.quality_proof = Some(Bytes::from(vec![1; 302]));
+    sealed.quality_proof = Some(Bytes::from(vec![1; MIN_PAIR]));
     let build = SealCompanion {
         witnesses: vec![],
         provenance: "build".into(),
@@ -103,10 +106,10 @@ fn a_late_build_reply_does_not_erase_sealed_witnesses() {
 fn proof_is_immutable_across_retries_and_restart() {
     let (dir, store) = store();
     let mut value = companion(11);
-    value.quality_proof = Some(Bytes::from(vec![7; 848]));
+    value.quality_proof = Some(Bytes::from(vec![7; MAX_PAIR]));
     store.put(hash(11), 7, &value).unwrap();
     store.put(hash(11), 7, &value).unwrap();
-    for proof in [None, Some(Bytes::from(vec![8; 848]))] {
+    for proof in [None, Some(Bytes::from(vec![8; MAX_PAIR]))] {
         let wrong = SealCompanion { quality_proof: proof, ..value.clone() };
         assert!(store.put(hash(11), 8, &wrong).is_err());
     }

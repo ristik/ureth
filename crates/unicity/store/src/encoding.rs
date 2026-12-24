@@ -27,7 +27,10 @@
 //! and the authenticated transition sequence remain the caller's prerequisites.
 
 use alloy_primitives::Bytes;
-use reth_unicity_execution::wire::SealCompanion;
+use reth_unicity_execution::{
+    quality::{MAX_PAIR, MIN_PAIR},
+    wire::SealCompanion,
+};
 
 use crate::StoreError;
 
@@ -71,7 +74,7 @@ pub(crate) fn encode(companion: &SealCompanion) -> Result<Vec<u8>, StoreError> {
 }
 
 fn check_proof(proof: &[u8]) -> Result<(), StoreError> {
-    if !(302..=848).contains(&proof.len()) {
+    if !(MIN_PAIR..=MAX_PAIR).contains(&proof.len()) {
         return Err(StoreError::MalformedRecord("invalid quality proof length"))
     }
     Ok(())
@@ -226,11 +229,11 @@ mod tests {
         assert_eq!(legacy[0], 2);
         legacy[0] = 3;
         assert!(decode(&legacy).is_err());
-        for len in [0, 301, 302, 848, 849] {
+        for len in [0, MIN_PAIR - 1, MIN_PAIR, MAX_PAIR, MAX_PAIR + 1] {
             value.quality_proof = Some(vec![1; len].into());
             let mut raw = legacy.clone();
             put_frame(&mut raw, &vec![1; len]).unwrap();
-            if (302..=848).contains(&len) {
+            if (MIN_PAIR..=MAX_PAIR).contains(&len) {
                 assert_eq!(encode(&value).unwrap(), raw);
                 assert_eq!(decode(&raw).unwrap(), value);
                 raw[0] = 2;
