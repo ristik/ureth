@@ -210,7 +210,7 @@ fn run(input: &Value, expected: &Value) -> Result<(), Error> {
 fn shared_validator_quality_vectors() {
     assert_eq!(
         sha256(MANIFEST),
-        b256!("d900241b75d79593e885f2b3427b0e8246d1823282fde791fdaf141c44d9f4bc")
+        b256!("93cfd5f171b2bfcfaaedbe914e0fb635f0ee3afca415de92e6ce1def9f39571b")
     );
     let manifest: Value = serde_json::from_slice(MANIFEST).unwrap();
     assert_eq!(manifest["modelCommit"], "1b003bee6e4cebcae285c5eb6b03753ef87c50c9");
