@@ -18,8 +18,8 @@ timing-gap (folded recovery), timing-boundary (primary installation),
 timing-service (full mixed Service), timing-backlog (32 imports, 16 applied).
 The backlog block names its ordered 16 expectedAppliedKinds. Both record arms
 require a full batch with verified economic/registry effects.
-The 60M ordinary / 290M total package is the default; --timing-profile 30m
-explicitly selects the 30M / 260M alternative. --timing runs five fresh
+The 60M ordinary / 316M total package is the default; --timing-profile 30m
+explicitly selects the 30M / 286M alternative. --timing runs five fresh
 build/import pairs per arm in each of two
 resource modes on a Linux dev host with cgroup v2 and a user systemd manager.
 Use a work filesystem with room for one stopped-node copy at a time.
@@ -324,7 +324,7 @@ def check_state(node, block, labels):
 def check_timing_cases(cfg, labels, profile="package-60m", expected_cases=None):
     ordinary = {"package-60m": 60_000_000, "30m": 30_000_000}[profile]
     assert (cfg.records, cfg.epochs, cfg.ordinary, cfg.max_gas, cfg.system) == (
-        16, 2, ordinary, ordinary + 230_000_000, 230_000_000)
+        16, 2, ordinary, ordinary + 256_000_000, 256_000_000)
     assert cfg.flag("--txpool.max-tx-gas") == cfg.ordinary
     assert cfg.flag("--builder.gaslimit") == cfg.max_gas
     cases = {label: block for label, block in labels.items() if label.startswith("timing-")}

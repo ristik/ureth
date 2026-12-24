@@ -160,7 +160,7 @@ impl Case {
             h_records: 16,
             record_gas: 8_000_000,
             election: VALIDATOR_REGISTRY,
-            elect_gas: 71_000_000,
+            elect_gas: 96_000_000,
         };
         let technical = TechnicalRecordV2 {
             round: n,
@@ -393,8 +393,8 @@ fn complete_block(name: &str, service: bool) {
     genesis.config.chain_id = case.b1.execution_chain_id;
     let chain = Arc::new(reth_chainspec::ChainSpec::from_genesis(genesis));
     let profile = BlockProfile {
-        system_gas: 230_000_000,
-        max_gas: 260_000_000,
+        system_gas: 256_000_000,
+        max_gas: 286_000_000,
         base_fee_floor: 7,
         elasticity: 2,
         change_denominator: 8,
@@ -509,8 +509,10 @@ fn complete_block(name: &str, service: bool) {
 #[test]
 fn cold_registry() {
     for name in ["4", "7", "13", "16", "mixed"] {
-        let case = Case::new(name);
-        assert_eq!(case.b1.required_system_gas().unwrap(), 225_952_168);
+        let mut case = Case::new(name);
+        assert_eq!(case.b1.required_system_gas().unwrap(), 250_952_168);
+        // Keep 1.5x headroom for the complete election, including nested call reserves.
+        case.b1.hook.elect_gas = case.b1.hook.elect_gas * 2 / 3;
         let job = Job::build(&case.input, case.pair.clone()).unwrap();
         let (out, db) = case.execute(&job, 200_000_000).unwrap();
         println!("{name} {out:?} root={}", trie(&db));
@@ -626,18 +628,18 @@ fn failed_module_without_a_bindable_native_change_retries_service() {
     complete_block("native", true);
     let case = Case::new("native");
     let build = Job::build(&case.input, case.pair.clone()).unwrap();
-    let (out, after) = case.execute(&build, 230_000_000).unwrap();
+    let (out, after) = case.execute(&build, 256_000_000).unwrap();
     let hook = out.governed_hook.unwrap();
     assert_eq!((hook.path, hook.elected), (Some(2), Some(2)));
     assert!(hook.reader_gas > 0);
     assert_eq!(build.reply().unwrap(), Some(case.pair.clone()));
     let sealed = Job::sealed(&case.input, &case.sealed(Some(case.pair.clone()))).unwrap();
-    let (again, db) = case.execute(&sealed, 230_000_000).unwrap();
+    let (again, db) = case.execute(&sealed, 256_000_000).unwrap();
     assert_eq!(out, again);
     assert_eq!(trie(&after), trie(&db));
     let missing = Job::sealed(&case.input, &case.sealed(None)).unwrap();
     assert!(matches!(
-        case.execute(&missing, 230_000_000),
+        case.execute(&missing, 256_000_000),
         Err(ExecutionError::Hook(crate::hook::HookError::Quality(Error::Proof(Reason::Missing))))
     ));
     assert!(check_outcome(2, Completion::Outcome(1)).is_err());
