@@ -81,19 +81,19 @@ const FIXTURE_SHA256_POA: B256 =
 /// SHA-256 of `testdata/vr-hook-pos.json`, the copy of `test/vr/fixtures/vr-hook-pos.json` (the
 /// generator under `VR_BUILD=pos`: the PoS-capable VR build, H = 16).
 const FIXTURE_SHA256_POS: B256 =
-    alloy_primitives::b256!("61a7717a147a72e242fa247306a19e272c30d722d0ec32deec8497e4d847cd54");
+    alloy_primitives::b256!("996d02ae43b6e586b4b7d920e3da7b14a27b0ebc5ee56868d3a5e5b600e676a2");
 /// SHA-256 of `testdata/vr-hook-pos-standing.json`, the copy of
 /// `test/vr/fixtures/vr-hook-pos-standing.json` (`VR_BUILD=pos VR_STANDING=1`: the `PoS16` build
 /// with a standing facet and a custody, the custody being holder 0).
 const FIXTURE_SHA256_POS_STANDING: B256 =
-    alloy_primitives::b256!("1bb0b08849ff28ba61d9a270d824d28fa7639ee7917858017a6c95cd34794983");
+    alloy_primitives::b256!("df32503e643be591dab24c0204d3c327ca3fce06e2f9ce80a556d032806ad951");
 /// The unicity-pos-contracts commit the fixture was copied from.
 const FIXTURE_SOURCE: &str =
     "unicity-pos-contracts c3962a906e79e7d3933e0c2acf5cd412f8e92f93 (committee progress, PoA)";
 const FIXTURE_SOURCE_POS: &str =
-    "unicity-pos-contracts c3962a906e79e7d3933e0c2acf5cd412f8e92f93 (committee progress, PoS, H = 16)";
+    "unicity-pos-contracts 5c88f257952ba7cf3e18f5a6f0f621a378f2ba50 (fine voting, PoS, H = 16)";
 const FIXTURE_SOURCE_POS_STANDING: &str =
-    "unicity-pos-contracts c3962a906e79e7d3933e0c2acf5cd412f8e92f93 (committee progress, PoS standing, H = 16)";
+    "unicity-pos-contracts 5c88f257952ba7cf3e18f5a6f0f621a378f2ba50 (fine voting, PoS standing, H = 16)";
 /// Every scenario the generator (`test/vr/VRHookState.t.sol`) dumps, exactly.
 const SCENARIOS: [&str; 39] = [
     "attach-revert",
@@ -388,18 +388,18 @@ const POS: Build = Build {
     fixture_source: FIXTURE_SOURCE_POS,
     standing: false,
     h: 16,
-    cap_elect: 10_000_000,
+    cap_elect: 16_000_000,
     cap_output: 1_500_000,
     cap_record: 2_500_000,
-    elect_requirement: 15_494_105,
+    elect_requirement: 21_686_093,
     record_requirement: 20_271_551,
     batch_requirement: 43_347_488,
     retire_requirement: 43_632_889,
     combined_requirement: 60_256_077,
     combined_worst: "mixed-first",
     expected_hook_record_gas: 4992535,
-    expected_elect_gas: 23630133,
-    expected_envelope: 103660693,
+    expected_elect_gas: 31_370_118,
+    expected_envelope: 111_400_678,
 };
 
 const POS_STANDING: Build = Build {
@@ -416,8 +416,8 @@ const POS_STANDING: Build = Build {
     combined_requirement: 101_308_930,
     combined_worst: "standing-foreign-split-staged",
     expected_hook_record_gas: 7914761,
-    expected_elect_gas: 23630133,
-    expected_envelope: 150416309,
+    expected_elect_gas: 31_370_118,
+    expected_envelope: 158_156_294,
     ..POS
 };
 
@@ -1513,7 +1513,7 @@ fn elect_gas_covers_the_custody_repair_step_with_the_margin() {
     assert!(b().elect_gas() >= pin(n), "ElectGas {} below pin({n})", b().elect_gas());
     let want = match b().name {
         "poa" => (12_712_118, 15_890_148),
-        _ => (18904106, 23630133),
+        _ => (25_096_094, 31_370_118),
     };
     assert_eq!((n, pin(n)), want, "the contracts' figures for {}", b().name);
     println!(
