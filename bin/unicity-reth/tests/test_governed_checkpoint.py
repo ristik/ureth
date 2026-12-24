@@ -194,18 +194,18 @@ class QualificationTests(unittest.TestCase):
             restored.admit.assert_called_once_with(head)
 
     def test_candidate_gas_envelope(self):
-        cfg = SimpleNamespace(records=16, record_gas=8_000_000, elect_gas=71_000_000,
-                              epochs=2, system=230_000_000, max_gas=260_000_000, ordinary=30_000_000,
+        cfg = SimpleNamespace(records=16, record_gas=8_000_000, elect_gas=96_000_000,
+                              epochs=2, system=256_000_000, max_gas=286_000_000, ordinary=30_000_000,
                               flags={}, genesis_hash="0x00", genesis_sha256="test")
         with patch.object(gc.cp, "digest", return_value="test"):
             limits = gc.limits(cfg)
-        self.assertEqual(limits["requiredSystemEnvelope"], 225_952_168)
-        self.assertEqual(limits["systemEnvelopeReserve"], 4_047_832)
+        self.assertEqual(limits["requiredSystemEnvelope"], 250_952_168)
+        self.assertEqual(limits["systemEnvelopeReserve"], 5_047_832)
         self.assertNotIn("referenceForwardingCalibration", limits)
 
     def test_distinct_legal_timing_cases_and_package_capacity(self):
-        cfg = SimpleNamespace(records=16, epochs=2, ordinary=60_000_000, max_gas=290_000_000,
-                              system=230_000_000)
+        cfg = SimpleNamespace(records=16, epochs=2, ordinary=60_000_000, max_gas=316_000_000,
+                              system=256_000_000)
         cfg.flag = lambda name: {"--txpool.max-tx-gas": cfg.ordinary, "--builder.gaslimit": cfg.max_gas}[name]
         entries = [{"epoch": 2, "members": 16}, {"epoch": 3, "members": 16}]
         cases = {label: {"number": i + 2, "proof": label == "timing-service",
@@ -231,7 +231,7 @@ class QualificationTests(unittest.TestCase):
             mutate(invalid)
             with self.assertRaises(AssertionError):
                 gc.check_timing_cases(cfg, invalid)
-        cfg.ordinary, cfg.max_gas = 30_000_000, 260_000_000
+        cfg.ordinary, cfg.max_gas = 30_000_000, 286_000_000
         with self.assertRaises(AssertionError):
             gc.check_timing_cases(cfg, cases)
         gc.check_timing_cases(cfg, cases, "30m")
@@ -338,8 +338,8 @@ class QualificationTests(unittest.TestCase):
                 self.assertFalse((work / "probe").exists())
 
     def test_primary_boundary_requires_actual_healthy_installation_and_changes(self):
-        cfg = SimpleNamespace(ordinary=60_000_000, system=230_000_000, records=16,
-                              record_gas=8_000_000, elect_gas=71_000_000)
+        cfg = SimpleNamespace(ordinary=60_000_000, system=256_000_000, records=16,
+                              record_gas=8_000_000, elect_gas=96_000_000)
         item = block(False)
         item.update(check="timing-boundary", info={"records": [None] * 16, "b1Entries": [],
                     "rootEpoch": 2, "shardEpoch": 1, "recordTargetCount": 16})
