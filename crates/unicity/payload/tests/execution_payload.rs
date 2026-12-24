@@ -4156,7 +4156,7 @@ fn missing_build_availability_never_installs_a_governed_job() {
         )
     };
     // Presence must be refused on the existing ungoverned chain.
-    input.quality_pair = Some(vec![0; 302].into());
+    input.quality_pair = Some(vec![0; reth_unicity_execution::quality::MIN_PAIR].into());
     assert!(
         matches!(submit(&client,&input),Err(SealBuildError::Attributes(e)) if e.contains("unexpected qualityPair"))
     );

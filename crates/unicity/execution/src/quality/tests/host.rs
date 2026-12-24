@@ -7,8 +7,7 @@ use crate::{
     ExecutionConfig, ExecutionError, ExecutionResult, InputRecordV2, RootOriginV2,
     TechnicalRecordV2, UpdateInput, SEAL_REGISTRY, VALIDATOR_REGISTRY,
 };
-use alloy_primitives::{Address, U256};
-use alloy_sol_types::SolCall;
+use alloy_primitives::Address;
 use alloy_trie::TrieAccount;
 use reth_trie_common::root::{state_root_unhashed, storage_root_unhashed};
 use reth_unicity_b1::{entry_slot, fixed_slot, member_slot};
@@ -140,6 +139,7 @@ impl Case {
         let samples = (count * 8) as u16;
         summary.extend(samples.to_be_bytes());
         summary.extend(total.to_be_bytes());
+        summary.extend([0; 2]);
         for i in 0..count {
             summary.extend(samples.to_be_bytes());
             summary.extend(hex!("0001 0001 0001 0001 08 08 00000000"));
@@ -571,6 +571,31 @@ fn hold_and_no_change_require_the_exact_proof() {
         assert_eq!(trie(&after), trie(&db));
         let omitted = Job::sealed(&case.input, &case.sealed(None)).unwrap();
         assert!(case.execute(&omitted, 200_000_000).is_err());
+    }
+}
+
+/// Nobody is healthy, because all four miss two root turns. The election pauses unless the root
+/// names members that suffice.
+#[test]
+fn counted_members_let_the_election_go_on() {
+    for (counted, elected) in [(0u16, 3), (0b1110, 2)] {
+        let mut case = Case::new("4");
+        let mut raw = case.pair.to_vec();
+        for row in raw.rchunks_exact_mut(18).take(4) {
+            row[11] = 6;
+            row[15] = 1;
+        }
+        let rows = raw.len() - 4 * 18;
+        raw[rows - 2..rows].copy_from_slice(&counted.to_be_bytes());
+        case.recertify(raw);
+        let job = Job::build(&case.input, case.pair.clone()).unwrap();
+        let (out, after) = case.execute(&job, 200_000_000).unwrap();
+        let hook = out.governed_hook.unwrap();
+        assert_eq!((hook.path, hook.elected), (Some(2), Some(elected)));
+        let sealed = Job::sealed(&case.input, &case.sealed(job.reply().unwrap())).unwrap();
+        let (replay, db) = case.execute(&sealed, 200_000_000).unwrap();
+        assert_eq!(out, replay);
+        assert_eq!(trie(&after), trie(&db));
     }
 }
 

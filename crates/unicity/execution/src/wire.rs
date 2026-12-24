@@ -717,7 +717,11 @@ impl<'a> Decoder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{block::MAX_BASE_FEE, technical_record_hash};
+    use crate::{
+        block::MAX_BASE_FEE,
+        quality::{MAX_PAIR, MIN_PAIR},
+        technical_record_hash,
+    };
 
     #[test]
     fn shared_epoch_transition_vector_decodes() {
@@ -1344,11 +1348,11 @@ mod tests {
         .is_err());
         assert!(serde_json::from_str::<SealBuildInput>(&envelope_json("").replace("0x80", "80"))
             .is_err());
-        for n in [0, 301, 302, 848, 849] {
+        for n in [0, MIN_PAIR - 1, MIN_PAIR, MAX_PAIR, MAX_PAIR + 1] {
             let bytes = "ab".repeat(n);
             let pair = format!(r#","qualityPair":"0x{bytes}""#);
             let proof = format!(r#","qualityProof":"0x{bytes}""#);
-            let valid = (302..=848).contains(&n);
+            let valid = (MIN_PAIR..=MAX_PAIR).contains(&n);
             assert_eq!(build(&pair).is_ok(), valid);
             assert_eq!(sealed(&proof).is_ok(), valid);
             assert!(build(&proof).is_err());

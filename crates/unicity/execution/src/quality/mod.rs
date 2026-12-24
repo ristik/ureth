@@ -12,7 +12,7 @@ mod envelope;
 #[cfg(test)]
 mod tests;
 
-pub use codec::{Assignment, Member, Pair};
+pub use codec::{Assignment, Member, Pair, MAX_PAIR, MIN_PAIR};
 pub use envelope::{quality_bytes, BuildReply, SealBuildInput, SealCompanion};
 
 use crate::{
@@ -60,6 +60,7 @@ sol! {
         bytes32 origin; bytes32 trHash; bytes32 statHash; uint64 authorizedRound;
         uint8 profile; uint64 rootEpoch; uint64 shardEpoch; uint64 observationRound;
         bytes32 assignmentDigest; uint8 n; uint16 samples; uint64 collectorWeight;
+        uint16 counted;
         QualityRow[] rows;
     }
 }
@@ -450,6 +451,7 @@ pub(crate) fn read_validator_quality(
         n: gate.n,
         samples: current.samples,
         collectorWeight: current.collector_weight,
+        counted: current.counted,
         rows: current.rows,
     })
 }
