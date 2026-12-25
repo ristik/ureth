@@ -6838,6 +6838,7 @@ async fn build_block_one(
         best_number: 0,
         persisted_number: 0,
         fail_finalized: false,
+        hashes_gate: None,
     };
     let root = Arc::new(input(1, 1, genesis_hash));
     let mut attrs = attributes(&root, parent.timestamp);
