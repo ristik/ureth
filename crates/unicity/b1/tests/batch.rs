@@ -329,12 +329,13 @@ fn structural_failures_halt_before_any_state_is_read() {
     };
     for (mutate, want) in [
         (&|r: &mut Vec<u8>| r[0] = 1, Malformed::Version),
-        (&|r: &mut Vec<u8>| r[1] = 1, Malformed::Flags),
+        (&|r: &mut Vec<u8>| r[1] = 2, Malformed::Flags),
+        (&|r: &mut Vec<u8>| r[1] = 255, Malformed::Flags),
         (&|r: &mut Vec<u8>| r[3] = 0, Malformed::Count),
         (&|r: &mut Vec<u8>| r[3] = 17, Malformed::Count),
         (&|r: &mut Vec<u8>| r.push(0), Malformed::Trailing),
         (&|r: &mut Vec<u8>| r.truncate(r.len() - 1), Malformed::Truncated),
-    ] as [(&dyn Fn(&mut Vec<u8>), Malformed); 6]
+    ] as [(&dyn Fn(&mut Vec<u8>), Malformed); 7]
     {
         let mut r = good.clone();
         mutate(&mut r);
@@ -612,4 +613,103 @@ fn steady_state_work_is_the_same_at_small_and_large_permanent_histories() {
     // A deep-history claim is one epoch load, exactly like a tip claim.
     assert_eq!(oldest[0].1.epoch_loads, 1);
     assert_eq!(suffix[0].1.epoch_loads, 3);
+}
+
+/// The same request with the fresh flag set.
+fn fresh(parts: &[Vec<u8>]) -> Vec<u8> {
+    let mut r = request(parts);
+    r[1] = batch::FLAG_FRESH as u8;
+    r
+}
+fn go_raw(req: &[u8], st: &mut State) -> (Result<batch::Output, Error<()>>, Counters) {
+    let mut c = Counters::default();
+    let r = batch::run(req, u64::MAX, &PINS, st, Some(&mut c));
+    (r, c)
+}
+
+#[test]
+fn the_fresh_flag_accepts_the_tip_and_the_epoch_before_it_and_nothing_else() {
+    let base = claims("cert.single.ok").remove(0);
+    let sg = signers(4);
+    let all: Vec<&uc::Signer> = sg.iter().collect();
+    let claim = |e: u64, r: u64| uc::reseal(&base, e, r, &all, |_| {});
+    let (old, before, tip) = (claim(5, 905), claim(6, 915), claim(7, 985));
+    let future = claim(8, 995);
+    // Registry [5,7]. Per request: the verdict without the flag, with it, and the epochs a fresh
+    // check loads.
+    for (name, parts, plain, flagged, loads) in [
+        ("tip", vec![tip.clone()], true, true, 1),
+        ("tip - 1", vec![before.clone()], true, true, 1),
+        ("tip - 2", vec![old.clone()], true, false, 0),
+        ("future", vec![future.clone()], false, false, 0),
+        ("tip and tip - 1", vec![tip.clone(), before.clone()], true, true, 2),
+        ("one old seal among fresh ones", vec![tip.clone(), old, before], true, false, 2),
+        ("one future seal among fresh ones", vec![tip, future], false, false, 1),
+    ] {
+        let d = batch::dimensions(&request(&parts)).unwrap();
+        let (out, c) = go_raw(&request(&parts), &mut own_registry(5, 7, &sg, 1000));
+        let out = out.unwrap();
+        assert_eq!((verdict(&out), out.gas), (plain, d.gas()), "{name}");
+        assert_eq!(batch::dimensions(&fresh(&parts)).unwrap(), d, "{name}");
+        let (f, fc) = go_raw(&fresh(&parts), &mut own_registry(5, 7, &sg, 1000));
+        let f = f.unwrap();
+        assert_eq!((verdict(&f), f.gas), (flagged, out.gas), "{name}");
+        assert_eq!(fc.epoch_loads, loads, "{name}");
+        if plain && flagged {
+            assert_eq!((f, fc), (out, c), "{name}: a passing fresh check is the plain check");
+        }
+        // The charge is debited before any state read, with the flag as without it.
+        let mut st = own_registry(5, 7, &sg, 1000);
+        let short = batch::run(&fresh(&parts), d.gas() - 1, &PINS, &mut st, None);
+        assert_eq!((short, st.reads), (Err(Error::OutOfGas), 0), "{name}");
+    }
+}
+
+#[test]
+fn a_fresh_check_never_goes_below_the_genesis_epoch() {
+    let base = claims("cert.single.ok").remove(0);
+    let sg = signers(4);
+    let all: Vec<&uc::Signer> = sg.iter().collect();
+    // Genesis is the tip: the genesis epoch counts and the one below it does not, whether the
+    // number below exists (5) or not (genesis 0).
+    let tip = uc::reseal(&base, 6, 905, &all, |_| {});
+    let below = uc::reseal(&base, 5, 905, &all, |_| {});
+    let run = |part: &Vec<u8>, g: u64, u: u64| {
+        let (out, c) =
+            go_raw(&fresh(std::slice::from_ref(part)), &mut own_registry(g, u, &sg, 1000));
+        (verdict(&out.unwrap()), c.epoch_loads)
+    };
+    assert_eq!(run(&tip, 6, 6), (true, 1));
+    assert_eq!(run(&below, 6, 6), (false, 0));
+    // Genesis is the epoch before the tip.
+    assert_eq!(run(&uc::reseal(&base, 5, 905, &all, |_| {}), 5, 6), (true, 1));
+    let zero = uc::reseal(&base, 0, 905, &all, |_| {});
+    assert_eq!(run(&zero, 0, 0), (true, 1));
+    assert_eq!(run(&zero, 0, 1), (true, 1));
+    assert_eq!(run(&zero, 0, 2), (false, 0));
+}
+
+#[test]
+fn a_fresh_check_reads_no_word_of_an_older_epoch_and_every_word_of_a_fresh_one() {
+    let base = claims("cert.single.ok").remove(0);
+    let sg = signers(4);
+    let all: Vec<&uc::Signer> = sg.iter().collect();
+    let part = |e: u64, r: u64| vec![uc::reseal(&base, e, r, &all, |_| {})];
+    for (epoch, round, erased, plain, flagged) in [
+        // Too old for a fresh check, so its damage is never seen: false, not an error.
+        (5, 905, 5, Err(Error::Registry), Ok(false)),
+        // In range: a missing entry is the same infrastructure error as without the flag.
+        (6, 915, 6, Err(Error::Registry), Err(Error::Registry)),
+        (7, 985, 7, Err(Error::Registry), Err(Error::Registry)),
+    ] {
+        let mut st = own_registry(5, 7, &sg, 1000);
+        st.words.insert(entry_slot(erased, 0), U256::ZERO);
+        let answer = |req: &[u8]| go_raw(req, &mut st.clone()).0.map(|o| verdict(&o));
+        assert_eq!(answer(&request(&part(epoch, round))), plain, "epoch {epoch}");
+        assert_eq!(answer(&fresh(&part(epoch, round))), flagged, "epoch {epoch}");
+    }
+    // Only the common words were read for the epoch out of range.
+    let mut st = own_registry(5, 7, &sg, 1000);
+    go_raw(&fresh(&part(5, 905)), &mut st).0.unwrap();
+    assert_eq!(st.reads, 11);
 }

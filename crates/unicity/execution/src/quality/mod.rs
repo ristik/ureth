@@ -7,7 +7,7 @@
 mod codec;
 mod live;
 pub(crate) use live::live_assignment;
-pub use live::{Job, SEAL_HASH};
+pub use live::{Job, OPEN_SELECTOR, SEAL_HASH};
 mod envelope;
 #[cfg(test)]
 mod tests;

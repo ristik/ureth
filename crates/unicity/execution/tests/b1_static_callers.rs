@@ -25,6 +25,7 @@ use revm::{
 use serde_json::Value;
 
 const MANIFEST: &str = include_str!("../../b1/tests/testdata/b1-vectors-anyage.json");
+const FRESH: &str = include_str!("../../b1/tests/testdata/nb2-fresh-history-v1/flag.json");
 const SENDER: Address = address!("1000000000000000000000000000000000000001");
 const CALLER: Address = address!("2000000000000000000000000000000000000002");
 const INTRINSIC: u64 = 21_000;
@@ -150,8 +151,14 @@ fn intrinsic(request: &[u8]) -> u64 {
 #[test]
 fn every_manifest_request_is_decided_and_priced_identically_through_a_real_staticcall() {
     let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+    let fresh: Value = serde_json::from_str(FRESH).unwrap();
+    // The fresh flag's vectors replace the one row that calls flags 1 malformed.
+    let old = manifest["vectors"].as_array().unwrap().iter();
+    let mut vectors: Vec<_> = old.filter(|v| v["id"] != "enc.header.flags").collect();
+    assert_eq!(vectors.len() + 1, manifest["vectors"].as_array().unwrap().len());
+    vectors.extend(fresh["vectors"].as_array().unwrap());
     let mut checked = 0;
-    for v in manifest["vectors"].as_array().unwrap() {
+    for &v in &vectors {
         let id = v["id"].as_str().unwrap();
         let request = hex(v["request"].as_str().unwrap());
         let target = address_of(v["op"].as_str().unwrap());
@@ -205,7 +212,7 @@ fn every_manifest_request_is_decided_and_priced_identically_through_a_real_stati
         }
         checked += 1;
     }
-    assert_eq!(checked, manifest["vectors"].as_array().unwrap().len());
+    assert_eq!(checked, vectors.len());
 }
 
 #[test]

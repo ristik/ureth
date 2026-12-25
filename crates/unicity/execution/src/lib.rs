@@ -27,6 +27,9 @@ mod b1_profile;
 mod b1_tests;
 pub mod block;
 pub mod block_executor;
+pub mod block_history;
+#[cfg(test)]
+mod block_history_tests;
 pub mod bridge_receipts;
 pub mod evm_factory;
 pub mod hook;
@@ -99,6 +102,13 @@ sol! {
     }
 
     function openArguments(OpenHead head, AssignmentProjection assignment, B1UpdateAbi update);
+    /// `open` of the governed registry: the parent block's hash follows the update.
+    function openWithParent(
+        OpenHead head,
+        AssignmentProjection assignment,
+        B1UpdateAbi update,
+        bytes32 parentHash
+    );
     function finalize(uint64 n, bytes32 sealRegistryCommitment);
 }
 
@@ -107,7 +117,8 @@ sol! {
 /// bytes32,bool,bytes32,bytes32,uint64,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,
 /// (uint64,uint64,bytes32,uint64,uint64,bytes32,uint64,bytes32,bytes32),
 /// (uint64,bool,uint64,(uint64,uint64,bytes32,bytes32,uint64,bool,uint64,uint64,bytes32,
-/// (uint64,bytes32[4],bytes32[2],uint64)[])[]))`, from the pinned artifact's `openSelector`.
+/// (uint64,bytes32[4],bytes32[2],uint64)[])[]))`, from the pinned artifact's `openSelector`. The
+/// governed registry's `open` has one more argument, see [`quality::OPEN_SELECTOR`].
 pub const OPEN_SELECTOR: [u8; 4] = [0x72, 0x42, 0x36, 0xc0];
 
 /// Fixed privileged caller from the pinned profile.
@@ -540,6 +551,7 @@ pub(crate) fn prepare_transition(
     input: &RootInputV2,
     update: &Update,
     genesis_shard_conf_hash: B256,
+    governed: bool,
 ) -> Result<PreparedTransition, ExecutionError> {
     let class = input.origin_class()?;
     let transition = input
@@ -589,11 +601,17 @@ pub(crate) fn prepare_transition(
         successorTR: transition.map_or(B256::ZERO, |t| t.successor_tr),
         activeConfHash: active_conf_hash,
     };
-    let mut open_data = OPEN_SELECTOR.to_vec();
-    open_data.extend_from_slice(
-        &openArgumentsCall { head, assignment, update: update_abi(update) }.abi_encode()[4..],
-    );
-    let open_data: Bytes = open_data.into();
+    let update = update_abi(update);
+    // The parent hash is an argument, not the BLOCKHASH opcode, so it does not depend on the block
+    // environment of the caller. The executor requires the header to name the same parent.
+    let (selector, call) = if governed {
+        let parent_hash = input.parent_hash;
+        let call = openWithParentCall { head, assignment, update, parentHash: parent_hash };
+        (quality::OPEN_SELECTOR, call.abi_encode())
+    } else {
+        (OPEN_SELECTOR, openArgumentsCall { head, assignment, update }.abi_encode())
+    };
+    let open_data: Bytes = [&selector[..], &call[4..]].concat().into();
     Ok(PreparedTransition {
         n: input.authorized_round,
         open_data,
@@ -829,7 +847,8 @@ pub(crate) fn transition_with_hook<DB: Database + DatabaseCommit>(
             spent: u64::MAX,
             limit: config.system_gas_limit,
         })?;
-    let prepared = prepare_transition(input, &admitted.update, genesis_shard_conf_hash)?;
+    let prepared =
+        prepare_transition(input, &admitted.update, genesis_shard_conf_hash, governed.is_some())?;
     // the system calls run under the spec the authenticated schedule resolves for this block
     let (spec, _) = rules
         .resolve(db, VALIDATOR_REGISTRY, input.origin.root_epoch)
@@ -969,6 +988,17 @@ pub(crate) fn transition_with_hook<DB: Database + DatabaseCommit>(
             "registry post-state does not contain the finalized round and outcome commitment"
                 .into(),
         ));
+    }
+    if governed.is_some() {
+        let leaves = candidate
+            .storage(SEAL_REGISTRY, reth_unicity_b1::history_count_slot())
+            .map_err(|e| ExecutionError::Database(format!("{e:?}")))?;
+        if !block_history::covers_parent(leaves, update.parent_number) {
+            return Err(ExecutionError::FinalizeFailed(format!(
+                "the registry's block history holds {leaves} leaves after block {}",
+                u128::from(update.parent_number) + 1
+            )));
+        }
     }
     if let (Some((_, job)), Some(outcome)) = (governed, governed_hook) {
         job.complete(outcome.path == Some(2))
@@ -1580,7 +1610,8 @@ mod tests {
         let parent_number = next.authorized_round - 1;
         let update = testing::update_for(&next, parent_number, tail_of(&candidate));
         next.b1_update_hash = update.hash();
-        let prepared = prepare_transition(&next, &update, next.origin.shard_conf_hash).unwrap();
+        let prepared =
+            prepare_transition(&next, &update, next.origin.shard_conf_hash, false).unwrap();
         let public_caller = Address::repeat_byte(0x42);
         let mut evm = Context::mainnet()
             .modify_cfg_chained(|cfg| cfg.set_spec_and_mainnet_gas_params(SpecId::CANCUN))

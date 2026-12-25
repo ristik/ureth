@@ -761,7 +761,7 @@ impl ImportArgs {
             profile,
             fee_collector: self.unicity.fee_collector,
             pins: self.unicity.pins(),
-            b1: self.unicity.b1(&profile)?,
+            b1: self.unicity.b1(&profile, reth_unicity_payload::governed(&self.env.chain))?,
         };
         ensure!(
             self.env.datadir.static_files_path.is_none() && self.env.datadir.rocksdb_path.is_none(),

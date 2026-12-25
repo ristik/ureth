@@ -14,7 +14,7 @@ use alloy_primitives::{Address, Bytes, B256, U256};
 use revm::{
     database::{CacheDB, EmptyDB},
     state::{AccountInfo, Bytecode},
-    Database,
+    Database, DatabaseRef,
 };
 use secp256k1::{PublicKey, SecretKey, SECP256K1};
 use serde::Deserialize;
@@ -492,13 +492,245 @@ pub fn rotate(input: &mut RootInputV2, assigned: Assignment) -> Assignment {
     Assignment { root_epoch: target, shard_epoch, conf }
 }
 
+/// The governed `SealRegistry` on the vector world's genesis words, driven block by block with the
+/// system calls every block makes. There is no validator registry, so `finalize` asks for no
+/// quality receipt and the blocks need no evidence. Clone it to build on a block and discard it.
+#[derive(Clone, Debug)]
+pub struct GovernedRegistry {
+    /// The state after the last block.
+    pub db: CacheDB<EmptyDB>,
+    /// Number of the last block, zero at genesis.
+    pub number: u64,
+    assigned: Assignment,
+    tail: Tail,
+    root_round: u64,
+}
+
+/// Gross gas of the system calls of one [`GovernedRegistry`] block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegistryGas {
+    /// `open`.
+    pub open: u64,
+    /// The record import.
+    pub import: u64,
+    /// `finalize`.
+    pub finalize: u64,
+}
+
+impl Default for GovernedRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GovernedRegistry {
+    /// The genesis state: the pinned runtime and no word of the block history.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the checked-in artifact is not the pinned runtime.
+    pub fn new() -> Self {
+        let artifact: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/quality-seal-registry.json"))
+                .expect("json");
+        let code = Bytecode::new_raw(
+            hex_bytes(artifact["runtimeBytecode"].as_str().expect("runtime")).into(),
+        );
+        let code_hash = code.hash_slow();
+        assert_eq!(code_hash, crate::quality::SEAL_HASH);
+        let mut db = genesis_db();
+        db.insert_account_info(
+            crate::SEAL_REGISTRY,
+            AccountInfo { nonce: 1, code_hash, code: Some(code), ..Default::default() },
+        );
+        Self { db, number: 0, assigned: genesis_assignment(), tail: GENESIS_TAIL, root_round: 10 }
+    }
+
+    /// Runs the next block on `parent_hash`, installing `epochs` new root epochs in it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a system call fails.
+    pub fn block(&mut self, parent_hash: B256, epochs: u64, shape: Members) -> RegistryGas {
+        let number = self.number + 1;
+        // Shard rounds may pass without a block, so the round runs ahead of the number.
+        let round = 2 * number;
+        self.root_round += 10;
+        let technical = crate::TechnicalRecordV2 {
+            round,
+            epoch: self.assigned.shard_epoch,
+            leader: "evm-node".into(),
+            stat_hash: B256::repeat_byte(0xe0),
+            fee_hash: B256::repeat_byte(0xf0),
+        };
+        let quiet = Some(B256::repeat_byte(0x31));
+        let mut input = RootInputV2 {
+            version: 2,
+            network_id: u64::from(world().network),
+            partition_id: 8,
+            shard_id: vec![],
+            authorized_round: round,
+            certified_epoch: self.assigned.shard_epoch,
+            authorized_epoch: self.assigned.shard_epoch,
+            parent_hash,
+            origin: crate::RootOriginV2 {
+                network_id: u64::from(world().network),
+                root_round: self.root_round,
+                root_epoch: self.assigned.root_epoch + epochs,
+                reference_time: number,
+                tree_root: B256::repeat_byte(0xc0),
+                input_record_version: 1,
+                input_record: crate::InputRecordV2 {
+                    round: round - 1,
+                    epoch: self.assigned.shard_epoch,
+                    previous_hash: quiet,
+                    state_hash: quiet,
+                    timestamp: 1,
+                    block_hash: None,
+                },
+                tr_hash: crate::technical_record_hash(&technical),
+                shard_conf_hash: self.assigned.conf,
+            },
+            technical,
+            transitions: vec![],
+            b1_update_hash: B256::ZERO,
+            root_records_hash: empty_import_hash(),
+        };
+        if epochs != 0 {
+            self.assigned = rotate(&mut input, self.assigned);
+        }
+        let update = update_with(&input, self.number, self.tail, shape);
+        input.b1_update_hash = update.hash();
+        if let Some(last) = update.new_entries.last() {
+            self.tail = Tail { epoch: last.epoch, start: last.start };
+        }
+        let conf = genesis_assignment().conf;
+        let open = crate::prepare_transition(&input, &update, conf, true).expect("a valid input");
+        let import = RecordImport {
+            progress: 0,
+            uc_time: world().genesis_uc_time,
+            target_count: 0,
+            target_tip: B256::ZERO,
+            entries: Vec::new(),
+        }
+        .call_data(round);
+        let commitment = crate::system_outcome_commitment(0, open.input_commitment);
+        let finalize = crate::finalizeCall { n: round, sealRegistryCommitment: commitment };
+        let finalize = alloy_sol_types::SolCall::abi_encode(&finalize);
+        let mut call = |data: Bytes| {
+            let sent = try_system_call(&mut self.db, crate::SEAL_REGISTRY, data);
+            sent.unwrap_or_else(|output| panic!("block {number} reverted with {output}")).0
+        };
+        self.number = number;
+        RegistryGas {
+            open: call(open.open_data),
+            import: call(import),
+            finalize: call(finalize.into()),
+        }
+    }
+
+    /// Reads one of the registry's storage words.
+    pub fn word(&self, slot: U256) -> U256 {
+        self.db.storage_ref(crate::SEAL_REGISTRY, slot).expect("db")
+    }
+
+    /// [`block_in_history`] on the state after the last block.
+    pub fn block_in_history(&self, number: u64, proof: &crate::block_history::Proof) -> bool {
+        block_in_history(&mut self.db.clone(), number, proof)
+    }
+}
+
+/// The registry's own answer to `blockInHistory` for `proof` of block `number` on the state `db`.
+pub fn block_in_history<DB: Database + revm::DatabaseCommit>(
+    db: &mut DB,
+    number: u64,
+    proof: &crate::block_history::Proof,
+) -> bool {
+    alloy_sol_types::sol! {
+        function blockInHistory(uint64 epoch, uint64 number, bytes32 blockHash, bytes32[32] siblings)
+            external view returns (bool);
+    }
+    use alloy_sol_types::SolCall;
+    let call = blockInHistoryCall {
+        epoch: proof.epoch,
+        number,
+        blockHash: proof.block_hash,
+        siblings: proof.siblings.clone().try_into().expect("32 siblings"),
+    };
+    let (_, output) = try_system_call(db, crate::SEAL_REGISTRY, call.abi_encode().into())
+        .expect("the view never reverts");
+    blockInHistoryCall::abi_decode_returns(&output).expect("a bool")
+}
+
+/// The history words of a registry whose leaves are `leaves`, computed from the whole tree and not
+/// by appending: the count, and the frontier word of every full subtree the count needs.
+pub fn history_words(leaves: &[B256]) -> Vec<(U256, U256)> {
+    let count = leaves.len() as u64;
+    let mut words = vec![(reth_unicity_b1::history_count_slot(), U256::from(count))];
+    for height in (0..32).filter(|h| count >> h & 1 == 1) {
+        // The subtree at `height` ends where the bits below it begin.
+        let end = (count >> height) << height;
+        let node = history_node(leaves, height, (end >> height) - 1);
+        words.push((reth_unicity_b1::history_branch_slot(height), node.into()));
+    }
+    words.retain(|(_, value)| !value.is_zero());
+    words
+}
+
+/// The node at `height` and `index` of the block-history tree over `leaves`.
+pub fn history_node(leaves: &[B256], height: u64, index: u64) -> B256 {
+    if height == 0 {
+        return leaves.get(index as usize).copied().unwrap_or_default();
+    }
+    if index << height >= leaves.len() as u64 {
+        return (0..height)
+            .fold(B256::ZERO, |z, _| alloy_primitives::keccak256([z.0, z.0].concat()));
+    }
+    let [left, right] = [0, 1].map(|k| history_node(leaves, height - 1, 2 * index + k));
+    alloy_primitives::keccak256([left.0, right.0].concat())
+}
+
+/// Runs one system call, commits it and returns its gross gas and output. A reverted call commits
+/// nothing and returns the revert data.
+pub(crate) fn try_system_call<DB: Database + revm::DatabaseCommit>(
+    db: &mut DB,
+    to: Address,
+    data: Bytes,
+) -> Result<(u64, Bytes), Bytes> {
+    use revm::{
+        context::TxEnv,
+        context_interface::{result::EVMError, ContextSetters, ContextTr},
+        handler::{EvmTr, Handler, MainnetHandler, SystemCallTx},
+        primitives::hardfork::SpecId,
+        Context, MainBuilder, MainContext,
+    };
+    let mut evm = Context::mainnet()
+        .modify_cfg_chained(|cfg| cfg.set_spec_and_mainnet_gas_params(SpecId::CANCUN))
+        .with_db(db)
+        .build_mainnet();
+    let mut tx = TxEnv::new_system_tx_with_caller(crate::SYSTEM_CALLER, to, data);
+    tx.gas_limit = 30_000_000;
+    evm.ctx_mut().set_tx(tx);
+    let result = MainnetHandler::<_, EVMError<_>, _>::default()
+        .run_system_call(&mut evm)
+        .unwrap_or_else(|error| panic!("the system call did not run: {error:?}"));
+    let output = result.output().cloned().unwrap_or_default();
+    if !result.is_success() {
+        return Err(output);
+    }
+    let state = evm.ctx_mut().journal_mut().finalize();
+    evm.ctx_mut().db_mut().commit(state);
+    Ok((result.gas().total_gas_spent(), output))
+}
+
 /// A custody stand-in with the entry points the hook uses: `recordCursor()` returns storage word 0,
 /// `limits()` returns `(0, 0, 0, storage word 1)` and `applyRootRecords(uint32 n)` runs `body`
 /// (word 0 is the cursor). Word 1 is `maxBatch`, so a test that leaves it zero pins a custody that
 /// accepts no batch.
 pub fn custody_code(body: &[u8]) -> Bytes {
     let mut c = vec![0x60, 0x00, 0x35, 0x60, 0xe0, 0x1c]; // selector
-    c.extend([0x80, 0x63, 0xca, 0x01, 0xc9, 0x83, 0x14, 0x61, 0x00, 0x2b, 0x57]); // recordCursor -> 0x2b
+    c.extend([0x80, 0x63, 0xca, 0x01, 0xc9, 0x83, 0x14, 0x61, 0x00, 0x2b, 0x57]); // recordCursor ->
+                                                                                  // 0x2b
     c.extend([0x80, 0x63, 0x86, 0x0a, 0xef, 0xcf, 0x14, 0x61, 0x00, 0x37, 0x57]); // limits -> 0x37
     c.extend([0x80, 0x63, 0x1d, 0x2a, 0x00, 0x37, 0x14, 0x61, 0x00, 0x43, 0x57]); // apply -> 0x43
     c.extend([0x60, 0x00, 0x80, 0xfd]); // unknown selector: revert
