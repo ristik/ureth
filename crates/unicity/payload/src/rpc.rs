@@ -36,7 +36,7 @@ use std::{
 };
 
 use alloy_consensus::Header;
-use alloy_primitives::{Address, Bytes, B256, U256};
+use alloy_primitives::{Address, Bytes, B256, U256, U64};
 use alloy_rpc_types_engine::{
     CancunPayloadFields, ClientVersionV1, ExecutionData, ExecutionPayload,
     ExecutionPayloadEnvelopeV3, ExecutionPayloadSidecar, ExecutionPayloadV3, ForkchoiceState,
@@ -66,10 +66,14 @@ use reth_rpc_engine_api::{
     capabilities::{EngineCapabilities, CAPABILITIES},
     EngineApi, EngineApiError,
 };
-use reth_storage_api::{BlockNumReader, BlockReader, HeaderProvider, StateProviderFactory};
+use reth_storage_api::{
+    errors::provider::ProviderError, BlockNumReader, BlockReader, HeaderProvider,
+    StateProviderFactory,
+};
 use reth_unicity_execution::{
     block::BlockAccountingError,
     block_executor::{replay_complete, BoundExecutionInput, UnicityEvmConfig},
+    block_history::{self, BlockHistory},
     evm_factory::unicity_eth_config,
     node_evm::UnicityBlockExecutionRegistry,
     pairing::{
@@ -79,7 +83,7 @@ use reth_unicity_execution::{
     quality,
     update::B1Job,
     wire::{bind_validated_genesis, CanonicalCborError, SealBuildInput, SealCompanion},
-    RootInputV2,
+    RootInputV2, SEAL_REGISTRY,
 };
 use reth_unicity_store::{open as open_companion_store, CompanionStore, Lookup, StoreError};
 use serde::{Deserialize, Serialize};
@@ -497,7 +501,7 @@ where
 pub const BUILD_PROVENANCE: &str = "build";
 
 /// Genesis selects this operation. Caller-controlled field presence cannot activate it.
-pub(crate) fn governed(chain: &ChainSpec) -> bool {
+pub fn governed(chain: &ChainSpec) -> bool {
     use reth_unicity_execution::{SEAL_REGISTRY, VALIDATOR_REGISTRY};
     let alloc = &chain.genesis().alloc;
     alloc.contains_key(&VALIDATOR_REGISTRY) &&
@@ -1490,6 +1494,16 @@ pub trait UnicityRpc {
     /// Unicity rule view next to it.
     #[method(name = "rulesV1")]
     async fn rules_v1(&self) -> RpcResult<RulesV1>;
+
+    /// The membership path of canonical block `block_number` in the registry's block history, for
+    /// `blockInHistory`. Without `epoch` it is for the earliest recorded epoch that covers the
+    /// block. The caller checks the answer against the registry it trusts.
+    #[method(name = "getBlockHistoryProofV1", blocking)]
+    fn get_block_history_proof_v1(
+        &self,
+        block_number: U64,
+        epoch: Option<U64>,
+    ) -> RpcResult<block_history::Proof>;
 }
 
 /// Answer of `unicity_rulesV1`.
@@ -1571,17 +1585,18 @@ pub struct UnicityRpcModuleImpl<Provider> {
     store: Arc<CompanionStore>,
     /// The generation's bridge-receipt pins this node verified at startup (bft-core#1355).
     bridge_receipts: Option<reth_unicity_execution::bridge_receipts::BridgeReceiptPins>,
+    history: BlockHistory,
 }
 
 impl<Provider> UnicityRpcModuleImpl<Provider> {
     /// Creates the handler over the node's provider and the shared companion store.
-    pub const fn new(provider: Provider, store: Arc<CompanionStore>) -> Self {
-        Self { provider, store, bridge_receipts: None }
+    pub fn new(provider: Provider, store: Arc<CompanionStore>) -> Self {
+        Self { provider, store, bridge_receipts: None, history: BlockHistory::default() }
     }
 
     /// The bridge-receipt pins the node verified against its genesis at startup, published in
     /// `unicity_rulesV1` for the paired shard node to compare with its generation profile.
-    pub const fn with_bridge_receipts(
+    pub fn with_bridge_receipts(
         mut self,
         pins: Option<reth_unicity_execution::bridge_receipts::BridgeReceiptPins>,
     ) -> Self {
@@ -1631,7 +1646,7 @@ where
 #[async_trait::async_trait]
 impl<Provider> UnicityRpcServer for UnicityRpcModuleImpl<Provider>
 where
-    Provider: BlockNumReader + Send + Sync + 'static,
+    Provider: BlockNumReader + StateProviderFactory + 'static,
 {
     async fn get_seal_companion_v1(&self, block_hash: B256) -> RpcResult<SealCompanionLookup> {
         Ok(self.lookup(block_hash)?)
@@ -1681,6 +1696,35 @@ where
             }),
         })
     }
+
+    fn get_block_history_proof_v1(
+        &self,
+        block_number: U64,
+        epoch: Option<U64>,
+    ) -> RpcResult<block_history::Proof> {
+        self.block_history_proof(block_number.to(), epoch.map(|e| e.to())).map_err(|error| {
+            ErrorObject::owned(UNICITY_INTERNAL_ERROR_CODE, error.to_string(), None::<()>)
+        })
+    }
+}
+
+impl<Provider> UnicityRpcModuleImpl<Provider>
+where
+    Provider: BlockNumReader + StateProviderFactory,
+{
+    fn block_history_proof(
+        &self,
+        number: u64,
+        epoch: Option<u64>,
+    ) -> Result<block_history::Proof, block_history::ProofError<ProviderError>> {
+        let state = self.provider.latest().map_err(block_history::ProofError::Provider)?;
+        self.history.prove(
+            number,
+            epoch,
+            |slot| Ok(state.storage(SEAL_REGISTRY, slot.into())?.unwrap_or_default()),
+            |start, end| self.provider.canonical_hashes_range(start, end),
+        )
+    }
 }
 
 /// Builds the `unicity` read module over `provider` and the shared companion store.
@@ -1694,7 +1738,7 @@ pub fn unicity_rpc_module<Provider>(
     bridge_receipts: Option<reth_unicity_execution::bridge_receipts::BridgeReceiptPins>,
 ) -> RpcModule<()>
 where
-    Provider: BlockNumReader + Send + Sync + 'static,
+    Provider: BlockNumReader + StateProviderFactory + 'static,
 {
     UnicityRpcModuleImpl::new(provider, store)
         .with_bridge_receipts(bridge_receipts)

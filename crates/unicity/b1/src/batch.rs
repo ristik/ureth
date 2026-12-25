@@ -31,6 +31,10 @@ pub const MAX_SIGNATURES: u64 = 256;
 pub const MAX_SEAL_SIGNATURES: u64 = 16;
 /// Largest cumulative sibling plus step count over all raw occurrences.
 pub const MAX_RAW_PATHS: u64 = 4_608;
+/// The one defined request flag: a seal counts only if its epoch is the imported tip or the one
+/// before (bft-core docs/design/nb2-fresh-seals-block-history.md, section 2). Without it every
+/// epoch since genesis counts.
+pub const FLAG_FRESH: u64 = 1;
 /// The aggregate bounds of one scan. A standalone call uses [`Limits::STANDARD`], the only bounds
 /// since the composed bridge relation and its `COMPOSED` bounds were removed (bft-core#1106). The
 /// per-object bounds (UC bytes, shard, signatures per seal) are not part of it.
@@ -130,6 +134,8 @@ struct Scanned<'a> {
     /// The complete packed bytes of each occurrence.
     packed: Vec<&'a [u8]>,
     dims: Dimensions,
+    /// [`FLAG_FRESH`] is set.
+    fresh: bool,
 }
 
 fn scan<'a>(
@@ -141,7 +147,8 @@ fn scan<'a>(
     if r.uint(1)? != 2 {
         return Err(Malformed::Version.into());
     }
-    if r.uint(1)? != 0 {
+    let flags = r.uint(1)?;
+    if flags > FLAG_FRESH {
         return Err(Malformed::Flags.into());
     }
     let k = r.uint(2)? as usize;
@@ -200,7 +207,7 @@ fn scan<'a>(
     }
     let dims =
         Dimensions { c, k: k as u64, e: epochs.len() as u64, s: seals.len() as u64, q, a, p };
-    Ok(Scanned { claims, packed, dims })
+    Ok(Scanned { claims, packed, dims, fresh: flags == FLAG_FRESH })
 }
 
 /// The first occurrence of each distinct packed claim, in request order.
@@ -293,10 +300,13 @@ fn evaluate<R: RegistryRead>(
         .map(|&i| s.claims[i].seal_fields[3].arg)
         .filter(|&e| first_use.insert(e))
         .collect();
-    // Load and validate every requested epoch inside [g,I] before any cryptography.
+    // Load and validate every requested epoch inside [lo,I] before any cryptography. No word of an
+    // epoch outside is read; its seals find no entry below and make the verdict false.
+    let lo =
+        if s.fresh { common.genesis.max(common.tip.saturating_sub(1)) } else { common.genesis };
     let mut loaded: HashMap<u64, Entry> = HashMap::with_capacity(epochs.len());
     for &e in &epochs {
-        if e < common.genesis || e > common.tip {
+        if e < lo || e > common.tip {
             continue;
         }
         let Some(entry) = registry::entry(state, e)? else {

@@ -68,6 +68,16 @@ majority, because one small group of next collectors explains the missed root tu
 The executor checks these members against the rows and the installed weights. The
 paired Go node checks the group, which needs the root's history.
 
+The governed registry's `open` also takes the parent block's hash and appends it to a
+Merkle tree in its own state, so leaf `i` is the hash of block `i`. It stores the root
+and the number of leaves under each root epoch it installs. The hash is an argument the
+executor takes from the bound root input, the same value it requires of the header, so
+every path that runs a block passes the same one. After the block the registry must hold
+exactly one leaf per earlier block, or the block is invalid. [`block_history`] builds
+the paths that `unicity_getBlockHistoryProofV1` answers with and the registry's
+`blockInHistory` checks. bft-core `docs/design/nb2-fresh-seals-block-history.md` is the
+specification.
+
 The registry prepares one gate. Service alone debits
 `60,000 + 6,000 × current members + 16 × pair bytes` from the remaining budget.
 It consumes the verified evidence and emits the same pair as `qualityProof` even

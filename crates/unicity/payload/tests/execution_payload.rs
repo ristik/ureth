@@ -6766,3 +6766,63 @@ async fn new_payload_with_seal_rejects_invalid_transaction_signatures_chain_ids_
     expect_invalid("nonce 2^64 - 1", status, "nonce");
     assert!(context.parent_accounting.is_empty(), "no refused block published accounting");
 }
+
+/// `unicity_getBlockHistoryProofV1` end to end: a chain of real headers whose hashes the governed
+/// registry appended, asked over JSON-RPC, and every answer checked by the registry's own
+/// `blockInHistory`.
+#[tokio::test]
+async fn a_path_from_the_history_query_passes_the_registry_view() {
+    use jsonrpsee::rpc_params;
+    use reth_unicity_execution::{
+        block_history::Proof,
+        testing::{GovernedRegistry, Members},
+    };
+
+    let (mut client, ..) = seal_fixture();
+    let (_dir, store) = temp_store();
+    let mut registry = GovernedRegistry::new();
+    let mut hashes = vec![genesis_hash()];
+    for number in 1..=20 {
+        // Block 5 installs epoch 2, block 12 epochs 3 and 4.
+        let epochs = match number {
+            5 => 1,
+            12 => 2,
+            _ => 0,
+        };
+        let parent_hash = *hashes.last().unwrap();
+        registry.block(parent_hash, epochs, Members::Small);
+        let header = Header { number, parent_hash, ..Default::default() };
+        hashes.push(header.hash_slow());
+        client.extra_headers.push(header);
+    }
+    let account = &registry.db.cache.accounts[&SEAL_REGISTRY];
+    let code = account.info.code.as_ref().unwrap().original_bytes();
+    let words: Vec<_> = account.storage.iter().map(|(slot, value)| (*slot, *value)).collect();
+    client.state.insert_contract(SEAL_REGISTRY, code, &words);
+
+    let module = reth_unicity_payload::unicity_rpc_module(client, store, None);
+    const METHOD: &str = "unicity_getBlockHistoryProofV1";
+    for (number, epoch, count) in [(0, 2, 5), (4, 2, 5), (5, 3, 12), (11, 3, 12)] {
+        let answer: serde_json::Value = module.call(METHOD, rpc_params![number]).await.unwrap();
+        assert_eq!((&answer["epoch"], &answer["count"]), (&epoch.into(), &count.into()));
+        assert_eq!(answer["blockHash"], format!("{:#x}", hashes[number as usize]));
+        assert_eq!(answer["siblings"].as_array().unwrap().len(), 32);
+        assert_eq!(answer.as_object().unwrap().len(), 5);
+        let proof: Proof = serde_json::from_value(answer).unwrap();
+        assert!(registry.block_in_history(number, &proof));
+        // Quantities are accepted as well, and the epoch can be named.
+        let named: Proof =
+            module.call(METHOD, rpc_params![format!("{number:#x}"), "0x4"]).await.unwrap();
+        assert_eq!((named.epoch, named.count), (4, 12));
+        assert!(registry.block_in_history(number, &named));
+    }
+    for (number, epoch, reason) in [
+        (12, None, "no epoch installed after block 12 is recorded yet"),
+        (99, None, "no epoch installed after block 99 is recorded yet"),
+        (5, Some(2), "the record of epoch 2 covers blocks below 5, not block 5"),
+        (0, Some(1), "epoch 1 has no block history record"),
+    ] {
+        let error = module.call::<_, Proof>(METHOD, rpc_params![number, epoch]).await.unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}

@@ -50,6 +50,12 @@ pub const EPOCH_GAS: u64 = EPOCH_GAS_FIXED + EPOCH_GAS_PER_MEMBER * MAX_MEMBERS;
 pub const REST_GAS_BASE: u64 = 1_150_000;
 /// `G_rest` term per installed epoch.
 pub const REST_GAS_PER_EPOCH: u64 = 250_000;
+/// What the block history of the governed registry adds to `G_rest`'s constant term: its artifact
+/// allows 1,350,000 + 300,000 per epoch for the append of the parent's hash, up to 31 cold frontier
+/// words and hashes, and for the root stored under each installed epoch.
+pub const HISTORY_GAS_BASE: u64 = 200_000;
+/// What the block history adds to `G_rest`'s term per installed epoch.
+pub const HISTORY_GAS_PER_EPOCH: u64 = 50_000;
 /// Largest epoch count per update the runtime's `G_rest` was measured for. A larger profile is
 /// refused, never truncated.
 pub const MAX_MEASURED_B: u64 = 2;
@@ -124,6 +130,12 @@ impl B1Context {
             (EPOCH_GAS + REST_GAS_PER_EPOCH) * b +
             crate::records::IMPORT_ENVELOPE_GAS +
             hook)
+    }
+
+    /// The least `g_sys` of a generation with the governed registry, whose `open` also keeps the
+    /// block history.
+    pub fn required_governed_system_gas(&self) -> Result<u64, UpdateError> {
+        Ok(self.required_system_gas()? + HISTORY_GAS_BASE + HISTORY_GAS_PER_EPOCH * self.b()?)
     }
 
     /// Token cap `32 + 266*B`.

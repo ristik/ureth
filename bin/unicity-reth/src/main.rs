@@ -200,7 +200,7 @@ impl UnicityArgs {
     }
 
     /// Validates the pinned B1 bindings and that `g_sys` covers the profile envelope.
-    fn b1(&self, profile: &BlockProfile) -> eyre::Result<B1Context> {
+    fn b1(&self, profile: &BlockProfile, governed: bool) -> eyre::Result<B1Context> {
         let context = B1Context {
             network: u16::try_from(self.network_id)
                 .map_err(|_| eyre::eyre!("--unicity.network-id must fit 16 bits"))?,
@@ -219,9 +219,13 @@ impl UnicityArgs {
             bridge_receipts: self.bridge_receipts()?,
         };
         context.hook.validate().map_err(|err| eyre::eyre!("invalid records hook: {err:?}"))?;
-        let required = context
-            .required_system_gas()
-            .map_err(|err| eyre::eyre!("invalid --unicity B1 profile: {err:?}"))?;
+        let required = if governed {
+            context.required_governed_system_gas()
+        } else {
+            context.required_system_gas()
+        };
+        let required =
+            required.map_err(|err| eyre::eyre!("invalid --unicity B1 profile: {err:?}"))?;
         if profile.system_gas < required {
             eyre::bail!(
                 "--unicity.system-gas {} is below the {required} the B1 profile envelope needs",
@@ -336,7 +340,7 @@ fn main() {
         async move |mut builder, args: UnicityArgs| {
             checkpoint::refuse_incomplete(builder.config().datadir().data_dir())?;
             let profile = args.profile()?;
-            let b1 = args.b1(&profile)?;
+            let b1 = args.b1(&profile, reth_unicity_payload::governed(&builder.config().chain))?;
             // The genesis tuple and emitter table are verified before any service starts, so the
             // node never builds or imports a payload under a divergent activation.
             if b1.bridge_receipts.is_none() && genesis_bears_rule(&builder.config().chain) {
@@ -645,9 +649,16 @@ mod tests {
         // B = 2 needs 155936 + 2 * 3350044 + (1150000 + 2 * 250000) + the import envelope
         // (296144 admission + 18000000 execution) = 26_802_168.
         let exact = BlockProfile { system_gas: 26_802_168, max_gas: 33_802_168, ..profile };
-        assert_eq!(args.b1(&exact).unwrap().max_epochs, 2);
+        assert_eq!(args.b1(&exact, false).unwrap().max_epochs, 2);
         let short = BlockProfile { system_gas: 26_802_167, max_gas: 33_802_168, ..profile };
-        assert!(args.b1(&short).is_err());
+        assert!(args.b1(&short, false).is_err());
+        // The governed registry's block history needs 300,000 more at B = 2.
+        assert!(args.b1(&exact, true).is_err());
+        let governed = BlockProfile { system_gas: exact.system_gas + 300_000, ..exact };
+        assert!(args.b1(&governed, true).is_ok());
+        assert!(args
+            .b1(&BlockProfile { system_gas: governed.system_gas - 1, ..governed }, true)
+            .is_err());
         // The records hook adds its gate reads and H records to the envelope.
         // 26_802_168 + 150_000 + 2 * 1_000_000 = 28_952_168.
         let hooked = UnicityArgs {
@@ -657,9 +668,9 @@ mod tests {
             ..args
         };
         let exact = BlockProfile { system_gas: 28_952_168, max_gas: 35_952_168, ..profile };
-        assert_eq!(hooked.b1(&exact).unwrap().hook.h_records, 2);
+        assert_eq!(hooked.b1(&exact, false).unwrap().hook.h_records, 2);
         let short = BlockProfile { system_gas: 28_952_167, max_gas: 35_952_168, ..profile };
-        assert!(hooked.b1(&short).is_err());
+        assert!(hooked.b1(&short, false).is_err());
         // a hook is a custody with 1..=32 records and a price, or nothing at all
         for bad in [
             UnicityArgs { records_custody: None, ..hooked },
@@ -667,7 +678,7 @@ mod tests {
             UnicityArgs { h_records: 33, ..hooked },
             UnicityArgs { hook_record_gas: 0, ..hooked },
         ] {
-            assert!(bad.b1(&exact).is_err());
+            assert!(bad.b1(&exact, false).is_err());
         }
         // The election adds its reserved `elect` price to the envelope and is part of the pinned
         // hook: 28_952_168 + 5_000_000 = 33_952_168.
@@ -677,20 +688,20 @@ mod tests {
             ..hooked
         };
         let exact_elect = BlockProfile { system_gas: 33_952_168, max_gas: 40_952_168, ..profile };
-        let context = elected.b1(&exact_elect).unwrap();
+        let context = elected.b1(&exact_elect, false).unwrap();
         assert_eq!(context.hook.election, Address::repeat_byte(0xe1));
         assert_eq!(context.hook.elect_gas, 5_000_000);
         let short_elect = BlockProfile { system_gas: 33_952_167, max_gas: 40_952_168, ..profile };
-        assert!(elected.b1(&short_elect).is_err());
+        assert!(elected.b1(&short_elect, false).is_err());
         for bad in [
             UnicityArgs { elect_gas: 0, ..elected },
             UnicityArgs { election: None, ..elected },
             UnicityArgs { records_custody: None, h_records: 0, hook_record_gas: 0, ..elected },
         ] {
-            assert!(bad.b1(&exact_elect).is_err());
+            assert!(bad.b1(&exact_elect, false).is_err());
         }
         let unmeasured = UnicityArgs { max_epochs: 3, ..args };
-        assert!(unmeasured.b1(&profile).is_err());
+        assert!(unmeasured.b1(&profile, false).is_err());
     }
 
     #[test]

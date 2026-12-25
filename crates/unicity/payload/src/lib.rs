@@ -60,9 +60,9 @@ pub use registry::{
     UnicityParentAccountings, DEFAULT_PARENT_ACCOUNTING_CAPACITY, DEFAULT_SEAL_JOB_CAPACITY,
 };
 pub use rpc::{
-    build_seal_companion, companion_not_retained_error, import_response, prepare_seal_build,
-    refusal_response, unicity_engine_capabilities, unicity_rpc_module, CompanionSink,
-    GetPayloadWithSealV1Response, SealBuildContext, SealBuildError, SealBuildState,
+    build_seal_companion, companion_not_retained_error, governed, import_response,
+    prepare_seal_build, refusal_response, unicity_engine_capabilities, unicity_rpc_module,
+    CompanionSink, GetPayloadWithSealV1Response, SealBuildContext, SealBuildError, SealBuildState,
     SealCompanionError, SealCompanionLookup, SealImportError, UnicityEngineApiBuilder,
     UnicityEngineApiImpl, UnicityEngineApiModule, UnicityRpcError, UnicityRpcModuleImpl,
     UnicityRpcServer, BUILD_PROVENANCE, COMPANION_NOT_RETAINED_CODE, SEAL_CAPABILITIES,
