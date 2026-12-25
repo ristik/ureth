@@ -643,7 +643,7 @@ fn the_fresh_flag_accepts_the_tip_and_the_epoch_before_it_and_nothing_else() {
         ("tip - 2", vec![old.clone()], true, false, 0),
         ("future", vec![future.clone()], false, false, 0),
         ("tip and tip - 1", vec![tip.clone(), before.clone()], true, true, 2),
-        ("one old seal among fresh ones", vec![tip.clone(), old.clone(), before], true, false, 2),
+        ("one old seal among fresh ones", vec![tip.clone(), old, before], true, false, 2),
         ("one future seal among fresh ones", vec![tip, future], false, false, 1),
     ] {
         let d = batch::dimensions(&request(&parts)).unwrap();
