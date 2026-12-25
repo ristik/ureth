@@ -32,7 +32,8 @@
 use std::{
     fmt,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
+    thread::JoinHandle,
 };
 
 use alloy_consensus::Header;
@@ -1429,6 +1430,10 @@ pub enum SealCompanionLookup {
 /// JSON-RPC code for an internal failure in the `unicity` read methods.
 const UNICITY_INTERNAL_ERROR_CODE: i32 = -32603;
 
+/// JSON-RPC code of `unicity_getBlockHistoryProofV1` while the node still computes what it needs
+/// for the answer ("resource unavailable" of EIP-1474). The caller asks again after a moment.
+pub const UNICITY_NOT_READY_ERROR_CODE: i32 = -32002;
+
 /// Error type for the `unicity` read methods.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -1497,7 +1502,8 @@ pub trait UnicityRpc {
 
     /// The membership path of canonical block `block_number` in the registry's block history, for
     /// `blockInHistory`. Without `epoch` it is for the earliest recorded epoch that covers the
-    /// block. The caller checks the answer against the registry it trusts.
+    /// block. The caller checks the answer against the registry it trusts. For a while after a
+    /// start the answer is [`UNICITY_NOT_READY_ERROR_CODE`], and the caller asks again later.
     #[method(name = "getBlockHistoryProofV1", blocking)]
     fn get_block_history_proof_v1(
         &self,
@@ -1585,13 +1591,21 @@ pub struct UnicityRpcModuleImpl<Provider> {
     store: Arc<CompanionStore>,
     /// The generation's bridge-receipt pins this node verified at startup (bft-core#1355).
     bridge_receipts: Option<reth_unicity_execution::bridge_receipts::BridgeReceiptPins>,
-    history: BlockHistory,
+    history: Arc<BlockHistory>,
+    /// The thread that computes the history's subtree roots, if one was needed.
+    history_builder: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl<Provider> UnicityRpcModuleImpl<Provider> {
     /// Creates the handler over the node's provider and the shared companion store.
     pub fn new(provider: Provider, store: Arc<CompanionStore>) -> Self {
-        Self { provider, store, bridge_receipts: None, history: BlockHistory::default() }
+        Self {
+            provider,
+            store,
+            bridge_receipts: None,
+            history: Default::default(),
+            history_builder: Default::default(),
+        }
     }
 
     /// The bridge-receipt pins the node verified against its genesis at startup, published in
@@ -1646,7 +1660,7 @@ where
 #[async_trait::async_trait]
 impl<Provider> UnicityRpcServer for UnicityRpcModuleImpl<Provider>
 where
-    Provider: BlockNumReader + StateProviderFactory + 'static,
+    Provider: BlockNumReader + StateProviderFactory + Clone + 'static,
 {
     async fn get_seal_companion_v1(&self, block_hash: B256) -> RpcResult<SealCompanionLookup> {
         Ok(self.lookup(block_hash)?)
@@ -1703,15 +1717,49 @@ where
         epoch: Option<U64>,
     ) -> RpcResult<block_history::Proof> {
         self.block_history_proof(block_number.to(), epoch.map(|e| e.to())).map_err(|error| {
-            ErrorObject::owned(UNICITY_INTERNAL_ERROR_CODE, error.to_string(), None::<()>)
+            let code = if matches!(error, block_history::ProofError::NotReady) {
+                self.build_block_history();
+                UNICITY_NOT_READY_ERROR_CODE
+            } else {
+                UNICITY_INTERNAL_ERROR_CODE
+            };
+            ErrorObject::owned(code, error.to_string(), None::<()>)
         })
     }
 }
 
 impl<Provider> UnicityRpcModuleImpl<Provider>
 where
-    Provider: BlockNumReader + StateProviderFactory,
+    Provider: BlockNumReader + StateProviderFactory + Clone + 'static,
 {
+    /// Starts to compute the subtree roots of the block history in the background, unless that
+    /// already goes on. An error isn't lost: a request that needs the same blocks meets it too.
+    fn build_block_history(&self) {
+        let mut builder = self.history_builder.lock().unwrap_or_else(PoisonError::into_inner);
+        if builder.as_ref().is_some_and(|thread| !thread.is_finished()) {
+            return;
+        }
+        let (provider, history) = (self.provider.clone(), self.history.clone());
+        let build = move || {
+            let built = history.build(
+                |slot| {
+                    let word = provider.latest()?.storage(SEAL_REGISTRY, slot.into())?;
+                    Ok(word.unwrap_or_default())
+                },
+                |start, end| provider.canonical_hashes_range(start, end),
+            );
+            if let Err(error) = built {
+                tracing::debug!(target: "unicity::rpc", %error, "block history not built");
+            }
+        };
+        match std::thread::Builder::new().name("block-history".into()).spawn(build) {
+            Ok(thread) => *builder = Some(thread),
+            Err(error) => {
+                tracing::warn!(target: "unicity::rpc", %error, "no thread for the block history")
+            }
+        }
+    }
+
     fn block_history_proof(
         &self,
         number: u64,
@@ -1729,6 +1777,8 @@ where
 
 /// Builds the `unicity` read module over `provider` and the shared companion store.
 ///
+/// Starts to compute the roots `unicity_getBlockHistoryProofV1` needs, in the background.
+///
 /// The caller merges the returned module into the standard transports. This is the module half of
 /// the `extend_rpc_modules` hook; the context half stays in the node wiring, where the concrete
 /// eth-api type is known.
@@ -1738,12 +1788,11 @@ pub fn unicity_rpc_module<Provider>(
     bridge_receipts: Option<reth_unicity_execution::bridge_receipts::BridgeReceiptPins>,
 ) -> RpcModule<()>
 where
-    Provider: BlockNumReader + StateProviderFactory + 'static,
+    Provider: BlockNumReader + StateProviderFactory + Clone + 'static,
 {
-    UnicityRpcModuleImpl::new(provider, store)
-        .with_bridge_receipts(bridge_receipts)
-        .into_rpc()
-        .remove_context()
+    let module = UnicityRpcModuleImpl::new(provider, store).with_bridge_receipts(bridge_receipts);
+    module.build_block_history();
+    module.into_rpc().remove_context()
 }
 
 #[cfg(test)]

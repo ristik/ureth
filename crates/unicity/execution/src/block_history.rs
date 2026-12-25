@@ -7,8 +7,8 @@
 //! sections 3 and 6.
 
 use alloy_primitives::{keccak256, B256, U256};
-use reth_unicity_b1::{fixed_slot, history_epoch_slot};
-use std::sync::{Mutex, PoisonError};
+use reth_unicity_b1::{fixed_slot, history_count_slot, history_epoch_slot};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 
 /// Depth of the tree.
 pub const DEPTH: usize = 32;
@@ -18,12 +18,22 @@ const CHUNK_HEIGHT: usize = 12;
 /// Leaves of one kept subtree.
 const CHUNK: u64 = 1 << CHUNK_HEIGHT;
 
+/// Subtrees a request hashes itself. More of them, as after a start, are left to a builder in the
+/// background.
+const INLINE: usize = 16;
+
 /// Builds paths and remembers the roots of full subtrees of 4,096 blocks, so that only the first
-/// request hashes the whole chain. The kept roots are derived data: every answer is compared with
+/// build hashes the whole chain. The kept roots are derived data: every answer is compared with
 /// the root the registry holds, and a mismatch (a reorganized block below a kept root) drops them.
+///
+/// Nobody waits for them: one thread at a time computes missing roots, and every other request
+/// that needs them gets [`ProofError::NotReady`] at once.
 #[derive(Debug, Default)]
 pub struct BlockHistory {
+    /// Locked only to read, add or drop roots, never while something is hashed.
     chunks: Mutex<Vec<B256>>,
+    /// Held by the one who adds or drops roots.
+    builder: Mutex<()>,
 }
 
 impl BlockHistory {
@@ -40,52 +50,100 @@ impl BlockHistory {
         mut hashes: impl FnMut(u64, u64) -> Result<Vec<B256>, E>,
     ) -> Result<Proof, ProofError<E>> {
         let (epoch, record) = covering(number, epoch, &mut word)?;
+        let full = (record.count / CHUNK) as usize;
         for _ in 0..2 {
-            let proof = self.path(number, epoch, record.count, &mut hashes)?;
+            if self.chunks().len() < full {
+                self.extend(full, INLINE, &mut hashes)?;
+            }
+            let kept = self.chunks().get(..full).ok_or(ProofError::NotReady)?.to_vec();
+            let proof = path(kept, number, epoch, record.count, &mut hashes)?;
             if proof.root == record.root {
                 return Ok(proof);
             }
-            self.chunks.lock().unwrap_or_else(PoisonError::into_inner).clear();
+            let _builder = self.builder()?;
+            self.chunks().clear();
+            if full > INLINE {
+                break;
+            }
         }
         Err(ProofError::RootMismatch { epoch })
     }
 
-    fn path<E>(
+    /// Computes the kept roots for every block the registry's tree has, which takes seconds for
+    /// millions of blocks. `word` and `hashes` are as in [`Self::prove`]. Returns
+    /// [`ProofError::NotReady`] at once if somebody else does so already.
+    pub fn build<E>(
         &self,
-        number: u64,
-        epoch: u64,
-        count: u64,
+        word: impl FnOnce(U256) -> Result<U256, E>,
+        mut hashes: impl FnMut(u64, u64) -> Result<Vec<B256>, E>,
+    ) -> Result<(), ProofError<E>> {
+        let count: u64 = word(history_count_slot()).map_err(ProofError::Provider)?.saturating_to();
+        self.extend((count / CHUNK) as usize, usize::MAX, &mut hashes)
+    }
+
+    /// Adds up to `most` roots until there are `full`.
+    fn extend<E>(
+        &self,
+        full: usize,
+        most: usize,
         hashes: &mut impl FnMut(u64, u64) -> Result<Vec<B256>, E>,
-    ) -> Result<Proof, ProofError<E>> {
-        let mut read = |start: u64, end: u64| {
-            let got = hashes(start, end).map_err(ProofError::Provider)?;
-            if got.len() as u64 == end - start {
-                Ok(got)
-            } else {
-                Err(ProofError::MissingBlocks { start, end })
-            }
-        };
-        let full = (count / CHUNK) as usize;
-        let mut top = {
-            let mut chunks = self.chunks.lock().unwrap_or_else(PoisonError::into_inner);
-            while chunks.len() < full {
-                let start = chunks.len() as u64 * CHUNK;
-                chunks.push(fold(read(start, start + CHUNK)?, 0, 0, CHUNK_HEIGHT).0);
-            }
-            chunks[..full].to_vec()
-        };
-        let rest = read(full as u64 * CHUNK, count)?;
-        if !rest.is_empty() {
-            top.push(fold(rest, 0, 0, CHUNK_HEIGHT).0);
+    ) -> Result<(), ProofError<E>> {
+        let _builder = self.builder()?;
+        let have = self.chunks().len();
+        for chunk in (have..full).take(most) {
+            let start = chunk as u64 * CHUNK;
+            let root = fold(read(hashes, start, start + CHUNK)?, 0, 0, CHUNK_HEIGHT).0;
+            self.chunks().push(root);
         }
-        let first = number / CHUNK * CHUNK;
-        let leaves = read(first, count.min(first + CHUNK))?;
-        let at = (number - first) as usize;
-        let block_hash = leaves[at];
-        let (_, mut siblings) = fold(leaves, at, 0, CHUNK_HEIGHT);
-        let (root, upper) = fold(top, (number / CHUNK) as usize, CHUNK_HEIGHT, DEPTH);
-        siblings.extend(upper);
-        Ok(Proof { epoch, count, root, block_hash, siblings })
+        Ok(())
+    }
+
+    fn chunks(&self) -> MutexGuard<'_, Vec<B256>> {
+        self.chunks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn builder<E>(&self) -> Result<MutexGuard<'_, ()>, ProofError<E>> {
+        match self.builder.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(TryLockError::Poisoned(guard)) => Ok(guard.into_inner()),
+            Err(TryLockError::WouldBlock) => Err(ProofError::NotReady),
+        }
+    }
+}
+
+/// The path of block `number` in the tree of `count` blocks, whose full subtrees have the roots
+/// `top`.
+fn path<E>(
+    mut top: Vec<B256>,
+    number: u64,
+    epoch: u64,
+    count: u64,
+    hashes: &mut impl FnMut(u64, u64) -> Result<Vec<B256>, E>,
+) -> Result<Proof, ProofError<E>> {
+    let rest = read(hashes, top.len() as u64 * CHUNK, count)?;
+    if !rest.is_empty() {
+        top.push(fold(rest, 0, 0, CHUNK_HEIGHT).0);
+    }
+    let first = number / CHUNK * CHUNK;
+    let leaves = read(hashes, first, count.min(first + CHUNK))?;
+    let at = (number - first) as usize;
+    let block_hash = leaves[at];
+    let (_, mut siblings) = fold(leaves, at, 0, CHUNK_HEIGHT);
+    let (root, upper) = fold(top, (number / CHUNK) as usize, CHUNK_HEIGHT, DEPTH);
+    siblings.extend(upper);
+    Ok(Proof { epoch, count, root, block_hash, siblings })
+}
+
+fn read<E>(
+    hashes: &mut impl FnMut(u64, u64) -> Result<Vec<B256>, E>,
+    start: u64,
+    end: u64,
+) -> Result<Vec<B256>, ProofError<E>> {
+    let got = hashes(start, end).map_err(ProofError::Provider)?;
+    if got.len() as u64 == end - start {
+        Ok(got)
+    } else {
+        Err(ProofError::MissingBlocks { start, end })
     }
 }
 
@@ -145,6 +203,10 @@ pub enum ProofError<E> {
         /// Epoch of the record.
         epoch: u64,
     },
+    /// The kept subtree roots are still being computed, as after a start. The same request
+    /// succeeds later.
+    #[error("the block history is not ready yet, retry later")]
+    NotReady,
     /// Reading the node's data failed.
     #[error("{0}")]
     Provider(E),

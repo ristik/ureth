@@ -66,6 +66,7 @@ pub use rpc::{
     SealCompanionError, SealCompanionLookup, SealImportError, UnicityEngineApiBuilder,
     UnicityEngineApiImpl, UnicityEngineApiModule, UnicityRpcError, UnicityRpcModuleImpl,
     UnicityRpcServer, BUILD_PROVENANCE, COMPANION_NOT_RETAINED_CODE, SEAL_CAPABILITIES,
+    UNICITY_NOT_READY_ERROR_CODE,
 };
 
 use alloy_eips::eip4895::Withdrawal;

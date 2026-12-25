@@ -75,7 +75,9 @@ executor takes from the bound root input, the same value it requires of the head
 every path that runs a block passes the same one. After the block the registry must hold
 exactly one leaf per earlier block, or the block is invalid. [`block_history`] builds
 the paths that `unicity_getBlockHistoryProofV1` answers with and the registry's
-`blockInHistory` checks. bft-core `docs/design/nb2-fresh-seals-block-history.md` is the
+`blockInHistory` checks. It keeps the roots of full subtrees, which one thread computes in
+the background after a start. Until then the method answers at once with error `-32002`,
+and the caller asks again later. bft-core `docs/design/nb2-fresh-seals-block-history.md` is the
 specification.
 
 The registry prepares one gate. Service alone debits

@@ -238,15 +238,6 @@ fn a_chain_without_an_installed_epoch_has_no_record() {
 
 #[test]
 fn kept_subtrees_shorten_the_work_and_never_outlive_a_reorganization() {
-    let store = |blocks: &[B256]| {
-        let mut words = BTreeMap::from([
-            (fixed_slot("b1.genesisEpoch"), U256::from(1)),
-            (fixed_slot("b1.importedTipEpoch"), U256::from(2)),
-        ]);
-        words.insert(history_epoch_slot(2, 0), history_node(blocks, 32, 0).into());
-        words.insert(history_epoch_slot(2, 1), U256::from(blocks.len()));
-        words
-    };
     let read = Cell::new(0);
     let prover = BlockHistory::default();
     let ask = |blocks: &[B256], words: &BTreeMap<U256, U256>, number: u64| {
@@ -269,7 +260,7 @@ fn kept_subtrees_shorten_the_work_and_never_outlive_a_reorganization() {
     };
     for count in [4095, 4096, 9000] {
         let blocks = leaves(B256::repeat_byte(count as u8), count);
-        let words = store(&blocks);
+        let words = one_record(&blocks);
         for number in [0, 4095, 4096, count - 1] {
             if number < count {
                 let proof = ask(&blocks, &words, number).unwrap();
@@ -280,11 +271,11 @@ fn kept_subtrees_shorten_the_work_and_never_outlive_a_reorganization() {
     }
     // Two full subtrees are kept now: only the block's own subtree and the tail are read.
     let mut blocks = leaves(B256::repeat_byte(9000u64 as u8), 9000);
-    ask(&blocks, &store(&blocks), 0).unwrap();
+    ask(&blocks, &one_record(&blocks), 0).unwrap();
     assert_eq!(read.get(), 4096 + 9000 - 8192);
     // Block 100 is replaced: the kept root is wrong for the new record and is computed again.
     blocks[100] = B256::repeat_byte(0xee);
-    let words = store(&blocks);
+    let words = one_record(&blocks);
     let proof = ask(&blocks, &words, 100).unwrap();
     assert_eq!(proof.block_hash, B256::repeat_byte(0xee));
     assert!(folds(&proof, 100));
@@ -294,6 +285,88 @@ fn kept_subtrees_shorten_the_work_and_never_outlive_a_reorganization() {
     blocks.truncate(8600);
     let missing = ProofError::MissingBlocks { start: 8192, end: 9000 };
     assert_eq!(ask(&blocks, &words, 100), Err(missing));
+}
+
+/// The words of a registry with one record, over all of `blocks`.
+fn one_record(blocks: &[B256]) -> BTreeMap<U256, U256> {
+    BTreeMap::from([
+        (history_count_slot(), U256::from(blocks.len())),
+        (fixed_slot("b1.genesisEpoch"), U256::from(1)),
+        (fixed_slot("b1.importedTipEpoch"), U256::from(2)),
+        (history_epoch_slot(2, 0), history_node(blocks, 32, 0).into()),
+        (history_epoch_slot(2, 1), U256::from(blocks.len())),
+    ])
+}
+
+/// While one thread computes the kept roots, everybody else is answered at once: with a path if
+/// its roots are there already, else with "not ready". The builder stands still here, so a caller
+/// that waited for it would never return.
+#[test]
+fn callers_do_not_wait_for_the_builder() {
+    let blocks = &leaves(B256::repeat_byte(7), 3 * 4096 + 5);
+    let (words, early) = (&one_record(blocks), &one_record(&blocks[..5000]));
+    let ask = |prover: &BlockHistory, words: &BTreeMap<U256, U256>, number| {
+        prove(prover, blocks, |slot| words.get(&slot).copied().unwrap_or_default(), number, None)
+    };
+    let prover = &BlockHistory::default();
+    let (reached, arrived) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let builder = scope.spawn(move || {
+            prover.build::<Infallible>(
+                |slot| Ok(words[&slot]),
+                |start, end| {
+                    if start == 4096 {
+                        reached.send(()).unwrap();
+                        // Also returns when a failed assertion below drops the sender.
+                        let _ = released.recv();
+                    }
+                    Ok(blocks[start as usize..end as usize].to_vec())
+                },
+            )
+        });
+        let release = release;
+        arrived.recv().unwrap();
+        let callers = [0; 16].map(|_| scope.spawn(move || ask(prover, words, 0)));
+        for caller in callers {
+            assert_eq!(caller.join().unwrap(), Err(ProofError::NotReady));
+        }
+        assert_eq!(
+            prover.build::<Infallible>(|slot| Ok(words[&slot]), |_, _| unreachable!()),
+            Err(ProofError::NotReady)
+        );
+        // The first subtree is there, which is all an earlier record needs.
+        assert_eq!(ask(prover, early, 4999).unwrap().block_hash, blocks[4999]);
+        release.send(()).unwrap();
+        assert_eq!(builder.join().unwrap(), Ok(()));
+    });
+    for number in [0, 9000, 3 * 4096 + 4] {
+        assert_eq!(ask(prover, words, number).unwrap().block_hash, blocks[number as usize]);
+    }
+}
+
+/// Without a builder a request computes a few roots itself, meets missing blocks and leaves the
+/// rest to the background.
+#[test]
+fn a_request_computes_only_a_few_roots_itself() {
+    let blocks = leaves(B256::repeat_byte(8), 34 * 4096 + 1);
+    let words = one_record(&blocks);
+    let read = |slot| words.get(&slot).copied().unwrap_or_default();
+    let prover = BlockHistory::default();
+    let missing = ProofError::MissingBlocks { start: 4096, end: 8192 };
+    assert_eq!(prove(&prover, &blocks[..5000], read, 0, None), Err(missing));
+    for _ in 0..2 {
+        assert_eq!(prove(&prover, &blocks, read, 0, None), Err(ProofError::NotReady));
+    }
+    // One and twice 16 are there, and the last one is computed for this answer.
+    assert_eq!(prove(&prover, &blocks, read, 0, None).unwrap().block_hash, blocks[0]);
+    // A chain that doesn't give the recorded root is refused, and the kept roots are dropped.
+    let mut wrong = words.clone();
+    wrong.insert(history_epoch_slot(2, 0), U256::from(1));
+    let read = |slot| wrong.get(&slot).copied().unwrap_or_default();
+    let refused = Err(ProofError::RootMismatch { epoch: 2 });
+    assert_eq!(prove(&prover, &blocks, read, 0, None), refused);
+    assert_eq!(prove(&prover, &blocks, read, 0, None), Err(ProofError::NotReady));
 }
 
 /// A registry whose history already has `count` leaves, every frontier word the count needs set.
