@@ -197,6 +197,7 @@ fn answer(request: Request) -> serde_json::Value {
                     target_gas_limit: Some(max_gas),
                 },
                 commitment: root.input_commitment().unwrap(),
+                without_transactions: false,
             };
             let binding = PairBinding {
                 network_id: root.network_id,

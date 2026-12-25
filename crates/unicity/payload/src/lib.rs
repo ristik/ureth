@@ -38,6 +38,7 @@ pub mod consensus;
 pub mod engine;
 mod fees;
 pub mod gossip;
+pub mod limits;
 mod logs;
 pub mod node;
 pub mod prune;
@@ -106,16 +107,24 @@ pub struct UnicityPayloadAttributes {
     /// deserialization refuses a missing field and any value that is not exactly 32 bytes of
     /// hex.
     pub commitment: B256,
+    /// Build the block without pool transactions. bft-core sets it for the leader's next block
+    /// after it had to decline one that was too large to retain.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub without_transactions: bool,
 }
 
 impl UnicityPayloadAttributes {
-    /// The payload id for these attributes on `parent`: the stock id, bound to the commitment.
+    /// The payload id for these attributes on `parent`: the stock id, bound to the commitment. A
+    /// block without transactions has an id of its own, so it never resolves to an earlier build.
     pub fn unicity_payload_id(&self, parent: &B256) -> PayloadId {
         let stock = PayloadAttributes::payload_id(&self.inner, parent);
         let mut hasher = Sha256::new();
         hasher.update(PAYLOAD_ID_DOMAIN);
         hasher.update(stock.0.as_slice());
         hasher.update(self.commitment.as_slice());
+        if self.without_transactions {
+            hasher.update(b"WITHOUT_TRANSACTIONS");
+        }
         let out = hasher.finalize();
         let mut id = [0u8; 8];
         id.copy_from_slice(&out[..8]);
@@ -574,7 +583,8 @@ where
         args: BuildArguments<Self::Attributes, Self::BuiltPayload>,
     ) -> Result<BuildOutcome<Self::BuiltPayload>, PayloadBuilderError> {
         let evm_config = self.resolve_job(&args.config)?;
-        let acknowledgement = !evm_config.root_input().transitions.is_empty();
+        let without_transactions = !evm_config.root_input().transitions.is_empty() ||
+            args.config.attributes.without_transactions;
         if let Some(best) = &args.best_payload {
             evm_config
                 .validate_payload_candidate(best.block())
@@ -589,7 +599,7 @@ where
         let first_attempt = args.best_payload.is_none();
         let config = args.config.clone();
         let (_, args) = split_args(args);
-        let outcome = if acknowledgement {
+        let outcome = if without_transactions {
             builder.try_build_without_transactions(args)?
         } else {
             let capacity = evm_config.ordinary_capacity().unwrap_or_default();
@@ -763,7 +773,7 @@ mod tests {
     }
 
     fn attrs(commitment: B256) -> UnicityPayloadAttributes {
-        UnicityPayloadAttributes { inner: inner(), commitment }
+        UnicityPayloadAttributes { inner: inner(), commitment, without_transactions: false }
     }
 
     fn builder(f: &Fixture) -> UnicityPayloadBuilder<TestPool, Provider, EthEvmConfig> {

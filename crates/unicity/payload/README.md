@@ -44,6 +44,13 @@ separate ordinary capacity and base-fee calculation. A pool candidate exceeding 
 ordinary capacity can be skipped without aborting useful work. Replay still rejects an invalid
 block containing such a transaction.
 
+The builder also keeps the block within `--unicity.max-block-bytes` (RLP), so that every validator's
+execution journal can retain the body. A candidate that doesn't fit is skipped, together with the
+same sender's later ones. The pool's transaction limit is lowered at startup if a transaction of
+that size could never fit into a block. bft-core derives both numbers and passes them as flags; the
+defaults are the same. This is a limit for blocks the node builds, not a rule of validity.
+`withoutTransactions` in the payload attributes requests a block without pool transactions.
+
 The result is an ordinary Ethereum payload with the commitment in `extraData`, real execution
 and trie roots. A completed-parent capability for the next block is obtained through the shared
 completion path; a payload ID or caller-provided gas scalar cannot mint one.

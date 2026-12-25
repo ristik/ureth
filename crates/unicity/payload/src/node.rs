@@ -132,6 +132,7 @@ pub struct UnicityNode {
     retention: UnicityRetentionConfig,
     proof_source: bool,
     repair_limit: u64,
+    max_block_bytes: usize,
     companion_store: Arc<OnceLock<Arc<CompanionStore>>>,
     gossip: GossipGate,
 }
@@ -148,6 +149,7 @@ impl UnicityNode {
             retention: UnicityRetentionConfig::default(),
             proof_source: true,
             repair_limit: crate::recovery::DEFAULT_REPAIR_LIMIT,
+            max_block_bytes: crate::limits::DEFAULT_MAX_BLOCK_BYTES,
             companion_store: Arc::new(OnceLock::new()),
             gossip: GossipGate::new(),
         }
@@ -179,6 +181,12 @@ impl UnicityNode {
     /// Sets the maximum blocks replayed from a verified durable token during startup repair.
     pub const fn with_repair_limit(mut self, limit: u64) -> Self {
         self.repair_limit = limit;
+        self
+    }
+
+    /// Sets the largest RLP length of a block this node builds.
+    pub const fn with_max_block_bytes(mut self, bytes: usize) -> Self {
+        self.max_block_bytes = bytes;
         self
     }
 
@@ -258,12 +266,15 @@ where
                 UnicityExecutorBuilder::new(self.execution_inputs.clone(), self.seal.b1)
                     .with_profile(self.seal.profile),
             )
-            .payload(BasicPayloadServiceBuilder::new(UnicityPayloadBuilderBuilder::new(
-                self.registry.clone(),
-                self.builder_config.clone(),
-                self.parent_accounting.clone(),
-                self.companion_store.clone(),
-            )))
+            .payload(BasicPayloadServiceBuilder::new(
+                UnicityPayloadBuilderBuilder::new(
+                    self.registry.clone(),
+                    self.builder_config.clone(),
+                    self.parent_accounting.clone(),
+                    self.companion_store.clone(),
+                )
+                .with_max_block_bytes(self.max_block_bytes),
+            ))
             // Transaction-only gossip among the configured (trusted) validator peers: the real
             // network, with every header/body download refused and `Idle` reported only after
             // authenticated seal progress (ristik/ureth#34). P2P still cannot admit a block.
@@ -562,6 +573,7 @@ pub struct UnicityPayloadBuilderBuilder {
     builder_config: Arc<OnceLock<EthereumBuilderConfig>>,
     parent_accounting: UnicityParentAccountings,
     store: Arc<OnceLock<Arc<CompanionStore>>>,
+    max_block_bytes: usize,
 }
 
 impl UnicityPayloadBuilderBuilder {
@@ -573,7 +585,19 @@ impl UnicityPayloadBuilderBuilder {
         parent_accounting: UnicityParentAccountings,
         store: Arc<OnceLock<Arc<CompanionStore>>>,
     ) -> Self {
-        Self { registry, builder_config, parent_accounting, store }
+        Self {
+            registry,
+            builder_config,
+            parent_accounting,
+            store,
+            max_block_bytes: crate::limits::DEFAULT_MAX_BLOCK_BYTES,
+        }
+    }
+
+    /// Sets the largest RLP length of a built block.
+    pub const fn with_max_block_bytes(mut self, bytes: usize) -> Self {
+        self.max_block_bytes = bytes;
+        self
     }
 
     /// Returns the registry shared with the resulting payload builder.
@@ -619,7 +643,8 @@ where
             .with_gas_limit(gas_limit)
             .with_max_blobs_per_block(conf.max_blobs_per_block())
             .with_extra_data(conf.extra_data())
-            .with_skip_state_root(skip_state_root);
+            .with_skip_state_root(skip_state_root)
+            .with_max_block_rlp_bytes(Some(self.max_block_bytes));
 
         // Publish the exact value handed to the builder. A seal job is constructed outside the
         // node, so it must read this slot rather than derive its own copy. `get_or_init` keeps the

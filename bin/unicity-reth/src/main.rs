@@ -33,8 +33,9 @@ use reth_unicity_execution::{
     update::B1Context,
 };
 use reth_unicity_payload::{
-    recovery::ACCOUNTING_WINDOW, SealJobRegistry, UnicityNode, UnicityRetentionConfig,
-    UnicitySealConfig,
+    limits::{max_transaction_bytes, DEFAULT_MAX_BLOCK_BYTES, MIN_MAX_BLOCK_BYTES},
+    recovery::ACCOUNTING_WINDOW,
+    SealJobRegistry, UnicityNode, UnicityRetentionConfig, UnicitySealConfig,
 };
 use std::sync::Arc;
 use tracing::{info, warn};
@@ -180,9 +181,25 @@ struct UnicityArgs {
     /// Maximum historical blocks replayed from a durable parent-accounting token at startup.
     #[arg(long = "unicity.accounting-repair-limit", default_value_t = 64, value_name = "BLOCKS")]
     accounting_repair_limit: u64,
+
+    /// Largest RLP length of a block this node builds. Pool transactions that don't fit are
+    /// skipped. bft-core derives it from the size its execution journal retains.
+    #[arg(long = "unicity.max-block-bytes", default_value_t = DEFAULT_MAX_BLOCK_BYTES, value_name = "BYTES")]
+    max_block_bytes: usize,
 }
 
 impl UnicityArgs {
+    /// Checks the block size limit and returns the pool's transaction limit: `configured`, or the
+    /// largest transaction that fits into a block if that is smaller.
+    fn pool_transaction_limit(&self, configured: usize) -> eyre::Result<usize> {
+        eyre::ensure!(
+            self.max_block_bytes >= MIN_MAX_BLOCK_BYTES,
+            "--unicity.max-block-bytes {} is below the minimum of {MIN_MAX_BLOCK_BYTES}",
+            self.max_block_bytes
+        );
+        Ok(configured.min(max_transaction_bytes(self.max_block_bytes)))
+    }
+
     /// Validates the configured block profile before the node starts.
     ///
     /// The default values are the `PROFILE` constant in `crates/unicity/execution/src/block.rs`.
@@ -358,6 +375,15 @@ fn main() {
                 );
             }
             args.validate_retention()?;
+            let configured = builder.config().txpool.max_tx_input_bytes;
+            let limit = args.pool_transaction_limit(configured)?;
+            if limit < configured {
+                warn!(
+                    target: "reth::unicity",
+                    configured, limit, "pool transaction limit lowered to what fits into a block"
+                );
+                builder.config_mut().txpool.max_tx_input_bytes = limit;
+            }
             if args.proof_source_enabled() || args.archive_state_proofs {
                 // Validate before launch starts payload-building and other node services.
                 // Keep the same CLI-over-TOML precedence as LaunchContext::prune_config.
@@ -398,7 +424,8 @@ fn main() {
                     UnicityNode::new(SealJobRegistry::new(), seal)
                         .with_retention(args.retention())
                         .with_proof_source(args.proof_source_enabled())
-                        .with_repair_limit(args.accounting_repair_limit),
+                        .with_repair_limit(args.accounting_repair_limit)
+                        .with_max_block_bytes(args.max_block_bytes),
                 )
                 .launch()
                 .await?;
@@ -505,6 +532,7 @@ mod tests {
             base_fee_change_denominator: 8,
             companion_retention_depth: Some(ACCOUNTING_WINDOW + 2 - 1),
             accounting_repair_limit: 2,
+            max_block_bytes: DEFAULT_MAX_BLOCK_BYTES,
             no_proof_source: false,
             archive_state_proofs: false,
             bridge_receipt_release: None,
@@ -542,7 +570,18 @@ mod tests {
             bridge_receipt_not_before: None,
             bridge_emitter_digest: None,
             accounting_repair_limit: 64,
+            max_block_bytes: DEFAULT_MAX_BLOCK_BYTES,
         }
+    }
+
+    #[test]
+    fn pool_transaction_limit_never_exceeds_a_block() {
+        let args = proof_args(true, None);
+        assert_eq!(args.pool_transaction_limit(131_072).unwrap(), 131_072);
+        assert_eq!(args.pool_transaction_limit(3_110_912).unwrap(), 3_110_912);
+        assert_eq!(args.pool_transaction_limit(4 << 20).unwrap(), 3_110_912);
+        let args = UnicityArgs { max_block_bytes: MIN_MAX_BLOCK_BYTES - 1, ..args };
+        assert!(args.pool_transaction_limit(131_072).is_err());
     }
 
     #[test]

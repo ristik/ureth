@@ -296,6 +296,7 @@ fn attributes(input: &RootInputV2, parent_timestamp: u64) -> UnicityPayloadAttri
             target_gas_limit: Some(profile().max_gas),
         },
         commitment: input.input_commitment().unwrap(),
+        without_transactions: false,
     }
 }
 
@@ -6765,4 +6766,175 @@ async fn new_payload_with_seal_rejects_invalid_transaction_signatures_chain_ids_
             .await;
     expect_invalid("nonce 2^64 - 1", status, "nonce");
     assert!(context.parent_accounting.is_empty(), "no refused block published accounting");
+}
+
+/// A signed call of exactly `encoded` bytes whose data is all zeros.
+fn call_of_size(key: u8, nonce: u64, gas_price: u128, encoded: usize) -> TransactionSigned {
+    use alloy_eips::eip2718::Encodable2718;
+    let mut data = encoded - 120;
+    loop {
+        let transaction = Transaction::Legacy(TxLegacy {
+            chain_id: Some(1337),
+            nonce,
+            gas_price,
+            gas_limit: 21_000 + 4 * data as u64,
+            to: TxKind::Call(Address::repeat_byte(0x42)),
+            value: U256::ZERO,
+            input: vec![0; data].into(),
+        });
+        let signature =
+            sign_message(B256::with_last_byte(key), transaction.signature_hash()).unwrap();
+        let signed = TransactionSigned::new_unhashed(transaction, signature);
+        let len = signed.encode_2718_len();
+        if len == encoded {
+            return signed
+        }
+        data = data + encoded - len;
+    }
+}
+
+/// Builds block 1 from `transactions` over the signed genesis, changed in two points: it has a
+/// second funded sender (key 2), and 60,000,000 gas for transactions, as a deployed profile has.
+async fn build_block_one(
+    transactions: Vec<TransactionSigned>,
+    max_block_rlp_bytes: Option<usize>,
+    without_transactions: bool,
+) -> EthBuiltPayload {
+    let system_gas = profile().system_gas;
+    let profile = BlockProfile { max_gas: system_gas + 60_000_000, ..profile() };
+    let mut genesis: serde_json::Value =
+        serde_json::from_str(include_str!("../../execution/testdata/signed-beacon-genesis.json"))
+            .unwrap();
+    genesis["gasLimit"] = format!("{:#x}", profile.max_gas).into();
+    genesis["alloc"]["0x2b5ad5c4795c026514f8317c7a215e218dccd6cf"] =
+        serde_json::json!({ "balance": "0x56bc75e2d63100000" });
+    let mut state = FixtureProvider::from_json(&genesis.to_string());
+    let chain_spec = Arc::new(ChainSpec::from_genesis(serde_json::from_value(genesis).unwrap()));
+    let genesis_hash = chain_spec.genesis_hash();
+    state.set_block_hash(0, genesis_hash);
+    let parent = Arc::new(SealedHeader::new(chain_spec.genesis_header().clone(), genesis_hash));
+    let client = Client {
+        chain_spec: chain_spec.clone(),
+        parent_hash: genesis_hash,
+        state,
+        extra_headers: Vec::new(),
+        finalized: 0,
+        best_number: 0,
+        persisted_number: 0,
+        fail_finalized: false,
+    };
+    let root = Arc::new(input(1, 1, genesis_hash));
+    let mut attrs = attributes(&root, parent.timestamp);
+    attrs.inner.target_gas_limit = Some(profile.max_gas);
+    attrs.without_transactions = without_transactions;
+    let base = EthereumBuilderConfig::new()
+        .with_gas_limit(profile.max_gas)
+        .with_await_payload_on_missing(false)
+        .with_max_block_rlp_bytes(max_block_rlp_bytes);
+    let bound = BoundExecutionInput::from_validated_genesis(
+        root.clone(),
+        b1::job(&root),
+        profile,
+        &parent,
+        genesis_hash,
+        FEE_COLLECTOR,
+    )
+    .unwrap();
+    let evm = UnicityEvmConfig::new(
+        unicity_eth_config(chain_spec.clone(), &reth_unicity_execution::testing::b1_context()),
+        Arc::new(bound),
+    );
+    let job = ResolvedPayloadJob::new(parent.clone(), attrs.clone(), evm, &base).unwrap();
+    let pool = test_pool();
+    for tx in transactions {
+        add(&pool, tx).await;
+    }
+    let builder = UnicityExecutionPayloadBuilder::new(
+        client,
+        pool,
+        FixedPayloadJobResolver::new(vec![job]).unwrap(),
+        base,
+    );
+    let config = PayloadConfig::new(parent, attrs.clone(), attrs.payload_id(&genesis_hash));
+    let args =
+        BuildArguments::new(Default::default(), None, None, config, Default::default(), None);
+    match builder.try_build(args).unwrap() {
+        BuildOutcome::Better { payload, .. } | BuildOutcome::Freeze(payload) => payload,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// The payload as the Engine API returns it, in JSON: the main part of the body a journal retains.
+fn payload_json_len(payload: &EthBuiltPayload) -> usize {
+    let block = payload.block().clone().into_block();
+    serde_json::to_vec(&ExecutionPayloadV3::from_block_slow(&block)).unwrap().len()
+}
+
+const JOURNAL_BODY_BYTES: usize = 8 << 20;
+const COMPANION_JSON_BYTES: usize = 2 << 20;
+
+#[tokio::test]
+async fn builder_keeps_a_block_within_its_byte_limit() {
+    use reth_unicity_payload::limits::DEFAULT_MAX_BLOCK_BYTES;
+    let base = 1_000_000_000;
+    let first = call_of_size(1, 0, base + 400, 2_200_000);
+    let too_much = call_of_size(1, 1, base + 300, 2_200_000);
+    let dependent = signed_call(2, base + 300, Address::repeat_byte(0x42), U256::ZERO, 21_000);
+    let other_sender = call_of_size(2, 0, base + 100, 500);
+    let pool = vec![first.clone(), too_much, dependent, other_sender.clone()];
+
+    // without the limit all four fit by gas, and the body outgrows the journal
+    let unlimited = build_block_one(pool.clone(), None, false).await;
+    assert_eq!(unlimited.block().body().transactions.len(), 4);
+    assert!(payload_json_len(&unlimited) > JOURNAL_BODY_BYTES);
+
+    // with it the second is skipped, with the sender's later one, and selection goes on
+    let limited = build_block_one(pool, Some(DEFAULT_MAX_BLOCK_BYTES), false).await;
+    let included = |tx: &TransactionSigned| {
+        limited.block().body().transactions.iter().any(|t| t.tx_hash() == tx.tx_hash())
+    };
+    assert_eq!(limited.block().body().transactions.len(), 2);
+    assert!(included(&first) && included(&other_sender));
+    assert!(limited.block().rlp_length() <= DEFAULT_MAX_BLOCK_BYTES);
+    assert!(payload_json_len(&limited) + COMPANION_JSON_BYTES <= JOURNAL_BODY_BYTES);
+}
+
+#[tokio::test]
+async fn the_largest_pool_transaction_fits_into_a_block() {
+    use reth_unicity_payload::limits::{max_transaction_bytes, DEFAULT_MAX_BLOCK_BYTES};
+    let limit = Some(DEFAULT_MAX_BLOCK_BYTES);
+    let largest = max_transaction_bytes(DEFAULT_MAX_BLOCK_BYTES);
+    let price = 1_000_000_100;
+    let full = build_block_one(vec![call_of_size(1, 0, price, largest)], limit, false).await;
+    assert_eq!(full.block().body().transactions.len(), 1);
+    assert!(full.block().rlp_length() <= DEFAULT_MAX_BLOCK_BYTES);
+    assert!(payload_json_len(&full) + COMPANION_JSON_BYTES <= JOURNAL_BODY_BYTES);
+
+    let too_large = call_of_size(1, 0, price, DEFAULT_MAX_BLOCK_BYTES - 1024);
+    let empty = build_block_one(vec![too_large], limit, false).await;
+    assert!(empty.block().body().transactions.is_empty());
+}
+
+#[tokio::test]
+async fn a_block_without_transactions_can_be_requested() {
+    let tx = signed_call(0, 1_000_000_100, Address::repeat_byte(0x42), U256::ZERO, 21_000);
+    let ordinary = build_block_one(vec![tx.clone()], None, false).await;
+    assert_eq!(ordinary.block().body().transactions.len(), 1);
+    let empty = build_block_one(vec![tx], None, true).await;
+    assert!(empty.block().body().transactions.is_empty());
+}
+
+#[test]
+fn a_request_without_transactions_has_its_own_payload_id() {
+    let ordinary = attributes(&input(1, 1, genesis_hash()), 0);
+    let without = UnicityPayloadAttributes { without_transactions: true, ..ordinary.clone() };
+    assert_ne!(ordinary.payload_id(&genesis_hash()), without.payload_id(&genesis_hash()));
+
+    // the field is optional on the wire and absent from an ordinary request
+    let json = serde_json::to_value(&ordinary).unwrap();
+    assert!(json.get("withoutTransactions").is_none());
+    assert_eq!(serde_json::from_value::<UnicityPayloadAttributes>(json).unwrap(), ordinary);
+    let json = serde_json::to_value(&without).unwrap();
+    assert_eq!(json["withoutTransactions"], true);
+    assert_eq!(serde_json::from_value::<UnicityPayloadAttributes>(json).unwrap(), without);
 }
