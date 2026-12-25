@@ -10,7 +10,11 @@ use std::sync::{Arc, OnceLock};
 
 /// `SealRegistry` with a mandatory per-block VR consumption receipt.
 pub const SEAL_HASH: B256 =
-    b256!("428192412625b96143d970fe0f75ebdd4fd8d46332ad7523d77569c261dea47a");
+    b256!("0907f0e1f8657d243b055053d2200fd3703cb450900f9cbffe15ab32b3653257");
+
+/// Selector of its `open`: the arguments of [`crate::OPEN_SELECTOR`] followed by
+/// `bytes32 parentHash`, from the pinned artifact's `openSelector`.
+pub const OPEN_SELECTOR: [u8; 4] = [0xc9, 0xe6, 0x7f, 0xac];
 
 /// The input is immutable. Concurrent attempts must agree on the deterministic gate result.
 #[derive(Clone, Debug)]

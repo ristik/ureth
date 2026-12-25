@@ -33,6 +33,18 @@ fn derived(name: &str, words: &[u64]) -> U256 {
 pub fn entry_slot(epoch: u64, field: u64) -> U256 {
     derived("b1.entry", &[epoch, field])
 }
+/// Number of block hashes in the registry's block history.
+pub fn history_count_slot() -> U256 {
+    fixed_slot("history.count")
+}
+/// Frontier word of the block history at one height, 0 to 31.
+pub fn history_branch_slot(height: u64) -> U256 {
+    derived("history.branch", &[height])
+}
+/// Block-history record of an installed epoch: field 0 is the root, field 1 the count.
+pub fn history_epoch_slot(epoch: u64, field: u64) -> U256 {
+    derived("history.epoch", &[epoch, field])
+}
 /// Full member slot M(epoch,index,field).
 pub fn member_slot(epoch: u64, index: u64, field: u64) -> U256 {
     derived("b1.member", &[epoch, index, field])

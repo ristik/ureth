@@ -16,6 +16,7 @@ use revm::{
     state::{AccountInfo, Bytecode},
 };
 
+mod history;
 #[path = "../../../tests/support/provider.rs"]
 mod provider;
 
@@ -57,6 +58,37 @@ fn trie(db: &State) -> B256 {
             },
         ))
     }))
+}
+
+/// Hashes of blocks 0 to `count - 1`, the ancestors a case's parent state has recorded.
+fn ancestors(count: u64) -> Vec<B256> {
+    (0..count).map(|number| keccak256(format!("ancestor {number}"))).collect()
+}
+
+/// A pair whose current record is for `count` members of total weight `total` in root and shard
+/// epoch `epoch`.
+fn evidence(epoch: u64, digest: B256, count: u64, total: u64, mixed: bool) -> Bytes {
+    let mut summary = vec![1];
+    for field in [epoch, epoch, 2] {
+        summary.extend(field.to_be_bytes());
+    }
+    summary.extend(digest);
+    summary.push(count as u8);
+    let samples = (count * 8) as u16;
+    summary.extend(samples.to_be_bytes());
+    summary.extend(total.to_be_bytes());
+    summary.extend([0; 2]);
+    for i in 0..count {
+        summary.extend(samples.to_be_bytes());
+        summary.extend(hex!("0001 0001 0001 0001 08 08 00000000"));
+        summary.extend(if mixed && (i < 4 || i == 15) { [0, 0] } else { [8, 8] });
+    }
+    let mut record = vec![0x88];
+    for _ in 0..7 {
+        uint(&mut record, u64::MAX);
+    }
+    bytes(&mut record, &summary);
+    frame(&record, &record).into()
 }
 
 struct Case {
@@ -129,29 +161,13 @@ impl Case {
             slot(member_slot(1, i, 7), U256::from(weight));
         }
         slot(entry_slot(1, 10), U256::from(total));
-        let mut summary = vec![1];
-        for field in [1u64, 1, 2] {
-            summary.extend(field.to_be_bytes());
-        }
-        let digest: B256 = meta["digest"].as_str().unwrap().parse().unwrap();
-        summary.extend(digest);
-        summary.push(count as u8);
-        let samples = (count * 8) as u16;
-        summary.extend(samples.to_be_bytes());
-        summary.extend(total.to_be_bytes());
-        summary.extend([0; 2]);
-        for i in 0..count {
-            summary.extend(samples.to_be_bytes());
-            summary.extend(hex!("0001 0001 0001 0001 08 08 00000000"));
-            summary.extend(if mixed && (i < 4 || i == 15) { [0, 0] } else { [8, 8] });
-        }
-        let mut record = vec![0x88];
-        for _ in 0..7 {
-            uint(&mut record, u64::MAX);
-        }
-        bytes(&mut record, &summary);
-        let pair: Bytes = frame(&record, &record).into();
+        // The parent's block history holds blocks 0 to n - 2.
         let n = meta["height"].as_u64().unwrap();
+        for (key, value) in testing::history_words(&ancestors(n - 1)) {
+            slot(key, value);
+        }
+        let digest = meta["digest"].as_str().unwrap().parse().unwrap();
+        let pair = evidence(1, digest, count, total, mixed);
         let time = meta["time"].as_u64().unwrap();
         let mut b1 = testing::b1_context();
         b1.execution_chain_id = meta["chain"].as_u64().unwrap();
@@ -511,6 +527,7 @@ fn cold_registry() {
     for name in ["4", "7", "13", "16", "mixed"] {
         let mut case = Case::new(name);
         assert_eq!(case.b1.required_system_gas().unwrap(), 250_952_168);
+        assert_eq!(case.b1.required_governed_system_gas().unwrap(), 251_252_168);
         // Keep 1.5x headroom for the complete election, including nested call reserves.
         case.b1.hook.elect_gas = case.b1.hook.elect_gas * 2 / 3;
         let job = Job::build(&case.input, case.pair.clone()).unwrap();

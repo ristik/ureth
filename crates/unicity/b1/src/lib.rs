@@ -13,7 +13,8 @@ mod registry;
 mod rsmt;
 
 pub use registry::{
-    entry_slot, fixed_slot, member_slot, Pins, RegistryRead, MAX_MEMBERS, REGISTRY,
+    entry_slot, fixed_slot, history_branch_slot, history_count_slot, history_epoch_slot,
+    member_slot, Pins, RegistryRead, MAX_MEMBERS, REGISTRY,
 };
 use sha2::{Digest, Sha256};
 

@@ -76,7 +76,7 @@ use std::{
     collections::BTreeMap,
     ops::{RangeBounds, RangeInclusive},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     },
 };
@@ -113,6 +113,8 @@ struct Client {
     best_number: u64,
     persisted_number: u64,
     fail_finalized: bool,
+    /// Counts reads of a range of hashes and makes them wait until it is open.
+    hashes_gate: Option<Arc<(AtomicUsize, AtomicBool)>>,
 }
 
 #[derive(Clone)]
@@ -152,6 +154,12 @@ impl BlockHashReader for Client {
             .map(|header| header.hash_slow()))
     }
     fn canonical_hashes_range(&self, start: u64, end: u64) -> ProviderResult<Vec<B256>> {
+        if let Some(gate) = &self.hashes_gate {
+            gate.0.fetch_add(1, Ordering::SeqCst);
+            while !gate.1.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
         let mut hashes = Vec::new();
         for number in start..end {
             if let Some(hash) = self.block_hash(number)? {
@@ -388,6 +396,7 @@ async fn real_pool_payload_resolves_prefix_skips_oversized_and_replays() {
         best_number: 0,
         persisted_number: 0,
         fail_finalized: false,
+        hashes_gate: None,
     };
     let root = Arc::new(input(1, 1, genesis_hash()));
     let attrs = attributes(&root, parent.timestamp);
@@ -495,6 +504,7 @@ async fn real_pool_payload_resolves_prefix_skips_oversized_and_replays() {
         best_number: 0,
         persisted_number: 0,
         fail_finalized: false,
+        hashes_gate: None,
     };
     let second_builder = UnicityExecutionPayloadBuilder::new(
         second_client,
@@ -1017,6 +1027,7 @@ fn seal_fixture() -> (
         best_number: 0,
         persisted_number: 0,
         fail_finalized: false,
+        hashes_gate: None,
     };
     let root = input(1, 1, genesis_hash());
     let attrs = attributes(&root, parent.timestamp);
@@ -1670,6 +1681,7 @@ async fn capture_route_history_with_paid_tx(
             best_number: parent.number,
             persisted_number: parent.number,
             fail_finalized: false,
+            hashes_gate: None,
         };
         let forkchoice = ForkchoiceState::same_hash(parent.hash());
         prepare_seal_build(
@@ -2259,6 +2271,7 @@ impl CapturedRouteHistory {
                 best_number,
                 persisted_number: best_number,
                 fail_finalized: false,
+                hashes_gate: None,
             },
             blocks,
             states,
@@ -3856,6 +3869,7 @@ fn go_genesis_fixture(
         best_number: 0,
         persisted_number: 0,
         fail_finalized: false,
+        hashes_gate: None,
     };
     let builder_config = Arc::new(OnceLock::new());
     builder_config
@@ -4877,6 +4891,7 @@ async fn fail_closed_rig(state: FixtureProvider, txs: u64) -> FailClosedRig {
         best_number: 0,
         persisted_number: 0,
         fail_finalized: false,
+        hashes_gate: None,
     };
     let root = Arc::new(input(1, 1, genesis_hash()));
     let attrs = attributes(&root, parent.timestamp);
@@ -5908,6 +5923,7 @@ mod bridge_receipt_builder {
             best_number: 0,
             persisted_number: 0,
             fail_finalized: false,
+            hashes_gate: None,
         };
         let root = Arc::new(input(1, 1, genesis_hash()));
         let attrs = attributes(&root, parent.timestamp);
@@ -6937,4 +6953,124 @@ fn a_request_without_transactions_has_its_own_payload_id() {
     let json = serde_json::to_value(&without).unwrap();
     assert_eq!(json["withoutTransactions"], true);
     assert_eq!(serde_json::from_value::<UnicityPayloadAttributes>(json).unwrap(), without);
+}
+
+/// `unicity_getBlockHistoryProofV1` end to end: a chain of real headers whose hashes the governed
+/// registry appended, asked over JSON-RPC, and every answer checked by the registry's own
+/// `blockInHistory`.
+#[tokio::test]
+async fn a_path_from_the_history_query_passes_the_registry_view() {
+    use jsonrpsee::rpc_params;
+    use reth_unicity_execution::{
+        block_history::Proof,
+        testing::{GovernedRegistry, Members},
+    };
+
+    let (mut client, ..) = seal_fixture();
+    let (_dir, store) = temp_store();
+    let mut registry = GovernedRegistry::new();
+    let mut hashes = vec![genesis_hash()];
+    for number in 1..=20 {
+        // Block 5 installs epoch 2, block 12 epochs 3 and 4.
+        let epochs = match number {
+            5 => 1,
+            12 => 2,
+            _ => 0,
+        };
+        let parent_hash = *hashes.last().unwrap();
+        registry.block(parent_hash, epochs, Members::Small);
+        let header = Header { number, parent_hash, ..Default::default() };
+        hashes.push(header.hash_slow());
+        client.extra_headers.push(header);
+    }
+    let account = &registry.db.cache.accounts[&SEAL_REGISTRY];
+    let code = account.info.code.as_ref().unwrap().original_bytes();
+    let words: Vec<_> = account.storage.iter().map(|(slot, value)| (*slot, *value)).collect();
+    client.state.insert_contract(SEAL_REGISTRY, code, &words);
+
+    let module = reth_unicity_payload::unicity_rpc_module(client, store, None);
+    const METHOD: &str = "unicity_getBlockHistoryProofV1";
+    for (number, epoch, count) in [(0, 2, 5), (4, 2, 5), (5, 3, 12), (11, 3, 12)] {
+        let answer: serde_json::Value = module.call(METHOD, rpc_params![number]).await.unwrap();
+        assert_eq!((&answer["epoch"], &answer["count"]), (&epoch.into(), &count.into()));
+        assert_eq!(answer["blockHash"], format!("{:#x}", hashes[number as usize]));
+        assert_eq!(answer["siblings"].as_array().unwrap().len(), 32);
+        assert_eq!(answer.as_object().unwrap().len(), 5);
+        let proof: Proof = serde_json::from_value(answer).unwrap();
+        assert!(registry.block_in_history(number, &proof));
+        // Quantities are accepted as well, and the epoch can be named.
+        let named: Proof =
+            module.call(METHOD, rpc_params![format!("{number:#x}"), "0x4"]).await.unwrap();
+        assert_eq!((named.epoch, named.count), (4, 12));
+        assert!(registry.block_in_history(number, &named));
+    }
+    for (number, epoch, reason) in [
+        (12, None, "no epoch installed after block 12 is recorded yet"),
+        (99, None, "no epoch installed after block 99 is recorded yet"),
+        (5, Some(2), "the record of epoch 2 covers blocks below 5, not block 5"),
+        (0, Some(1), "epoch 1 has no block history record"),
+    ] {
+        let error = module.call::<_, Proof>(METHOD, rpc_params![number, epoch]).await.unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
+/// The JSON-RPC side of a start: while the node computes the subtree roots in the background, every
+/// caller gets the "retry" code at once, and the same request succeeds afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn history_queries_do_not_wait_for_the_roots_after_a_start() {
+    use jsonrpsee::{core::server::MethodsError, rpc_params};
+    use reth_unicity_b1::{fixed_slot, history_epoch_slot};
+    use reth_unicity_execution::{
+        block_history::Proof,
+        testing::{history_node, history_words, GovernedRegistry},
+    };
+    use std::time::Duration;
+
+    let (mut client, ..) = seal_fixture();
+    let (_dir, store) = temp_store();
+    let mut hashes = vec![genesis_hash()];
+    for number in 1..4100 {
+        let header = Header { number, parent_hash: hashes[hashes.len() - 1], ..Default::default() };
+        hashes.push(header.hash_slow());
+        client.extra_headers.push(header);
+    }
+    let registry = GovernedRegistry::new();
+    let account = &registry.db.cache.accounts[&SEAL_REGISTRY];
+    let code = account.info.code.as_ref().unwrap().original_bytes();
+    let mut words = history_words(&hashes);
+    words.extend([
+        (fixed_slot("b1.genesisEpoch"), U256::from(1)),
+        (fixed_slot("b1.importedTipEpoch"), U256::from(2)),
+        (history_epoch_slot(2, 0), history_node(&hashes, 32, 0).into()),
+        (history_epoch_slot(2, 1), U256::from(hashes.len())),
+    ]);
+    client.state.insert_contract(SEAL_REGISTRY, code, &words);
+    let gate = Arc::new((AtomicUsize::new(0), AtomicBool::new(false)));
+    client.hashes_gate = Some(gate.clone());
+
+    const METHOD: &str = "unicity_getBlockHistoryProofV1";
+    let module = reth_unicity_payload::unicity_rpc_module(client, store, None);
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while gate.0.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let calls = (0..16).map(|n| module.call::<_, Proof>(METHOD, rpc_params![n]));
+        for answer in futures_util::future::join_all(calls).await {
+            let Err(MethodsError::JsonRpc(error)) = answer else { panic!("{answer:?}") };
+            assert_eq!(error.code(), reth_unicity_payload::UNICITY_NOT_READY_ERROR_CODE);
+            assert_eq!(error.message(), "the block history is not ready yet, retry later");
+        }
+        assert_eq!(gate.0.load(Ordering::SeqCst), 1, "no caller read any block hash");
+        gate.1.store(true, Ordering::SeqCst);
+        let proof = loop {
+            match module.call::<_, Proof>(METHOD, rpc_params![4099]).await {
+                Ok(proof) => break proof,
+                Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        };
+        assert_eq!((proof.count, proof.block_hash), (4100, hashes[4099]));
+    })
+    .await
+    .unwrap();
 }

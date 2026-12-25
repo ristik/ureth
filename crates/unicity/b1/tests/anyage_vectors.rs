@@ -1,11 +1,12 @@
 //! Byte parity with bft-core's `b1-vectors/any-age-v1` corpus
 //! (`b1ref/testdata/b1-vectors-anyage.json`, SHA-256 below): verdict, status, charge, output bytes,
 //! the portable work counters of valid batches, the exact-gas and gas-1 boundaries, and zero
-//! registry reads for structural failures.
+//! registry reads for structural failures. The same for the fresh flag's vectors
+//! (bft-core `testvectors/nb2-fresh-history-v1/flag.json`).
 use alloy_primitives::U256;
 use reth_unicity_b1::{
     batch::{self, Counters},
-    membership, Error, Pins, RegistryRead,
+    entry_slot, membership, Error, Pins, RegistryRead,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -13,6 +14,11 @@ use std::collections::BTreeMap;
 
 const CORPUS: &str = include_str!("testdata/b1-vectors-anyage.json");
 const CORPUS_SHA256: &str = "a149dd581aba95729421abe354f122249a87ea77b82a901f707fa11a4c428d31";
+const FRESH: &str = include_str!("testdata/nb2-fresh-history-v1/flag.json");
+const FRESH_SHA256: &str = "5dd814e01732e264544c7c81fb148cf7ccf4e7beb7066c8fecba592e3a497a32";
+/// The row of the any-age corpus that calls flags 1 malformed. The flag's vectors have the result
+/// that replaces it.
+const SUPERSEDED: &str = "enc.header.flags";
 
 fn hex(s: &str) -> Vec<u8> {
     s.as_bytes()
@@ -26,12 +32,12 @@ fn word(s: &str) -> U256 {
 
 struct State {
     words: BTreeMap<U256, U256>,
-    reads: u64,
+    reads: Vec<U256>,
 }
 impl RegistryRead for State {
     type Error = ();
     fn sload(&mut self, key: U256) -> Result<U256, ()> {
-        self.reads += 1;
+        self.reads.push(key);
         Ok(*self.words.get(&key).unwrap_or(&U256::ZERO))
     }
 }
@@ -42,20 +48,50 @@ fn state(pre: &Value) -> State {
         .iter()
         .map(|w| (word(w["slot"].as_str().unwrap()), word(w["value"].as_str().unwrap())))
         .collect();
-    State { words, reads: 0 }
+    State { words, reads: vec![] }
 }
 
 #[test]
 fn the_corpus_is_the_pinned_file() {
     assert_eq!(format!("{:x}", Sha256::digest(CORPUS.as_bytes())), CORPUS_SHA256);
+    assert_eq!(format!("{:x}", Sha256::digest(FRESH.as_bytes())), FRESH_SHA256);
 }
 
 #[test]
 fn certificate_batch_matches_the_any_age_corpus() {
     let corpus: Value = serde_json::from_str(CORPUS).unwrap();
+    let rows = corpus["vectors"].as_array().unwrap();
+    let skipped = rows.iter().filter(|v| v["id"] == SUPERSEDED).count();
+    assert_eq!(skipped, 1, "the superseded row is there and is the only one left out");
+    let checked = check_batches(rows.iter().filter(|v| v["id"] != SUPERSEDED));
+    assert!(checked > 150, "only {checked} certificate vectors");
+}
+
+#[test]
+fn the_fresh_flag_matches_its_vectors() {
+    let corpus: Value = serde_json::from_str(FRESH).unwrap();
+    let rows = corpus["vectors"].as_array().unwrap();
+    assert_eq!(check_batches(rows.iter()), 60);
+    let gas = |id: &Value| {
+        &rows.iter().find(|v| v["id"] == *id).unwrap_or_else(|| panic!("{id}"))["expected"]["gas"]
+    };
+    for v in rows.iter().filter(|v| !v["sameGasAs"].is_null()) {
+        assert_eq!(&v["expected"]["gas"], gas(&v["sameGasAs"]), "{}", v["id"]);
+    }
+    let replacement: Vec<_> = rows.iter().filter(|v| v["supersedes"] == SUPERSEDED).collect();
+    assert_eq!(replacement.len(), 1);
+    // It is the very request the older row sends.
+    let older: Value = serde_json::from_str(CORPUS).unwrap();
+    let older = older["vectors"].as_array().unwrap().iter().find(|v| v["id"] == SUPERSEDED);
+    assert_eq!(replacement[0]["request"], older.unwrap()["request"]);
+}
+
+fn check_batches<'a>(rows: impl Iterator<Item = &'a Value>) -> usize {
+    let entries: BTreeMap<U256, u64> =
+        (0..20).flat_map(|e| (0..11).map(move |f| (entry_slot(e, f), e))).collect();
     let mut failures = Vec::new();
     let mut checked = 0;
-    for v in corpus["vectors"].as_array().unwrap() {
+    for v in rows {
         if v["op"] != "CERT_BATCH_V2" {
             continue;
         }
@@ -73,8 +109,8 @@ fn certificate_batch_matches_the_any_age_corpus() {
         let got = batch::run(&input, u64::MAX, &pins, &mut s, Some(&mut c));
         match want["status"].as_str().unwrap() {
             "error" => {
-                if !matches!(got, Err(Error::Malformed(_))) || s.reads != 0 {
-                    failures.push(format!("{id}: {got:?} reads {}, want malformed", s.reads));
+                if !matches!(got, Err(Error::Malformed(_))) || !s.reads.is_empty() {
+                    failures.push(format!("{id}: {got:?} reads {}, want malformed", s.reads.len()));
                 }
                 continue;
             }
@@ -96,6 +132,16 @@ fn certificate_batch_matches_the_any_age_corpus() {
             r => {
                 failures.push(format!("{id}: {r:?}, want gas {gas} valid {valid}"));
                 continue;
+            }
+        }
+        if let Some(epochs) = v["loadedEpochs"].as_array() {
+            // The epochs whose entry words were read, in the order of the first read.
+            let mut loaded: Vec<_> =
+                s.reads.iter().filter_map(|slot| entries.get(slot).copied()).collect();
+            loaded.dedup();
+            let want: Vec<u64> = epochs.iter().map(|e| e.as_u64().unwrap()).collect();
+            if loaded != want {
+                failures.push(format!("{id}: loaded {loaded:?}, want {want:?}"));
             }
         }
         let g = &want["grouping"];
@@ -124,12 +170,12 @@ fn certificate_batch_matches_the_any_age_corpus() {
         if batch::run(&input, gas - 1, &pins, &mut short, None) != Err(Error::OutOfGas) {
             failures.push(format!("{id}: gas-1 accepted"));
         }
-        if short.reads != 0 && gas - 1 < d.gas() {
-            failures.push(format!("{id}: reads {} after the debit failed", short.reads));
+        if !short.reads.is_empty() && gas - 1 < d.gas() {
+            failures.push(format!("{id}: reads {} after the debit failed", short.reads.len()));
         }
     }
-    assert!(checked > 150, "only {checked} certificate vectors");
     assert!(failures.is_empty(), "{} of {checked}:\n{}", failures.len(), failures.join("\n"));
+    checked
 }
 
 #[test]
