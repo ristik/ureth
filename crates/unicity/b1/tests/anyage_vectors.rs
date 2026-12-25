@@ -87,6 +87,8 @@ fn the_fresh_flag_matches_its_vectors() {
 }
 
 fn check_batches<'a>(rows: impl Iterator<Item = &'a Value>) -> usize {
+    let entries: BTreeMap<U256, u64> =
+        (0..20).flat_map(|e| (0..11).map(move |f| (entry_slot(e, f), e))).collect();
     let mut failures = Vec::new();
     let mut checked = 0;
     for v in rows {
@@ -134,9 +136,8 @@ fn check_batches<'a>(rows: impl Iterator<Item = &'a Value>) -> usize {
         }
         if let Some(epochs) = v["loadedEpochs"].as_array() {
             // The epochs whose entry words were read, in the order of the first read.
-            let entry =
-                |slot: &U256| (0..20u64).find(|&e| (0..11).any(|f| entry_slot(e, f) == *slot));
-            let mut loaded: Vec<u64> = s.reads.iter().filter_map(entry).collect();
+            let mut loaded: Vec<_> =
+                s.reads.iter().filter_map(|slot| entries.get(slot).copied()).collect();
             loaded.dedup();
             let want: Vec<u64> = epochs.iter().map(|e| e.as_u64().unwrap()).collect();
             if loaded != want {

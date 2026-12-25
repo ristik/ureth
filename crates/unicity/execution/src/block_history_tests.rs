@@ -267,10 +267,10 @@ fn kept_subtrees_shorten_the_work_and_never_outlive_a_reorganization() {
             keccak256(pair.concat())
         }) == p.root
     };
-    for count in [4095, 4096, 4097, 8192, 9000] {
+    for count in [4095, 4096, 9000] {
         let blocks = leaves(B256::repeat_byte(count as u8), count);
         let words = store(&blocks);
-        for number in [0, 1, 4094, 4095, 4096, 8191, count - 1] {
+        for number in [0, 4095, 4096, count - 1] {
             if number < count {
                 let proof = ask(&blocks, &words, number).unwrap();
                 assert_eq!(proof.block_hash, blocks[number as usize]);

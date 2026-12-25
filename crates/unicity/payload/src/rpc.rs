@@ -1596,7 +1596,7 @@ impl<Provider> UnicityRpcModuleImpl<Provider> {
 
     /// The bridge-receipt pins the node verified against its genesis at startup, published in
     /// `unicity_rulesV1` for the paired shard node to compare with its generation profile.
-    pub fn with_bridge_receipts(
+    pub const fn with_bridge_receipts(
         mut self,
         pins: Option<reth_unicity_execution::bridge_receipts::BridgeReceiptPins>,
     ) -> Self {

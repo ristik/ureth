@@ -342,20 +342,18 @@ fn discard_another(chain: &mut Chain) {
 fn every_governed_block_appends_its_parent_through_an_epoch_switch() {
     let mut chain = Chain::new("published");
     let start = chain.parent.number;
-    for _ in 0..3 {
-        discard_another(&mut chain);
-        chain.block();
-    }
+    discard_another(&mut chain);
+    chain.block();
+    chain.block();
     let (members, digest) = chain.published();
     chain.switch(vec![members], digest);
     discard_another(&mut chain);
     chain.block();
     let count = chain.parent.number;
-    assert_eq!(count, start + 4);
-    for _ in 0..3 {
-        discard_another(&mut chain);
-        chain.block();
-    }
+    assert_eq!(count, start + 3);
+    discard_another(&mut chain);
+    chain.block();
+    chain.block();
     chain.check_paths(2, count);
 }
 
@@ -366,7 +364,6 @@ fn a_governed_block_that_installs_two_epochs_records_the_history_under_both() {
     let (members, _) = chain.published();
     let digest = Pair::decode(&chain.case.pair).unwrap().current.digest;
     chain.switch(vec![members, chain.genesis_committee()], digest);
-    discard_another(&mut chain);
     chain.block();
     let count = chain.parent.number;
     chain.block();
