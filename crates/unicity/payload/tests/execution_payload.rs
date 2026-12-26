@@ -1132,7 +1132,7 @@ struct CountingCompanionSink {
 }
 
 impl CountingCompanionSink {
-    fn new(inner: Arc<CompanionStore>) -> Self {
+    const fn new(inner: Arc<CompanionStore>) -> Self {
         Self {
             inner,
             put_calls: std::sync::atomic::AtomicUsize::new(0),
