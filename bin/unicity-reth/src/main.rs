@@ -348,6 +348,49 @@ impl UnicityArgs {
     }
 }
 
+#[cfg(feature = "shutdown-test-hooks")]
+static PROVIDER_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "shutdown-test-hooks")]
+extern "C" fn exit_window() {
+    // Keep process exit tearing down C++ statics long enough for a live thread to reach
+    // RocksDB's timer_mutex lock, reproducing the old abort deterministically.
+    if std::env::var_os("UNICITY_TEST_NORMAL_EXIT").is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(2000));
+    }
+}
+
+#[cfg(feature = "shutdown-test-hooks")]
+#[used]
+#[unsafe(link_section = ".fini_array")]
+static EXIT_WINDOW: extern "C" fn() = exit_window;
+
+
+/// Flush logs and exit without running process exit handlers or C++ destructors.
+/// Shutdown has already completed; living node threads may still hold database handles.
+fn exit_without_handlers(code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    #[cfg(feature = "shutdown-test-hooks")]
+    if std::env::var_os("UNICITY_TEST_KEEP_PROVIDER").is_some() {
+        PROVIDER_EXIT.store(true, std::sync::atomic::Ordering::Release);
+    }
+    #[cfg(feature = "shutdown-test-hooks")]
+    if std::env::var_os("UNICITY_TEST_NORMAL_EXIT").is_some() {
+        std::process::exit(code);
+    }
+    #[cfg(unix)]
+    unsafe {
+        unsafe extern "C" {
+            fn _exit(status: i32) -> !;
+        }
+        _exit(code)
+    }
+    #[cfg(not(unix))]
+    std::process::exit(code)
+}
+
 fn main() {
     reth_cli_util::sigsegv_handler::install();
 
@@ -382,7 +425,7 @@ fn main() {
         }
         Err(err) => {
             eprintln!("Error: {err:?}");
-            std::process::exit(1);
+            exit_without_handlers(1);
         }
     };
     if let Err(err) = cli.with_runner(runner, async move |mut builder, args: UnicityArgs| {
@@ -464,13 +507,41 @@ fn main() {
                 )
                 .launch()
                 .await?;
+            #[cfg(feature = "shutdown-test-hooks")]
+            if std::env::var_os("UNICITY_TEST_KEEP_PROVIDER").is_some() {
+                use reth_provider::{BlockNumReader, providers::RocksDBProvider};
+                let provider = handle.node.provider.clone();
+                std::thread::spawn(move || loop {
+                    let _ = provider.best_block_number();
+                    std::thread::sleep(Duration::from_millis(1));
+                });
+                let dir = std::env::var_os("UNICITY_TEST_ROCKSDB_DIR")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| {
+                        std::env::temp_dir().join(format!("unicity-exit-rocksdb-{}", std::process::id()))
+                    });
+                let _ = std::fs::create_dir_all(&dir);
+                let rocksdb = RocksDBProvider::builder(&dir)
+                    .with_default_tables()
+                    .build()
+                    .expect("open test RocksDB provider");
+                std::thread::spawn(move || {
+                    while !PROVIDER_EXIT.load(std::sync::atomic::Ordering::Acquire) {
+                        let _ = rocksdb.db_stats();
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    drop(rocksdb);
+                });
+            }
 
             handle.wait_for_node_exit().await
         },
     ) {
         eprintln!("Error: {err:?}");
-        std::process::exit(1);
+        exit_without_handlers(1);
     }
+    exit_without_handlers(0);
 }
 
 #[cfg(test)]
