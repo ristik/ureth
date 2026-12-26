@@ -20,7 +20,8 @@ PACKAGED = [
     '--unicity.max-gas=184732739',
     '--unicity.system-gas=124732739',
     '--txpool.max-tx-gas=60000000',
-    '--txpool.max-tx-input-bytes=4194304',
+    '--txpool.max-tx-input-bytes=3110912',
+    '--unicity.max-block-bytes=3112960',
     '--unicity.records-custody=0xff00000000000000000000000000000000000003',
     '--unicity.h-records=32',
     '--unicity.hook-record-gas=2743866',
@@ -63,7 +64,7 @@ class QualificationTests(unittest.TestCase):
                 self.assertEqual(config.unicity, [arg for arg in vector if arg.startswith("--unicity.")])
                 self.assertEqual(config.node_extra, [arg for arg in vector if not arg.startswith("--unicity.")])
                 self.assertIn("--txpool.max-tx-gas=60000000", config.node_extra)
-                self.assertIn("--txpool.max-tx-input-bytes=4194304", config.node_extra)
+                self.assertIn("--txpool.max-tx-input-bytes=3110912", config.node_extra)
                 self.assertEqual(config.ordinary, 60_000_000)
                 self.assertEqual(config.flags, dict(arg.split("=", 1) for arg in vector))
                 import_args = gc.cp.import_args(config, root / "export", root / "restore", "0x00")

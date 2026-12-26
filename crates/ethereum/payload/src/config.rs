@@ -1,6 +1,7 @@
 pub use alloy_eips::eip1559::calculate_block_gas_limit;
 use alloy_eips::eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M;
 use alloy_primitives::Bytes;
+use reth_consensus_common::validation::MAX_RLP_BLOCK_SIZE;
 
 /// Settings for the Ethereum builder.
 #[derive(PartialEq, Eq, Clone, Debug)]
@@ -18,6 +19,11 @@ pub struct EthereumBuilderConfig {
     pub extra_data: Bytes,
     /// Whether payload builds should skip state-root computation.
     pub skip_state_root: bool,
+    /// Largest RLP length of a built block, applied at every fork.
+    ///
+    /// If `None`, only the protocol maximum (EIP-7934, from Osaka on) applies. If both apply, the
+    /// smaller one counts.
+    pub max_block_rlp_bytes: Option<usize>,
 }
 
 impl Default for EthereumBuilderConfig {
@@ -35,6 +41,7 @@ impl EthereumBuilderConfig {
             max_blobs_per_block: None,
             extra_data: Bytes::new(),
             skip_state_root: false,
+            max_block_rlp_bytes: None,
         }
     }
 
@@ -68,6 +75,19 @@ impl EthereumBuilderConfig {
         self.skip_state_root = skip_state_root;
         self
     }
+
+    /// Sets the largest RLP length of a built block.
+    pub const fn with_max_block_rlp_bytes(mut self, max_block_rlp_bytes: Option<usize>) -> Self {
+        self.max_block_rlp_bytes = max_block_rlp_bytes;
+        self
+    }
+
+    /// The largest RLP length a block may have: the smaller of the configured and the protocol
+    /// maximum (EIP-7934, from Osaka on), or `None` if neither applies.
+    pub fn block_rlp_limit(&self, is_osaka: bool) -> Option<usize> {
+        let protocol = is_osaka.then_some(MAX_RLP_BLOCK_SIZE);
+        self.max_block_rlp_bytes.into_iter().chain(protocol).min()
+    }
 }
 
 impl EthereumBuilderConfig {
@@ -94,6 +114,19 @@ impl EthereumBuilderConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_rlp_limit_is_the_smaller_of_both() {
+        let stock = EthereumBuilderConfig::new();
+        assert_eq!(stock.block_rlp_limit(false), None);
+        assert_eq!(stock.block_rlp_limit(true), Some(MAX_RLP_BLOCK_SIZE));
+        let small = EthereumBuilderConfig::new().with_max_block_rlp_bytes(Some(1000));
+        assert_eq!(small.block_rlp_limit(false), Some(1000));
+        assert_eq!(small.block_rlp_limit(true), Some(1000));
+        let large =
+            EthereumBuilderConfig::new().with_max_block_rlp_bytes(Some(MAX_RLP_BLOCK_SIZE + 1));
+        assert_eq!(large.block_rlp_limit(true), Some(MAX_RLP_BLOCK_SIZE));
+    }
 
     #[test]
     fn gas_limit_uses_payload_target_when_present() {

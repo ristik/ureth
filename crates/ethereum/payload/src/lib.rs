@@ -17,7 +17,6 @@ use reth_basic_payload_builder::{
     PayloadConfig,
 };
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
-use reth_consensus_common::validation::MAX_RLP_BLOCK_SIZE;
 use reth_errors::{BlockExecutionError, BlockValidationError, ConsensusError};
 use reth_ethereum_primitives::{EthPrimitives, TransactionSigned};
 use reth_evm::{
@@ -334,6 +333,7 @@ where
         .unwrap_or(protocol_max_blob_count);
 
     let is_osaka = chain_spec.is_osaka_active_at_timestamp(attributes.timestamp);
+    let block_rlp_limit = builder_config.block_rlp_limit(is_osaka);
 
     let withdrawals_rlp_length =
         attributes.withdrawals.as_ref().map(|withdrawals| withdrawals.length()).unwrap_or(0);
@@ -391,12 +391,14 @@ where
         let estimated_block_size_with_tx =
             block_transactions_rlp_length + tx_rlp_len + withdrawals_rlp_length + 1024; // 1Kb of overhead for the block header
 
-        if is_osaka && estimated_block_size_with_tx > MAX_RLP_BLOCK_SIZE {
+        if let Some(limit) = block_rlp_limit &&
+            estimated_block_size_with_tx > limit
+        {
             best_txs.mark_invalid(
                 &pool_tx,
                 InvalidPoolTransactionError::OversizedData {
                     size: estimated_block_size_with_tx,
-                    limit: MAX_RLP_BLOCK_SIZE,
+                    limit,
                 },
             );
             continue
@@ -604,10 +606,12 @@ where
 
     debug!(target: "payload_builder", id=%payload_id, sealed_block_header = ?block.sealed_header(), "sealed built block");
 
-    if is_osaka && block.rlp_length() > MAX_RLP_BLOCK_SIZE {
+    if let Some(limit) = block_rlp_limit &&
+        block.rlp_length() > limit
+    {
         return Err(PayloadBuilderError::other(ConsensusError::BlockTooLarge {
             rlp_length: block.rlp_length(),
-            max_rlp_length: MAX_RLP_BLOCK_SIZE,
+            max_rlp_length: limit,
         }));
     }
 
