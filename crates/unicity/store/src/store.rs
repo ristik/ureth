@@ -18,10 +18,13 @@
 //! the raised horizon become visible together or not at all.
 
 use std::path::Path;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use alloy_primitives::B256;
 use reth_libmdbx::{
     Database, DatabaseFlags, Environment, Geometry, Mode, Transaction, TransactionKind, WriteFlags,
+    RW,
 };
 use reth_unicity_execution::wire::SealCompanion;
 
@@ -115,6 +118,8 @@ pub struct CompanionStore {
     accounting_by_number: Database,
     meta: Database,
     env: Environment,
+    #[cfg(test)]
+    syncs: AtomicU64,
 }
 
 /// Opens or creates a companion store at `path`.
@@ -142,7 +147,16 @@ fn open_with_map_size(path: &Path, max_map_size: usize) -> Result<CompanionStore
     let accounting_by_number = txn.create_db(Some(ACCOUNTING_BY_NUMBER), DatabaseFlags::empty())?;
     txn.commit()?;
 
-    Ok(CompanionStore { companions, by_number, accounting, accounting_by_number, meta, env })
+    Ok(CompanionStore {
+        companions,
+        by_number,
+        accounting,
+        accounting_by_number,
+        meta,
+        env,
+        #[cfg(test)]
+        syncs: AtomicU64::new(0),
+    })
 }
 
 /// Opens an existing companion store without creating or changing any records.
@@ -158,15 +172,38 @@ pub fn open_read_only(path: impl AsRef<Path>) -> Result<CompanionStore, StoreErr
     let accounting = txn.open_db(Some(ACCOUNTING))?;
     let accounting_by_number = txn.open_db(Some(ACCOUNTING_BY_NUMBER))?;
     txn.commit()?;
-    Ok(CompanionStore { companions, by_number, accounting, accounting_by_number, meta, env })
+    Ok(CompanionStore {
+        companions,
+        by_number,
+        accounting,
+        accounting_by_number,
+        meta,
+        env,
+        #[cfg(test)]
+        syncs: AtomicU64::new(0),
+    })
 }
 
 impl CompanionStore {
-    /// Durably records a locally completed block before it is advertised to the engine or caller.
-    pub fn put_accounting(&self, record: StoredAccounting) -> Result<(), StoreError> {
+    fn sync(&self) -> Result<(), StoreError> {
+        #[cfg(test)]
+        self.syncs.fetch_add(1, Ordering::Relaxed);
+        self.env.sync(true)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn sync_count(&self) -> u64 {
+        self.syncs.load(Ordering::Relaxed)
+    }
+
+    fn write_accounting(
+        &self,
+        txn: &Transaction<RW>,
+        record: StoredAccounting,
+    ) -> Result<(), StoreError> {
         let hash = record.accounting.block_hash;
         let value = encode_accounting(record);
-        let txn = self.env.begin_rw_txn()?;
         if let Some(old) = txn.get::<Vec<u8>>(self.accounting.dbi(), hash.as_slice())? {
             let old = decode_accounting(&old)?;
             if old != record {
@@ -180,8 +217,34 @@ impl CompanionStore {
             [],
             WriteFlags::empty(),
         )?;
+        Ok(())
+    }
+
+    /// Durably records a locally completed block before it is advertised to the engine or caller.
+    pub fn put_accounting(&self, record: StoredAccounting) -> Result<(), StoreError> {
+        let txn = self.env.begin_rw_txn()?;
+        self.write_accounting(&txn, record)?;
         txn.commit()?;
-        self.env.sync(true)?;
+        self.sync()?;
+        Ok(())
+    }
+
+    /// Writes accounting and companion in one transaction, forcing one sync before returning.
+    pub fn put_accounting_and_companion(
+        &self,
+        accounting: StoredAccounting,
+        block_hash: B256,
+        block_number: u64,
+        companion: &SealCompanion,
+    ) -> Result<(), StoreError> {
+        if accounting.accounting.block_hash != block_hash {
+            return Err(StoreError::Corrupt("accounting key/hash mismatch"));
+        }
+        let txn = self.env.begin_rw_txn()?;
+        self.write_accounting(&txn, accounting)?;
+        self.write_companion(&txn, block_hash, block_number, companion)?;
+        txn.commit()?;
+        self.sync()?;
         Ok(())
     }
 
@@ -234,13 +297,25 @@ impl CompanionStore {
         block_number: u64,
         companion: &SealCompanion,
     ) -> Result<(), StoreError> {
-        let record = encode(companion)?;
+        let txn = self.env.begin_rw_txn()?;
+        if self.write_companion(&txn, block_hash, block_number, companion)? {
+            txn.commit()?;
+            self.sync()?;
+        }
+        Ok(())
+    }
 
+    fn write_companion(
+        &self,
+        txn: &Transaction<RW>,
+        block_hash: B256,
+        block_number: u64,
+        companion: &SealCompanion,
+    ) -> Result<bool, StoreError> {
+        let record = encode(companion)?;
         let mut value = Vec::with_capacity(NUMBER_LEN + record.len());
         value.extend_from_slice(&block_number.to_be_bytes());
         value.extend_from_slice(&record);
-
-        let txn = self.env.begin_rw_txn()?;
 
         // A block hash names one block, so a re-put should carry the same number. If it does not,
         // drop the old index entry first so no stale `by_number` key survives.
@@ -260,7 +335,7 @@ impl CompanionStore {
                 {
                     return Err(StoreError::MalformedRecord("conflicting build retry"))
                 }
-                return Ok(())
+                return Ok(false);
             }
             if old_number != block_number {
                 txn.del(self.by_number.dbi(), index_key(old_number, &block_hash), None)?;
@@ -274,9 +349,7 @@ impl CompanionStore {
             [],
             WriteFlags::empty(),
         )?;
-        txn.commit()?;
-        self.env.sync(true)?;
-        Ok(())
+        Ok(true)
     }
 
     /// Looks up the companion for `block_hash`.
@@ -494,6 +567,29 @@ fn read_meta_number<K: TransactionKind>(
 mod tests {
     use super::*;
     use alloy_primitives::{keccak256, Bytes};
+    use reth_unicity_execution::{block::BlockProfile, block_executor::LocalParentAccounting};
+
+    fn accounting_for(block_hash: B256) -> StoredAccounting {
+        StoredAccounting {
+            chain_id: 1,
+            genesis_hash: B256::ZERO,
+            block_number: 7,
+            accounting: LocalParentAccounting {
+                block_hash,
+                profile: BlockProfile {
+                    max_gas: 30_000_000,
+                    system_gas: 2_000_000,
+                    base_fee_floor: 1_000_000,
+                    elasticity: 2,
+                    change_denominator: 8,
+                },
+                header_gas: 2,
+                system_gas: 1,
+                ordinary_gas: 1,
+                base_fee: 1_000_000,
+            },
+        }
+    }
 
     #[test]
     fn a_full_store_resumes_writing_after_its_map_grows() -> Result<(), StoreError> {
@@ -529,6 +625,42 @@ mod tests {
             store.entries_in_range(refused - 1, refused + 1)?,
             vec![(hash(refused - 1), refused - 1), (hash(refused), refused)]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn accounting_and_companion_share_one_sync_and_crash_between_them_leaves_neither(
+    ) -> Result<(), StoreError> {
+        let dir = tempfile::tempdir()?;
+        let companion = SealCompanion {
+            quality_proof: None,
+            root_input: Bytes::new(),
+            b1_update: Bytes::new(),
+            records: Bytes::new(),
+            pair_binding: Bytes::new(),
+            witnesses: vec![Bytes::from(vec![1; 64])],
+            provenance: "test".into(),
+        };
+        let hash = keccak256([1u8]);
+        let record = accounting_for(hash);
+        let crashed_hash = keccak256([2u8]);
+        {
+            let store = open(dir.path())?;
+            let before = store.sync_count();
+            store.put_accounting_and_companion(record, hash, 7, &companion)?;
+            assert_eq!(store.sync_count() - before, 1);
+
+            // Drop an uncommitted transaction after the accounting write, before the
+            // companion write: a crash between the two steps must leave neither.
+            let txn = store.env.begin_rw_txn()?;
+            store.write_accounting(&txn, accounting_for(crashed_hash))?;
+            drop(txn);
+        }
+        let reopened = open(dir.path())?;
+        assert_eq!(reopened.get_accounting(hash)?, Some(record));
+        assert_eq!(reopened.get(hash)?, Lookup::Found(companion));
+        assert_eq!(reopened.get_accounting(crashed_hash)?, None);
+        assert_eq!(reopened.get(crashed_hash)?, Lookup::Unknown);
         Ok(())
     }
 }

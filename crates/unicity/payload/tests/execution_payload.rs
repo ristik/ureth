@@ -1076,6 +1076,16 @@ impl CompanionSink for NoopCompanionSink {
         Ok(())
     }
 
+    fn put_accounting_and_companion(
+        &self,
+        _accounting: reth_unicity_store::StoredAccounting,
+        _block_hash: B256,
+        _block_number: u64,
+        _companion: &SealCompanion,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     fn remove(&self, _block_hash: B256) -> Result<(), StoreError> {
         Ok(())
     }
@@ -1098,8 +1108,63 @@ impl CompanionSink for FailingCompanionSink {
         Err(StoreError::Io(std::io::Error::other("forced store failure")))
     }
 
+    fn put_accounting_and_companion(
+        &self,
+        _accounting: reth_unicity_store::StoredAccounting,
+        _block_hash: B256,
+        _block_number: u64,
+        _companion: &SealCompanion,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Io(std::io::Error::other("forced store failure")))
+    }
+
     fn remove(&self, _block_hash: B256) -> Result<(), StoreError> {
         Err(StoreError::Io(std::io::Error::other("forced store failure")))
+    }
+}
+
+/// Wraps a real store and records which write surface the import used.
+#[derive(Debug)]
+struct CountingCompanionSink {
+    inner: Arc<CompanionStore>,
+    put_calls: std::sync::atomic::AtomicUsize,
+    combined_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingCompanionSink {
+    const fn new(inner: Arc<CompanionStore>) -> Self {
+        Self {
+            inner,
+            put_calls: std::sync::atomic::AtomicUsize::new(0),
+            combined_calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+impl CompanionSink for CountingCompanionSink {
+    fn put(
+        &self,
+        block_hash: B256,
+        block_number: u64,
+        companion: &SealCompanion,
+    ) -> Result<(), StoreError> {
+        self.put_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.put(block_hash, block_number, companion)
+    }
+
+    fn put_accounting_and_companion(
+        &self,
+        accounting: reth_unicity_store::StoredAccounting,
+        block_hash: B256,
+        block_number: u64,
+        companion: &SealCompanion,
+    ) -> Result<(), StoreError> {
+        self.combined_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.put_accounting_and_companion(accounting, block_hash, block_number, companion)
+    }
+
+    fn remove(&self, block_hash: B256) -> Result<(), StoreError> {
+        self.inner.remove(block_hash)
     }
 }
 
@@ -2648,9 +2713,8 @@ async fn captured_paid_idle_transition_fixture_covers_enabled_routes_and_mutatio
     .unwrap();
     assert!(restarted_precommit.get(&first.payload.block().hash()).is_none());
 
-    // Crash boundary B: the companion write failed. The block is refused before the Engine sees
-    // it, so no canonical block can exist without the companion that replays it. The durable
-    // accounting record for the refused block is an orphan: nothing canonical names it.
+    // Crash boundary B: the combined write failed. The block is refused before the Engine sees
+    // it, and the restart observes neither accounting nor companion for the refused block.
     let (_postcommit_dir, postcommit_store) = temp_store();
     let postcommit_tokens = UnicityParentAccountings::new().require_durability();
     postcommit_tokens.attach_store(postcommit_store.clone());
@@ -2687,7 +2751,15 @@ async fn captured_paid_idle_transition_fixture_covers_enabled_routes_and_mutatio
         profile(),
     )
     .unwrap();
-    assert!(restarted_postcommit.get(&first.payload.block().hash()).is_some());
+    assert!(restarted_postcommit.get(&first.payload.block().hash()).is_none());
+    assert!(postcommit_store_for_replay
+        .get_accounting(first.payload.block().hash())
+        .unwrap()
+        .is_none());
+    assert!(matches!(
+        postcommit_store_for_replay.get(first.payload.block().hash()).unwrap(),
+        Lookup::Unknown
+    ));
     let missing_companion_replay = reth_unicity_payload::recovery::admit_recovered_head(
         &canonical_first,
         &postcommit_store_for_replay,
@@ -2787,6 +2859,34 @@ async fn new_payload_with_seal_stores_the_companion_of_an_accepted_import() {
         Lookup::Found(found) => assert_eq!(found, companion),
         other => panic!("expected the accepted companion to be stored, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn import_forces_one_sync_for_accounting_and_companion() {
+    let (client, parent, root, attrs, mut context, validator) = seal_fixture();
+    let payload = build_genesis_seal_payload(&client, &parent, &root, &attrs, &context, &validator);
+    let block_hash = payload.block().hash();
+    let (execution_payload, companion, beacon_root) =
+        payload_for_import(&payload, &parent, &root, |_| {});
+    let (_dir, store) = temp_store();
+    let durable = UnicityParentAccountings::new().require_durability();
+    durable.attach_store(store.clone());
+    let sink = Arc::new(CountingCompanionSink::new(store.clone()));
+    context.store = sink.clone();
+    context.state.parent_accounting = durable.clone();
+    let (engine, _seen) =
+        fake_engine(PayloadStatus::new(PayloadStatusEnum::Valid, Some(block_hash))).await;
+    let handler = seal_import_handler(client, context, validator, engine);
+    let status = handler
+        .new_payload_with_seal(execution_payload, vec![], beacon_root, &companion)
+        .await
+        .unwrap();
+    assert!(status.is_valid());
+    assert_eq!(sink.combined_calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(sink.put_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert!(durable.get(&block_hash).is_some());
+    assert!(store.get_accounting(block_hash).unwrap().is_some());
+    assert_eq!(store.get(block_hash).unwrap(), Lookup::Found(companion));
 }
 
 #[tokio::test]
@@ -3422,8 +3522,9 @@ async fn conflicting_durable_write_refuses_import_before_engine_forward() {
         })
         .unwrap();
     let durable = UnicityParentAccountings::new().require_durability();
-    durable.attach_store(store);
+    durable.attach_store(store.clone());
     context.state.parent_accounting = durable;
+    context.store = store;
 
     let (engine, seen) = fake_engine(PayloadStatus::from_status(PayloadStatusEnum::Valid)).await;
     let handler = seal_import_handler(client, context.clone(), validator, engine);

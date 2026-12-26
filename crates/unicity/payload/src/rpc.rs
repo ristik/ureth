@@ -86,7 +86,9 @@ use reth_unicity_execution::{
     wire::{bind_validated_genesis, CanonicalCborError, SealBuildInput, SealCompanion},
     RootInputV2, SEAL_REGISTRY,
 };
-use reth_unicity_store::{open as open_companion_store, CompanionStore, Lookup, StoreError};
+use reth_unicity_store::{
+    open as open_companion_store, CompanionStore, Lookup, StoreError, StoredAccounting,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -375,8 +377,6 @@ struct PreparedSealImport {
     input: Arc<BoundExecutionInput>,
     /// Hash of the imported block, captured before `execution_data` is moved to the engine.
     block_hash: B256,
-    /// Number of the imported block, captured before `execution_data` is moved to the engine.
-    block_number: u64,
     /// Prevents concurrent cache eviction before the engine finishes header validation.
     parent_lease: Option<ParentAccountingLease>,
 }
@@ -608,6 +608,15 @@ pub trait CompanionSink: fmt::Debug + Send + Sync {
         companion: &SealCompanion,
     ) -> Result<(), StoreError>;
 
+    /// Records accounting and the companion together, durable on return.
+    fn put_accounting_and_companion(
+        &self,
+        accounting: StoredAccounting,
+        block_hash: B256,
+        block_number: u64,
+        companion: &SealCompanion,
+    ) -> Result<(), StoreError>;
+
     /// Drops the entry for `block_hash`, for a block the engine refused.
     fn remove(&self, block_hash: B256) -> Result<(), StoreError>;
 }
@@ -620,6 +629,16 @@ impl CompanionSink for CompanionStore {
         companion: &SealCompanion,
     ) -> Result<(), StoreError> {
         Self::put(self, block_hash, block_number, companion)
+    }
+
+    fn put_accounting_and_companion(
+        &self,
+        accounting: StoredAccounting,
+        block_hash: B256,
+        block_number: u64,
+        companion: &SealCompanion,
+    ) -> Result<(), StoreError> {
+        Self::put_accounting_and_companion(self, accounting, block_hash, block_number, companion)
     }
 
     fn remove(&self, block_hash: B256) -> Result<(), StoreError> {
@@ -889,15 +908,7 @@ where
 
         // Capture the key before `execution_data` is moved into the forward.
         let block_hash = prepared.block_hash;
-        let block_number = prepared.block_number;
         let _parent_lease = prepared.parent_lease;
-
-        // The companion, with the binding it was admitted under, is made durable before the engine
-        // sees the block. A crash after this point leaves an unreferenced entry that recovery
-        // never reads; a crash before it leaves no block. A failed write forwards nothing.
-        if let Err(error) = self.context.store.put(block_hash, block_number, seal_companion) {
-            return import_response(SealImportError::CompanionNotDurable(error.to_string()));
-        }
 
         // The engine tree resolves this input when it executes the forwarded block. Register it
         // before the forward, because the engine can begin executing as soon as the message is
@@ -1059,14 +1070,25 @@ where
         )
         .map_err(|error| SealImportError::Replay(error.to_string()))?;
 
-        // 7. Record the imported block's accounting so a node that followed it can lead on it next.
+        // 7. Record accounting and the companion in one synced transaction, then publish the token.
         let block_hash = block.hash();
         let block_number = block.header().number;
         self.context
             .parent_accounting
-            .publish(block_hash, block_number, chain_spec.chain().id(), genesis_hash, replay.parent)
-            .map_err(|error| {
-                SealImportError::Provider(format!("accounting persistence failed: {error}"))
+            .publish_with_companion(
+                block_hash,
+                block_number,
+                chain_spec.chain().id(),
+                genesis_hash,
+                replay.parent,
+                seal_companion,
+                self.context.store.as_ref(),
+            )
+            .map_err(|error| match error {
+                StoreError::Corrupt(_) => {
+                    SealImportError::Provider(format!("accounting persistence failed: {error}"))
+                }
+                _ => SealImportError::CompanionNotDurable(error.to_string()),
             })?;
 
         // 8. The engine executes the forwarded block and its EVM config resolves this input by the
@@ -1075,14 +1097,7 @@ where
             .root_input()
             .input_commitment()
             .map_err(|_| SealImportError::Payload("bound input has no commitment".to_owned()))?;
-        Ok(PreparedSealImport {
-            execution_data,
-            commitment,
-            input,
-            block_hash,
-            block_number,
-            parent_lease,
-        })
+        Ok(PreparedSealImport { execution_data, commitment, input, block_hash, parent_lease })
     }
 }
 
