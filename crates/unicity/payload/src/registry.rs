@@ -451,6 +451,34 @@ impl UnicityParentAccountings {
         Ok(())
     }
 
+    /// Writes accounting and the companion in one synced transaction, then publishes the token.
+    pub fn publish_with_companion(
+        &self,
+        block_hash: B256,
+        block_number: u64,
+        chain_id: u64,
+        genesis_hash: B256,
+        token: CompletedParent,
+        companion: &reth_unicity_execution::wire::SealCompanion,
+        sink: &dyn crate::rpc::CompanionSink,
+    ) -> Result<(), reth_unicity_store::StoreError> {
+        let accounting = token.for_local_storage();
+        if accounting.block_hash != block_hash {
+            return Err(reth_unicity_store::StoreError::Corrupt("token/hash mismatch"));
+        }
+        if self.durability_required && self.durable.get().is_none() {
+            return Err(reth_unicity_store::StoreError::Corrupt("accounting store unavailable"));
+        }
+        sink.put_accounting_and_companion(
+            reth_unicity_store::StoredAccounting { chain_id, genesis_hash, block_number, accounting },
+            block_hash,
+            block_number,
+            companion,
+        )?;
+        self.insert_inner(block_hash, block_number, token, Some((chain_id, genesis_hash)), true);
+        Ok(())
+    }
+
     /// Restores a record by exact hash after checking chain identity, header, profile, and gas.
     /// Canonical startup selection is the caller's separate responsibility.
     pub fn restore_exact(
