@@ -159,7 +159,11 @@ struct UnicityArgs {
     companion_retention_depth: Option<u64>,
 
     /// Seconds a clean stop waits for pending writes before continuing shutdown.
-    #[arg(long = "unicity.graceful-shutdown-timeout", default_value_t = 45, value_name = "SECONDS")]
+    #[arg(
+        long = "unicity.graceful-shutdown-timeout",
+        default_value_t = 45,
+        value_name = "SECONDS"
+    )]
     graceful_shutdown_timeout: u64,
 
     /// Disable protection against pruning receipt, transaction and companion data needed for
@@ -364,7 +368,6 @@ extern "C" fn exit_window() {
 #[used]
 #[unsafe(link_section = ".fini_array")]
 static EXIT_WINDOW: extern "C" fn() = exit_window;
-
 
 /// Flush logs and exit without running process exit handlers or C++ destructors.
 /// Shutdown has already completed; living node threads may still hold database handles.
