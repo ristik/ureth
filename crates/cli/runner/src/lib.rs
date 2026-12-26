@@ -13,7 +13,7 @@
 use reth_tasks::{PanickedTaskError, TaskExecutor};
 use std::{future::Future, pin::pin, sync::mpsc, time::Duration};
 use tokio::task::JoinHandle;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 /// Executes CLI commands.
 ///
@@ -93,7 +93,7 @@ impl CliRunner {
             // after the command has finished or exit signal was received we shutdown the
             // runtime which fires the shutdown signal to all tasks spawned via the task
             // executor and awaiting on tasks spawned with graceful shutdown
-            self.runtime.graceful_shutdown_with_timeout(self.config.graceful_shutdown_timeout);
+            graceful_shutdown(&self.runtime, self.config.graceful_shutdown_timeout);
         }
 
         runtime_shutdown(self.runtime, true);
@@ -136,7 +136,7 @@ impl CliRunner {
             error!(target: "reth::cli", %err, "shutting down due to error");
         } else {
             debug!(target: "reth::cli", "shutting down gracefully");
-            self.runtime.graceful_shutdown_with_timeout(self.config.graceful_shutdown_timeout);
+            graceful_shutdown(&self.runtime, self.config.graceful_shutdown_timeout);
         }
 
         runtime_shutdown(self.runtime, true);
@@ -295,6 +295,22 @@ where
 
 /// Default timeout for waiting on the tokio runtime to shut down.
 const DEFAULT_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Wait for graceful tasks, logging while waiting and when the limit is reached.
+fn graceful_shutdown(runtime: &reth_tasks::Runtime, timeout: Duration) {
+    info!(
+        target: "reth::cli",
+        timeout_secs = timeout.as_secs(),
+        "waiting for pending writes and tasks before shutdown"
+    );
+    if !runtime.graceful_shutdown_with_timeout(timeout) {
+        warn!(
+            target: "reth::cli",
+            timeout_secs = timeout.as_secs(),
+            "graceful shutdown timed out; continuing"
+        );
+    }
+}
 
 /// Shut down the given [`Runtime`](reth_tasks::Runtime), and wait for it if `wait` is set.
 ///

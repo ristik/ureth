@@ -22,9 +22,14 @@ mod checkpoint;
 use alloy_primitives::{Address, B256};
 use clap::{Args, Parser};
 use reth_cli::chainspec::ChainSpecParser;
+use reth_cli_runner::{CliRunner, CliRunnerConfig};
 use reth_config::Config as RethConfig;
-use reth_ethereum_cli::{chainspec::EthereumChainSpecParser, interface::Cli};
+use reth_ethereum_cli::{
+    chainspec::EthereumChainSpecParser,
+    interface::{Cli, Commands},
+};
 use reth_rpc_server_types::DefaultRpcModuleValidator;
+use reth_tasks::RayonConfig;
 use reth_unicity_execution::{
     block::BlockProfile,
     bridge_receipts::{genesis_bears_rule, verify_chain_spec_genesis, BridgeReceiptPins},
@@ -37,7 +42,7 @@ use reth_unicity_payload::{
     recovery::ACCOUNTING_WINDOW,
     SealJobRegistry, UnicityNode, UnicityRetentionConfig, UnicitySealConfig,
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tracing::{info, warn};
 
 #[derive(Clone, Debug)]
@@ -152,6 +157,14 @@ struct UnicityArgs {
     /// Absent retains every companion indefinitely and publishes no horizon.
     #[arg(long = "unicity.companion-retention-depth", value_name = "BLOCKS")]
     companion_retention_depth: Option<u64>,
+
+    /// Seconds a clean stop waits for pending writes before continuing shutdown.
+    #[arg(
+        long = "unicity.graceful-shutdown-timeout",
+        default_value_t = 45,
+        value_name = "SECONDS"
+    )]
+    graceful_shutdown_timeout: u64,
 
     /// Disable protection against pruning receipt, transaction and companion data needed for
     /// offline proof capture.
@@ -339,6 +352,48 @@ impl UnicityArgs {
     }
 }
 
+#[cfg(feature = "shutdown-test-hooks")]
+static PROVIDER_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "shutdown-test-hooks")]
+extern "C" fn exit_window() {
+    // Keep process exit tearing down C++ statics long enough for a live thread to reach
+    // RocksDB's timer_mutex lock, reproducing the old abort deterministically.
+    if std::env::var_os("UNICITY_TEST_NORMAL_EXIT").is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(2000));
+    }
+}
+
+#[cfg(feature = "shutdown-test-hooks")]
+#[used]
+#[unsafe(link_section = ".fini_array")]
+static EXIT_WINDOW: extern "C" fn() = exit_window;
+
+/// Flush logs and exit without running process exit handlers or C++ destructors.
+/// Shutdown has already completed; living node threads may still hold database handles.
+fn exit_without_handlers(code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    #[cfg(feature = "shutdown-test-hooks")]
+    if std::env::var_os("UNICITY_TEST_KEEP_PROVIDER").is_some() {
+        PROVIDER_EXIT.store(true, std::sync::atomic::Ordering::Release);
+    }
+    #[cfg(feature = "shutdown-test-hooks")]
+    if std::env::var_os("UNICITY_TEST_NORMAL_EXIT").is_some() {
+        std::process::exit(code);
+    }
+    #[cfg(unix)]
+    unsafe {
+        unsafe extern "C" {
+            fn _exit(status: i32) -> !;
+        }
+        _exit(code)
+    }
+    #[cfg(not(unix))]
+    std::process::exit(code)
+}
+
 fn main() {
     reth_cli_util::sigsegv_handler::install();
 
@@ -347,14 +402,36 @@ fn main() {
         unsafe { std::env::set_var("RUST_BACKTRACE", "1") };
     }
 
-    if let Err(err) = Cli::<
+    let cli = Cli::<
         UnicityChainSpecParser,
         UnicityArgs,
         DefaultRpcModuleValidator,
         checkpoint::CheckpointCommand,
-    >::parse()
-    .run(
-        async move |mut builder, args: UnicityArgs| {
+    >::parse();
+    let runtime_config = match &cli.command {
+        Commands::Node(command) => reth_tasks::RuntimeConfig::default().with_rayon(RayonConfig {
+            reserved_cpu_cores: command.engine.reserved_cpu_cores,
+            proof_storage_worker_threads: command.engine.storage_worker_count,
+            proof_account_worker_threads: command.engine.account_worker_count,
+            prewarming_threads: command.engine.prewarming_threads,
+            ..Default::default()
+        }),
+        _ => reth_tasks::RuntimeConfig::default(),
+    };
+    let timeout = match &cli.command {
+        Commands::Node(command) => Duration::from_secs(command.ext.graceful_shutdown_timeout),
+        _ => Duration::from_secs(45),
+    };
+    let runner = match CliRunner::try_with_runtime_config(runtime_config) {
+        Ok(runner) => {
+            runner.with_config(CliRunnerConfig::new().with_graceful_shutdown_timeout(timeout))
+        }
+        Err(err) => {
+            eprintln!("Error: {err:?}");
+            exit_without_handlers(1);
+        }
+    };
+    if let Err(err) = cli.with_runner(runner, async move |mut builder, args: UnicityArgs| {
             checkpoint::refuse_incomplete(builder.config().datadir().data_dir())?;
             let profile = args.profile()?;
             let b1 = args.b1(&profile, reth_unicity_payload::governed(&builder.config().chain))?;
@@ -433,13 +510,41 @@ fn main() {
                 )
                 .launch()
                 .await?;
+            #[cfg(feature = "shutdown-test-hooks")]
+            if std::env::var_os("UNICITY_TEST_KEEP_PROVIDER").is_some() {
+                use reth_provider::{BlockNumReader, providers::RocksDBProvider};
+                let provider = handle.node.provider.clone();
+                std::thread::spawn(move || loop {
+                    let _ = provider.best_block_number();
+                    std::thread::sleep(Duration::from_millis(1));
+                });
+                let dir = std::env::var_os("UNICITY_TEST_ROCKSDB_DIR")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| {
+                        std::env::temp_dir().join(format!("unicity-exit-rocksdb-{}", std::process::id()))
+                    });
+                let _ = std::fs::create_dir_all(&dir);
+                let rocksdb = RocksDBProvider::builder(&dir)
+                    .with_default_tables()
+                    .build()
+                    .expect("open test RocksDB provider");
+                std::thread::spawn(move || {
+                    while !PROVIDER_EXIT.load(std::sync::atomic::Ordering::Acquire) {
+                        let _ = rocksdb.db_stats();
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    drop(rocksdb);
+                });
+            }
 
             handle.wait_for_node_exit().await
         },
     ) {
         eprintln!("Error: {err:?}");
-        std::process::exit(1);
+        exit_without_handlers(1);
     }
+    exit_without_handlers(0);
 }
 
 #[cfg(test)]
@@ -535,6 +640,7 @@ mod tests {
             elasticity: 2,
             base_fee_change_denominator: 8,
             companion_retention_depth: Some(ACCOUNTING_WINDOW + 2 - 1),
+            graceful_shutdown_timeout: 45,
             accounting_repair_limit: 2,
             max_block_bytes: DEFAULT_MAX_BLOCK_BYTES,
             no_proof_source: false,
@@ -568,6 +674,7 @@ mod tests {
             elasticity: 2,
             base_fee_change_denominator: 8,
             companion_retention_depth,
+            graceful_shutdown_timeout: 45,
             no_proof_source: !enabled,
             archive_state_proofs: false,
             bridge_receipt_release: None,
