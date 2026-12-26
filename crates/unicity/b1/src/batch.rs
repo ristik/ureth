@@ -383,7 +383,8 @@ fn quorum(c: &Claim<'_>, e: &Entry, counters: &mut Counters) -> bool {
         let sig = sigs.next().expect("scanned signature pair");
         counters.signatures += 1; // one evaluation per supplied signature, whatever its outcome
         if sig.data.is_empty() || id.data.is_empty() {
-            empty = true; // an empty signer ID or an empty signature value: refused by the native seal validation
+            empty = true; // an empty signer ID or an empty signature value: refused by the native
+                          // seal validation
             continue;
         }
         let Some(member) = e.members.iter().find(|m| m.id.as_bytes() == id.data) else {

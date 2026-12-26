@@ -452,6 +452,7 @@ impl UnicityParentAccountings {
     }
 
     /// Writes accounting and the companion in one synced transaction, then publishes the token.
+    #[expect(clippy::too_many_arguments)]
     pub fn publish_with_companion(
         &self,
         block_hash: B256,
@@ -470,7 +471,12 @@ impl UnicityParentAccountings {
             return Err(reth_unicity_store::StoreError::Corrupt("accounting store unavailable"));
         }
         sink.put_accounting_and_companion(
-            reth_unicity_store::StoredAccounting { chain_id, genesis_hash, block_number, accounting },
+            reth_unicity_store::StoredAccounting {
+                chain_id,
+                genesis_hash,
+                block_number,
+                accounting,
+            },
             block_hash,
             block_number,
             companion,
