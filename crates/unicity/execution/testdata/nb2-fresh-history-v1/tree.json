@@ -4225,7 +4225,7 @@
   {
    "id": "neg.empty-tree",
    "description": "no record: the zero leaf and the empty siblings, whose fold isn't zero",
-   "records": null,
+   "records": [],
    "epoch": 0,
    "number": 0,
    "blockHash": "0000000000000000000000000000000000000000000000000000000000000000",
