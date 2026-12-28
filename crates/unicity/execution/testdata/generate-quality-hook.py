@@ -76,8 +76,28 @@ def instrument(work):
             assertEq(consume(sample(retry)), VRC.ELECT_RESERVED);
             assertTrue(vr.openOutput() != bytes32(0));
             require(vm.revertToState(snap));
+        } else if (vm.envUint("QUALITY_PARAMETERS") != 0) {
+            // A scheduled timing record waits for the block after a service
+            // decision without a change, or after one that faulted the adapter.
+            vm.prank(MULTISIG);
+            uint64 record = vr.queue(VRC.K_SET_PARAMETERS,
+                abi.encode(uint32(1), uint64(800), uint64(400), uint64(10_000), uint64(18_000)));
+            _advance(VRC.DELAY_ROUNDS, VRC.DELAY_SECONDS);
+            vr.execute(record);
+            QualityEvidence memory held = sample(gate());
+            bool fault = vm.envUint("QUALITY_PARAMETERS") == 2;
+            if (fault) vm.mockCallRevert(ADAPTER, bytes(""), bytes("fault"));
+            assertEq(consume(held), VRC.ELECT_NO_CANDIDATE);
+            vm.clearMockedCalls();
+            assertEq(vr.health(), fault ? VRC.FAULTED : VRC.HEALTHY);
+            _advance(1, 1);
+            uint256 before = vm.snapshotState();
+            assertEq(gate().path, 1);
+            assertEq(_vrElect(ORIGIN), VRC.ELECT_RESERVED);
+            assertEq(vr.change(record).boundTo, vr.openOutput());
+            require(vm.revertToState(before));
         } else if (!vm.envBool("QUALITY_IDLE")) {""")
-    s = s.replace("_advance(600, 1200);", 'if (!vm.envBool("QUALITY_NATIVE")) _advance(600, 1200);')
+    s = s.replace("_advance(600, 1200);", 'if (!vm.envBool("QUALITY_NATIVE") && vm.envUint("QUALITY_PARAMETERS") == 0) _advance(600, 1200);')
     p.write_text(s)
 
 
@@ -105,7 +125,7 @@ def pack(raw, destination):
                                       separators=(",", ":"), sort_keys=True) + "\n")
 
 
-CASES = ("4", "7", "13", "16", "mixed", "idle", "published", "native")
+CASES = ("4", "7", "13", "16", "mixed", "idle", "published", "native", "parameters", "parameters-faulted")
 
 
 def generate(contracts, destination):
@@ -119,7 +139,9 @@ def generate(contracts, destination):
             env = dict(os.environ, RAYON_NUM_THREADS="1", FOUNDRY_OFFLINE="true",
                        FOUNDRY_REMAPPINGS="@openzeppelin/=lib/openzeppelin-contracts/",
                        QUALITY_NATIVE=str(case == "native").lower(),
-                       QUALITY_SEATS={"native": "5", "mixed": "16", "idle": "4", "published": "4"}.get(case, case),
+                       QUALITY_SEATS={"native": "5", "mixed": "16", "idle": "4", "published": "4",
+                                      "parameters": "4", "parameters-faulted": "4"}.get(case, case),
+                       QUALITY_PARAMETERS={"parameters": "1", "parameters-faulted": "2"}.get(case, "0"),
                        QUALITY_MIXED=str(case == "mixed").lower(),
                        QUALITY_PUBLISHED=str(case == "published").lower(),
                        QUALITY_IDLE=str(case == "idle").lower())
@@ -131,6 +153,7 @@ def generate(contracts, destination):
                 shutil.copyfile(work / "test/vr/fixtures" / name, work / case / name)
         pack(work, destination / "quality-hook.json")
         shutil.copyfile(work / "artifacts/seal-registry.json", destination / "quality-seal-registry.json")
+        shutil.copyfile(work / "test/vr/fixtures/quality-outcomes.json", destination / "quality-outcomes.json")
 
 
 if __name__ == "__main__":

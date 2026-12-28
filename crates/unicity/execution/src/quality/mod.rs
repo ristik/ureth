@@ -314,10 +314,13 @@ fn execute(input: Input<'_>, mut host: impl SystemHook) -> Result<bool, Error> {
     Ok(gate.required)
 }
 
+/// The outcomes a path of the gate admits. `testdata/quality-outcomes.json` is the same table for
+/// the registry's tests.
 pub(crate) const fn check_outcome(path: u8, completion: Completion) -> Result<(), Error> {
     match (path, completion) {
         (0, Completion::Outcome(0)) |
-        (1, Completion::Outcome(1)) |
+        // A scheduled timing record gets its result in a block whose ordinary election is not due.
+        (1, Completion::Outcome(1 | 2)) |
         (2, Completion::Outcome(2 | 3)) |
         // Native may consume the ordinary gate yet bind no scheduled change.
         // VR undoes that reservation and returns NotDue with the receipt set.

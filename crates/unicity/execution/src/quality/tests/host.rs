@@ -205,7 +205,11 @@ impl Case {
             parent_hash: sha256(&n.to_be_bytes()),
             origin: RootOriginV2 {
                 network_id: u64::from(b1.network),
-                root_round: if name == "native" { 40_000 } else { 5000 },
+                root_round: if name == "native" || name.starts_with("parameters") {
+                    40_000
+                } else {
+                    5000
+                },
                 root_epoch: 1,
                 reference_time: time,
                 tree_root: B256::repeat_byte(0xc0),
@@ -684,8 +688,53 @@ fn failed_module_without_a_bindable_native_change_retries_service() {
         case.execute(&missing, 256_000_000),
         Err(ExecutionError::Hook(crate::hook::HookError::Quality(Error::Proof(Reason::Missing))))
     ));
-    assert!(check_outcome(2, Completion::Outcome(1)).is_err());
-    assert!(check_outcome(3, Completion::Outcome(0)).is_err());
+}
+
+/// The registry makes the result for a scheduled timing record when no ordinary election is due,
+/// with a healthy module and with a faulted one.
+#[test]
+fn timing_result_without_an_ordinary_election() {
+    for name in ["parameters", "parameters-faulted"] {
+        let case = Case::new(name);
+        let job = Job::build(&case.input, case.pair.clone()).unwrap();
+        let (out, after) = case.execute(&job, 256_000_000).unwrap();
+        let hook = out.governed_hook.unwrap();
+        assert_eq!((hook.path, hook.elected, hook.reader_gas), (Some(1), Some(2), 0), "{name}");
+        assert_eq!(job.reply().unwrap(), None);
+        let sealed = Job::sealed(&case.input, &case.sealed(None)).unwrap();
+        let (again, db) = case.execute(&sealed, 256_000_000).unwrap();
+        assert_eq!(out, again);
+        assert_eq!(trie(&after), trie(&db));
+    }
+}
+
+/// The registry's test over all paths (`ParameterResult.t.sol` in unicity-pos-contracts) reads the
+/// same file and pins the same digest.
+#[test]
+fn admitted_outcomes_are_the_shared_table() {
+    let raw = include_str!("../../../testdata/quality-outcomes.json");
+    assert_eq!(
+        sha256(raw.as_bytes()),
+        B256::new(hex!("74c83a31c252c7d2c48707380809dc48cb6e262b07899b2798ed951055e1dd41"))
+    );
+    let table: Value = serde_json::from_str(raw).unwrap();
+    let has = |list: &Value, n: u8| list.as_array().unwrap().contains(&n.into());
+    let rows = table["admitted"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    for path in 0..=6u8 {
+        for outcome in 0..=4u8 {
+            let admitted = rows.get(usize::from(path)).is_some_and(|row| has(row, outcome));
+            assert_eq!(
+                check_outcome(path, Completion::Outcome(outcome)).is_ok(),
+                admitted,
+                "path {path}, outcome {outcome}"
+            );
+        }
+        assert_eq!(
+            check_outcome(path, Completion::ContainedFault).is_ok(),
+            has(&table["containedFault"], path)
+        );
+    }
 }
 
 #[test]
