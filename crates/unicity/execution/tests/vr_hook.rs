@@ -77,23 +77,23 @@ const FIXTURE_POS_STANDING: &str = include_str!("../testdata/vr-hook-pos-standin
 /// `test/vr/fixtures/vr-hook.json` at `FIXTURE_SOURCE`, whose CI regenerates that file and compares
 /// it byte for byte. A changed copy here, or a regenerated file there, shows as a mismatch.
 const FIXTURE_SHA256_POA: B256 =
-    alloy_primitives::b256!("780e6bfa73cc54da63df9389146e76be45f5f51b7c1733e4625687bd544f263a");
+    alloy_primitives::b256!("11894dac4db64446a3f3e3b6458ab60cc49138494b8151f4ab4c2e4ad81a624d");
 /// SHA-256 of `testdata/vr-hook-pos.json`, the copy of `test/vr/fixtures/vr-hook-pos.json` (the
 /// generator under `VR_BUILD=pos`: the PoS-capable VR build, H = 16).
 const FIXTURE_SHA256_POS: B256 =
-    alloy_primitives::b256!("2309955a49c93c65f15ae7da7a25f962f473f3929836d68166f348cb463dba3a");
+    alloy_primitives::b256!("fb5afeb3a8604e7d0d3f7b42b63a93319ccc8f921426923519e2fbb8bd5d68a0");
 /// SHA-256 of `testdata/vr-hook-pos-standing.json`, the copy of
 /// `test/vr/fixtures/vr-hook-pos-standing.json` (`VR_BUILD=pos VR_STANDING=1`: the `PoS16` build
 /// with a standing facet and a custody, the custody being holder 0).
 const FIXTURE_SHA256_POS_STANDING: B256 =
-    alloy_primitives::b256!("09f0c2b252d1bedc800fc98321c23ebe4a97ccf12523960b42a375246ea494cf");
+    alloy_primitives::b256!("ede44966d689e2a2533e1fd31677e2c4b99f0a276ac7970746bf98fe726b5d1e");
 /// The unicity-pos-contracts commit the fixture was copied from.
 const FIXTURE_SOURCE: &str =
-    "unicity-pos-contracts f0520a8b219e7fe9318b272edf010866cd8de155 (timing record, PoA)";
+    "unicity-pos-contracts b2df2a9777fd7ea06d816720a5c84c6331e70a45 (stake values, PoA)";
 const FIXTURE_SOURCE_POS: &str =
-    "unicity-pos-contracts f0520a8b219e7fe9318b272edf010866cd8de155 (timing record, PoS, H = 16)";
+    "unicity-pos-contracts b2df2a9777fd7ea06d816720a5c84c6331e70a45 (stake values, PoS, H = 16)";
 const FIXTURE_SOURCE_POS_STANDING: &str =
-    "unicity-pos-contracts f0520a8b219e7fe9318b272edf010866cd8de155 (timing record, PoS standing, H = 16)";
+    "unicity-pos-contracts b2df2a9777fd7ea06d816720a5c84c6331e70a45 (stake values, PoS standing, H = 16)";
 /// Every scenario the generator (`test/vr/VRHookState.t.sol`) dumps, exactly.
 const SCENARIOS: [&str; 39] = [
     "attach-revert",
@@ -370,15 +370,15 @@ const POA: Build = Build {
     cap_elect: 4_000_000,
     cap_output: 1_000_000,
     cap_record: 1_500_000,
-    elect_requirement: 8_790_933,
-    record_requirement: 18_316_722,
+    elect_requirement: 8_790_906,
+    record_requirement: 18_317_167,
     batch_requirement: 52_295_406,
     retire_requirement: 0,
-    combined_requirement: 68_094_446,
+    combined_requirement: 68_094_891,
     combined_worst: "mixed-first",
-    expected_hook_record_gas: 2_758_287,
+    expected_hook_record_gas: 2_758_304,
     expected_elect_gas: 15_890_148,
-    expected_envelope: 104_305_332,
+    expected_envelope: 104_305_876,
 };
 
 const POS: Build = Build {
@@ -391,15 +391,15 @@ const POS: Build = Build {
     cap_elect: 16_000_000,
     cap_output: 1_500_000,
     cap_record: 2_500_000,
-    elect_requirement: 21_690_917,
-    record_requirement: 20_273_976,
+    elect_requirement: 21_690_890,
+    record_requirement: 20_274_421,
     batch_requirement: 43_347_861,
     retire_requirement: 43_633_262,
-    combined_requirement: 60_265_357,
+    combined_requirement: 60_265_802,
     combined_worst: "mixed-first",
-    expected_hook_record_gas: 4_992_753,
+    expected_hook_record_gas: 4_992_788,
     expected_elect_gas: 31_370_118,
-    expected_envelope: 111_404_166,
+    expected_envelope: 111_404_726,
 };
 
 const POS_STANDING: Build = Build {
@@ -410,14 +410,14 @@ const POS_STANDING: Build = Build {
     standing: true,
     // custody generation: the custody (holder 0) takes the records, so the retirement batch is
     // cheaper than the closure batch and the switching Boundary dearer
-    record_requirement: 20_326_835,
+    record_requirement: 20_327_280,
     batch_requirement: 43_367_707,
     retire_requirement: 42_231_778,
-    combined_requirement: 101_316_983,
+    combined_requirement: 101_317_427,
     combined_worst: "standing-foreign-split-staged",
-    expected_hook_record_gas: 7_915_390,
+    expected_hook_record_gas: 7_915_424,
     expected_elect_gas: 31_370_118,
-    expected_envelope: 158_166_358,
+    expected_envelope: 158_166_902,
     ..POS
 };
 
