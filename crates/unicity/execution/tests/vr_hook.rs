@@ -77,23 +77,23 @@ const FIXTURE_POS_STANDING: &str = include_str!("../testdata/vr-hook-pos-standin
 /// `test/vr/fixtures/vr-hook.json` at `FIXTURE_SOURCE`, whose CI regenerates that file and compares
 /// it byte for byte. A changed copy here, or a regenerated file there, shows as a mismatch.
 const FIXTURE_SHA256_POA: B256 =
-    alloy_primitives::b256!("126b2089f5a6d3e90935874bf6e5b3ebeb1f6d9d636e97b6e04907b43e4b3825");
+    alloy_primitives::b256!("780e6bfa73cc54da63df9389146e76be45f5f51b7c1733e4625687bd544f263a");
 /// SHA-256 of `testdata/vr-hook-pos.json`, the copy of `test/vr/fixtures/vr-hook-pos.json` (the
 /// generator under `VR_BUILD=pos`: the PoS-capable VR build, H = 16).
 const FIXTURE_SHA256_POS: B256 =
-    alloy_primitives::b256!("b0e08112649c3e58dc95f16404a542a091a9ceba2ea715c46c982ccaade3a44a");
+    alloy_primitives::b256!("2309955a49c93c65f15ae7da7a25f962f473f3929836d68166f348cb463dba3a");
 /// SHA-256 of `testdata/vr-hook-pos-standing.json`, the copy of
 /// `test/vr/fixtures/vr-hook-pos-standing.json` (`VR_BUILD=pos VR_STANDING=1`: the `PoS16` build
 /// with a standing facet and a custody, the custody being holder 0).
 const FIXTURE_SHA256_POS_STANDING: B256 =
-    alloy_primitives::b256!("16c47f0f1fc40f11f582cf324f75d3d3746f85b9ab238706d82e880a51fc8384");
+    alloy_primitives::b256!("09f0c2b252d1bedc800fc98321c23ebe4a97ccf12523960b42a375246ea494cf");
 /// The unicity-pos-contracts commit the fixture was copied from.
 const FIXTURE_SOURCE: &str =
-    "unicity-pos-contracts caac919c131605ee985bb60b2caea84fb63dee25 (one pending removal per member, PoA)";
+    "unicity-pos-contracts f0520a8b219e7fe9318b272edf010866cd8de155 (timing record, PoA)";
 const FIXTURE_SOURCE_POS: &str =
-    "unicity-pos-contracts caac919c131605ee985bb60b2caea84fb63dee25 (one pending removal per member, PoS, H = 16)";
+    "unicity-pos-contracts f0520a8b219e7fe9318b272edf010866cd8de155 (timing record, PoS, H = 16)";
 const FIXTURE_SOURCE_POS_STANDING: &str =
-    "unicity-pos-contracts caac919c131605ee985bb60b2caea84fb63dee25 (one pending removal per member, PoS standing, H = 16)";
+    "unicity-pos-contracts f0520a8b219e7fe9318b272edf010866cd8de155 (timing record, PoS standing, H = 16)";
 /// Every scenario the generator (`test/vr/VRHookState.t.sol`) dumps, exactly.
 const SCENARIOS: [&str; 39] = [
     "attach-revert",
@@ -370,15 +370,15 @@ const POA: Build = Build {
     cap_elect: 4_000_000,
     cap_output: 1_000_000,
     cap_record: 1_500_000,
-    elect_requirement: 8_786_109,
-    record_requirement: 18_315_607,
-    batch_requirement: 52_295_039,
+    elect_requirement: 8_790_933,
+    record_requirement: 18_316_722,
+    batch_requirement: 52_295_406,
     retire_requirement: 0,
-    combined_requirement: 68_092_160,
+    combined_requirement: 68_094_446,
     combined_worst: "mixed-first",
-    expected_hook_record_gas: 2_758_229,
+    expected_hook_record_gas: 2_758_287,
     expected_elect_gas: 15_890_148,
-    expected_envelope: 104_303_476,
+    expected_envelope: 104_305_332,
 };
 
 const POS: Build = Build {
@@ -391,15 +391,15 @@ const POS: Build = Build {
     cap_elect: 16_000_000,
     cap_output: 1_500_000,
     cap_record: 2_500_000,
-    elect_requirement: 21_686_093,
-    record_requirement: 20_272_861,
-    batch_requirement: 43_347_494,
-    retire_requirement: 43_632_895,
-    combined_requirement: 60_257_387,
+    elect_requirement: 21_690_917,
+    record_requirement: 20_273_976,
+    batch_requirement: 43_347_861,
+    retire_requirement: 43_633_262,
+    combined_requirement: 60_265_357,
     combined_worst: "mixed-first",
-    expected_hook_record_gas: 4_992_638,
+    expected_hook_record_gas: 4_992_753,
     expected_elect_gas: 31_370_118,
-    expected_envelope: 111_402_326,
+    expected_envelope: 111_404_166,
 };
 
 const POS_STANDING: Build = Build {
@@ -410,14 +410,14 @@ const POS_STANDING: Build = Build {
     standing: true,
     // custody generation: the custody (holder 0) takes the records, so the retirement batch is
     // cheaper than the closure batch and the switching Boundary dearer
-    record_requirement: 20_325_720,
-    batch_requirement: 43_367_340,
-    retire_requirement: 42_231_388,
-    combined_requirement: 101_310_241,
+    record_requirement: 20_326_835,
+    batch_requirement: 43_367_707,
+    retire_requirement: 42_231_778,
+    combined_requirement: 101_316_983,
     combined_worst: "standing-foreign-split-staged",
-    expected_hook_record_gas: 7_914_863,
+    expected_hook_record_gas: 7_915_390,
     expected_elect_gas: 31_370_118,
-    expected_envelope: 158_157_926,
+    expected_envelope: 158_166_358,
     ..POS
 };
 

@@ -1,0 +1,6 @@
+{
+  "note": "Outcomes of the registry's election call that the execution client admits for each path of the quality gate. test/vr/fixtures/quality-outcomes.json in unicity-pos-contracts and crates/unicity/execution/testdata/quality-outcomes.json in ureth are identical, and the tests of both repositories pin the SHA-256.",
+  "outcomes": ["Disabled", "NotDue", "Reserved", "NoCandidate"],
+  "admitted": [[0], [1, 2], [2, 3], [1, 2, 3], [0, 1, 2, 3]],
+  "containedFault": [2, 4]
+}
